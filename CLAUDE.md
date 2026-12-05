@@ -1,0 +1,102 @@
+# edspresso: EDAX APEX `.edaxh5` SEM-EDS browser / processor / exporter
+
+App name EDSPRESSO (chosen 2026-12-06). It lives in exactly two places: the package directory `edspresso/` and
+`edspresso/__init__.py: APP_NAME` (display name; command, package and config folder are its lower case). Author "Sami Soudani", MIT license. Never write "Sam".
+
+## Hard rules
+
+- Raw `.edaxh5` files are opened read-only (`h5py.File(path, "r")`), never modified. Outputs go to a
+  sibling `processed/` / `figures/` folder unless the user picks another location.
+- Every loader logs the resolved input path and the shape of what it read.
+- Never silently drop NaNs, clip, resample, rebin, smooth or reorder data. Every processing step is
+  explicit, recorded in the output metadata, and shown in the GUI.
+- Units in variable names: `energy_kev`, `counts`, `live_time_s`, `pixel_um`, `wd_mm`, `hv_kv`, `dist_um`.
+- No invented physical values (line energies, atomic weights, oxide stoichiometry, efficiencies): take
+  them from a cited library/data file with the source recorded; otherwise `TODO: need reference`.
+- Physically impossible results (wt fractions not summing to ~1, negative net counts, peak outside the
+  acquired range, negative live time) are flagged, not passed on.
+- Never claim something works because the code looks right: verify on the real file and report shapes
+  and values; otherwise say "not verified".
+- `pathlib` everywhere; Windows paths.
+- Compound datasets: access fields **by name only** (`SPCXML` field order differs between groups).
+- Zeros that mean "not recorded" (`BeamCurrent`, `SpotSize`, `SPC.DeadTime`) are shown as missing,
+  never as a value.
+
+## Format notes
+
+`docs/FORMAT.md` is the verified format description (V = verified, H = hypothesis). Keep it current.
+Discovery tools: `tools/dump_edaxh5.py` (full tree, no bulk data) and `tools/survey_edaxh5.py`
+(cross-group comparison). Run both on every new sample file before writing reader code for it.
+
+## Reference data (read-only)
+
+The developer's reference file (not in the repository; path and expected values in `tests/local_paths.json`,
+gitignored, see `tests/local_paths.example.json`) (1 project, 1 specimen, 8 fields, 8 Full Area analyses, SE1 images, no maps/lines).
+Tests skip when it is absent. Env vars `EDSPRESSO_REFERENCE_FILE` / `EDSPRESSO_MAPS_FILE` override the JSON.
+The repository is PUBLIC: no measured values, sample or person names, local paths or report names in tracked files
+(fixtures are synthetic: `tools/make_fixture*.py`; dumps and surveys stay in the ignored `docs/dumps/`).
+
+## Running
+
+Venv in `.venv` (Python 3.11, editable install `pip install -e ".[test]"`):
+
+- CLI: `.venv\Scripts\edspresso info PATH.edaxh5`, `... export PATH.edaxh5 --all --out figures`, `... methods PATH`
+  (`export` parts: `--metadata --spectra --quant --images`, `--roi "Se:L,Si" --ratio Se/Si`; `--all` = the first four)
+- GUI: `.venv\Scripts\edspresso gui [PATH.edaxh5]`
+- Tests: `.venv\Scripts\python -m pytest -q` (reference-file tests skip when the file is absent;
+  `tests/data/synthetic.edaxh5` always runs: real layout and dtypes, synthetic values, rebuilt by
+  `tools/make_fixture.py REAL.edaxh5`)
+- CI: GitHub Actions `.github/workflows/ci.yml` (Windows + Ubuntu, py3.11/3.12), repo github.com/sams808/EDSPRESSO (PUBLIC since 2026-12-06)
+- Self-test: `edspresso --selftest [--platform native] [--out FILE.json]` (`edspresso/selftest.py`: imports, xraylib,
+  bundled samples `edspresso/data/selftest.edaxh5` and `selftest_maps.edaxh5` (map + line scan; copies of the two
+  `tests/data` fixtures) read-only, exports to a temp dir, main window incl. map and line views, close). Exit 0/1.
+
+## Packaging
+
+- Windows: `packaging\build_win.bat` (clean `.venv-build`, Python 3.12, frozen self-tests, Inno Setup 6 setup.exe,
+  portable zip). macOS: `packaging/build_mac.sh` (EDSPRESSO.app, ad-hoc signature, measured minimum macOS, DMG).
+  Output in `dist/`. Spec `packaging/edspresso.spec`; version, Info.plist and version resource from
+  `packaging/specutil.py` (the version lives only in `edspresso/__init__.py`).
+- Pins of every frozen build: `packaging/constraints.txt` (PySide6 6.11.3 keeps macOS 15 as the minimum; check
+  `packaging/min_macos.txt` with `packaging/macos_minos.py` after any bump). Licences: `packaging/LICENSES`,
+  `packaging/third_party_licenses.py`. Icon: `tools/make_icon.py` -> `branding/`.
+- Mac install: `packaging/install_mac.sh` (bash 3.2, local DMG, removes quarantine); guides `docs/INSTALL_MAC.md`,
+  `docs/INSTALL_WINDOWS.md`. macOS code paths (QFileOpenEvent, menu roles, ⌘ text, config folder) are tested by
+  faking the platform in `tests/test_selftest.py`.
+- CI rule: `ci.yml` stays Linux + Windows on every push (quick).
+  `build.yml` (frozen builds, installers, every macOS job, ~15 min a run; free while the repository is public) runs only by hand,
+  `gh workflow run build.yml --ref <branch>`, or for a `v*` tag (which also makes a DRAFT release; publishing is
+  the owner's call). Never add a push trigger to it.
+
+## Layout
+
+- `edspresso/io/`: pure reader (dataclass tree, lazy, raw-HDF5 escape hatch, unit conversions)
+- `edspresso/core/`: GUI-independent processing
+- `edspresso/plot/`: matplotlib figure functions `f(data, style)`; GUI preview and export share them
+- `edspresso/export/`: CSV, EMSA/MSA, TIFF, PNG/PDF/SVG, XLSX, JSON sidecars
+- `edspresso/cli.py`, `edspresso/gui/`
+- Images: display levels (black/white/gamma) are display-only; crop then 90° rotation are numpy views,
+  recorded in every figure JSON; raw TIFF = stored array + pixel size in XResolution/YResolution (px/cm).
+  'gray' is an exact 256-level table (`plot/style.image_cmap`): matplotlib's own rounds 24 levels down.
+- GUI house style = the user-level skill `sami-desktop-gui` (load it before GUI work). Colours only in
+  `gui/theme.py` (Fusion + full palette, light/dark/system); `gui/widgets.py` has the wheel filter, the
+  `gui.ini` settings file (config folder) and copy menus; `tests/test_gui_style.py` must pass before any UI push.
+  Review screenshots: `tools/gui_snapshot.py OUT light|dark FILE [FILE ...]` with `QT_QPA_PLATFORM=windows`, then
+  `tools/compare_shots.py`.
+- GUI structure (2026-12 rework): `gui/main_window.py` = workspace (document tabs with VSCode-like preview tabs,
+  docks Project `navigator.py`, Elements `elements_panel.py`, Details `details.py`, hidden by default). One
+  `ElementSet` shared by every view (stable colour per marked element; colours the user picks are kept in the
+  settings key `element_colors`). Maps and line profiles follow the marked elements (opening a map or a line scan
+  marks its stored elements). Profiles (line view and map line tool) are drawn by `profiles.ProfilePanel`.
+  User manual: `edspresso/data/USER_MANUAL.md` (Help > User manual, F1); keep it current with every GUI change.
+  Map tiles are never linked with setXLink/setYLink (aspect lock + links = runaway range): `TileCanvas._sync_from`.
+  Views in `gui/views/` (`base.DocumentView` contract; `spectra`, `field`, `map`, `line`). On-screen plots are pyqtgraph (`plotkit.py` spectra, `imagekit.py` image tiles);
+  exports are matplotlib through `export_dialog.py` (live preview = the file). Long cube passes run in
+  `jobs.py` (plain threads + a GUI-thread queue; no Qt object crosses threads). Map tools in `core/maptools.py`,
+  peak identification in `core/identify.py`, map figures in `plot/layers.py`.
+- `edspresso/batch.py`: operations shared by CLI and GUI (spectra/quant/ROI exports, series ROIs)
+- `edspresso/data/`: package defaults (`edspresso.mplstyle`, `oxide_valences.json`); user overrides of the same
+  name in the config folder (`%APPDATA%\edspresso`, `~/Library/Application Support/edspresso` on macOS,
+  `$XDG_CONFIG_HOME/edspresso` on Linux, or `EDSPRESSO_CONFIG_DIR`; tests set it to a temp dir)
+- Physical data come only from xraylib via `core/lines.py` (version + citation in `lines.SOURCE`);
+  the resolution model constant is cited in `core/spectrum.py`
