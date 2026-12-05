@@ -17,8 +17,13 @@ def default_output_dir(raw_path: Path, kind: str = "processed") -> Path:
     return base / kind / raw_path.stem
 
 
+_GREEK = {"α": "a", "β": "b", "γ": "g", "ζ": "z", "η": "eta", "μ": "u", "µ": "u"}
+
+
 def safe_name(name: str) -> str:
     """Group names -> file-system-safe names (spaces kept as '_')."""
+    for g, a in _GREEK.items():
+        name = name.replace(g, a)
     s = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", name).strip()
     return re.sub(r"\s+", "_", s) or "unnamed"
 

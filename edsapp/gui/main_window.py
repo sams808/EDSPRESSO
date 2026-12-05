@@ -10,19 +10,31 @@ from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg, NavigationToolb
 from matplotlib.figure import Figure
 from PySide6.QtCore import QObject, Qt, Signal
 from PySide6.QtGui import QAction, QFont, QKeySequence
-from PySide6.QtWidgets import (QApplication, QDialog, QDialogButtonBox, QFileDialog, QHeaderView, QLabel,
+from PySide6.QtWidgets import (QAbstractItemView, QApplication, QDialog, QScrollArea, QDialogButtonBox, QFileDialog, QHeaderView, QLabel,
                                QListWidget, QListWidgetItem, QMainWindow, QMessageBox, QPlainTextEdit,
                                QSplitter, QTableWidget, QTableWidgetItem, QTabWidget, QTreeWidget,
                                QTreeWidgetItem, QVBoxLayout, QWidget)
 
-from .. import APP_NAME, __version__
+from .. import APP_NAME, __version__, batch
+from ..core import lines as xlines
+from ..core.quant import quant_table
+from ..core.spectrum import fwhm_ev, integrate_roi, normalize
+from ..export.figures import save_figure
+from ..export.spectrum import write_msa, write_spectrum_csv
+from ..export.tables import write_quant_csv, write_quant_xlsx, write_roi_csv
+from ..io.elements import atomic_number
+from ..plot.spectrum import draw_spectra, new_figure
+from .periodic_table import PeriodicTableDialog
+from .quant_panel import QuantPanel
+from .spectrum_panel import SpectrumPanel
+from .valence_dialog import ValenceDialog
 from ..core.checks import check_analysis, check_field
 from ..core.metadata import jsonable, methods_text, node_entries, raw_metadata
 from ..export.metadata import export_metadata, write_analysis_json
 from ..export.paths import default_output_dir, safe_name
 from ..io import open_project
 from ..io.model import Analysis, Field, Project, Specimen
-from ..plot.preview import draw_fov_image, draw_spectrum
+from ..plot.preview import draw_fov_image
 from ..plot.style import DEFAULT
 
 log = logging.getLogger("edsapp.gui")
@@ -64,7 +76,10 @@ class MainWindow(QMainWindow):
 
         self.tree = QTreeWidget()
         self.tree.setHeaderLabels(["Name", "Type", "Acquired", "kV", "Mag", "LT (s)"])
+        self.tree.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.tree.itemSelectionChanged.connect(self._on_select)
+        self._spectra = []  # spectra currently drawn
+        self._roi_results = []
 
         self.figure = Figure(figsize=(6, 5), layout="constrained")
         self.canvas = FigureCanvasQTAgg(self.figure)
@@ -76,6 +91,10 @@ class MainWindow(QMainWindow):
         self.viewer_note = QLabel("")
         self.viewer_note.setWordWrap(True)
         vl.addWidget(self.viewer_note)
+        self.cursor_label = QLabel("")
+        self.cursor_label.setFont(QFont("Consolas", 9))
+        vl.addWidget(self.cursor_label)
+        self.canvas.mpl_connect("motion_notify_event", self._on_motion)
 
         self.table = QTableWidget(0, 6)
         self.table.setHorizontalHeaderLabels(["Section", "Quantity", "Value", "Unit", "Status", "Source"])
@@ -89,6 +108,24 @@ class MainWindow(QMainWindow):
         self.tabs.addTab(self.table, "Metadata")
         self.tabs.addTab(self.raw_tree, "Raw")
         self.tabs.addTab(self.flags, "Flags")
+        self.spec_panel = SpectrumPanel()
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(self.spec_panel)
+        self.tabs.insertTab(0, scroll, "Spectrum")
+        self.quant_panel = QuantPanel()
+        self.tabs.insertTab(1, self.quant_panel, "Quant")
+        self.tabs.setCurrentWidget(self.table)
+        sp = self.spec_panel
+        sp.changed.connect(self._redraw)
+        sp.elements_requested.connect(self._pick_elements)
+        sp.rois_requested.connect(self._make_rois)
+        sp.integrate_requested.connect(self._integrate)
+        sp.export_figure_requested.connect(self._export_spectrum_figure)
+        sp.export_data_requested.connect(self._export_spectrum_data)
+        sp.export_roi_requested.connect(self._export_roi_table)
+        self.quant_panel.export_requested.connect(self._export_quant)
+        self.quant_panel.valences_requested.connect(self._edit_valences)
 
         self.log_view = QPlainTextEdit()
         self.log_view.setReadOnly(True)
@@ -131,10 +168,11 @@ class MainWindow(QMainWindow):
         m.addSeparator()
         self.act_export_sel = act("Export metadata (selection)…", self._export_selection)
         self.act_export_all = act("Export metadata (project)…", self._export_project)
+        self.act_export_everything = act("Export all (project)…", self._export_everything)
         self.act_methods = act("Methods text…", self._show_methods, "Ctrl+M")
         m.addSeparator()
         act("Quit", self.close, "Ctrl+Q", toolbar=False)
-        for a in (self.act_export_sel, self.act_export_all, self.act_methods):
+        for a in (self.act_export_sel, self.act_export_all, self.act_export_everything, self.act_methods):
             a.setEnabled(False)
 
     def _open_dialog(self):
@@ -154,7 +192,7 @@ class MainWindow(QMainWindow):
         self.project = project
         self.setWindowTitle(f"{APP_NAME} {__version__} — {project.path.name}")
         self._populate_tree()
-        for a in (self.act_export_sel, self.act_export_all, self.act_methods):
+        for a in (self.act_export_sel, self.act_export_all, self.act_export_everything, self.act_methods):
             a.setEnabled(True)
         self.statusBar().showMessage(str(project.path))
 
@@ -196,11 +234,23 @@ class MainWindow(QMainWindow):
             self.tree.resizeColumnToContents(c)
         self.tree.setCurrentItem(root)
 
+    def _selected_nodes(self):
+        if self.project is None:
+            return []
+        return [n for n in (self.project.find(i.data(0, ROLE_PATH)) for i in self.tree.selectedItems()) if n is not None]
+
     def _selected_node(self):
-        items = self.tree.selectedItems()
-        if not items or self.project is None:
-            return None
-        return self.project.find(items[0].data(0, ROLE_PATH))
+        nodes = self._selected_nodes()
+        return nodes[0] if nodes else None
+
+    def _selected_analyses(self) -> list[Analysis]:
+        """Analyses with a spectrum under the selection (an analysis itself, or everything below a node)."""
+        nodes = self._selected_nodes()
+        out = []
+        for s, f, a in self.project.iter_analyses() if self.project else []:
+            if a.spectrum is not None and any(n is a or n is f or n is s or n is self.project for n in nodes):
+                out.append(a)
+        return out
 
     def _on_select(self):
         node = self._selected_node()
@@ -209,6 +259,12 @@ class MainWindow(QMainWindow):
         self._show_metadata(node)
         self._show_raw(node)
         self._show_flags(node)
+        ans = self._selected_analyses()
+        if not self.spec_panel.elements_user_set:
+            self.spec_panel.blockSignals(True)
+            self.spec_panel.set_elements(sorted({z for a in ans for z in a.spectrum.z_identified}))
+            self.spec_panel.blockSignals(False)
+        self.quant_panel.show_tables([quant_table(a.quant, a.label) for a in ans if a.quant is not None])
         self._show_viewer(node)
 
     # -------------------------------------------------------------- panels
@@ -266,28 +322,122 @@ class MainWindow(QMainWindow):
                 it.setForeground(Qt.GlobalColor.darkYellow)
             self.flags.addItem(it)
         n_bad = sum(fl.level != "info" for fl in flags)
-        self.tabs.setTabText(2, f"Flags ({n_bad})" if n_bad else "Flags")
+        self.tabs.setTabText(self.tabs.indexOf(self.flags), f"Flags ({n_bad})" if n_bad else "Flags")
 
     def _show_viewer(self, node):
-        self.figure.clear()
-        note = ""
-        if isinstance(node, Field) and node.image is not None:
-            ax = self.figure.add_subplot()
+        nodes = self._selected_nodes()
+        if len(nodes) == 1 and isinstance(node, Field) and node.image is not None:
+            self._spectra = []
+            self.figure.clear()
             img = node.image
-            draw_fov_image(ax, img, DEFAULT, title=f"{node.name} ({img.detector})")
-            note = (f"Raw {img.data.dtype} {img.data.shape}, display range = full dtype range, no processing. "
-                    f"Pixel {img.pixel_um_x:.5f} × {img.pixel_um_y:.5f} µm.")
-        elif isinstance(node, Analysis) and node.spectrum is not None:
-            ax = self.figure.add_subplot()
-            sp = node.spectrum
-            draw_spectrum(ax, sp, DEFAULT)
-            ax.set_title(sp.label)
-            note = (f"{sp.n_channels} channels × {sp.ev_per_channel:g} eV, raw counts, no processing. "
-                    f"x range 0–{sp.hv_kv:g} keV (beam energy); data extend to {sp.energy_kev[-1]:.2f} keV.")
-        else:
-            self.figure.text(0.5, 0.5, "Select a field (image) or an analysis (spectrum)", ha="center", va="center")
-        self.viewer_note.setText(note)
+            draw_fov_image(self.figure.add_subplot(), img, DEFAULT, title=f"{node.name} ({img.detector})")
+            self.viewer_note.setText(f"Raw {img.data.dtype} {img.data.shape}, display range = full dtype range, no processing. "
+                                     f"Pixel {img.pixel_um_x:.5f} × {img.pixel_um_y:.5f} µm. "
+                                     f"Select an analysis (or several) for spectra.")
+            self.canvas.draw_idle()
+            return
+        self._spectra = [a.spectrum for a in self._selected_analyses()]
+        self._redraw()
+
+    def _current_rois(self):
+        try:
+            return self.spec_panel.rois()
+        except ValueError as exc:
+            self.viewer_note.setText(f"ROI table: {exc}")
+            return []
+
+    def _redraw(self):
+        if not self._spectra:
+            if not any(isinstance(n, Field) for n in self._selected_nodes()):
+                self.figure.clear()
+                self.figure.text(0.5, 0.5, "Select a field (image) or analyses (spectra)", ha="center", va="center")
+                self.canvas.draw_idle()
+            return
+        self.figure.clear()
+        opts = self.spec_panel.options(self._current_rois())
+        try:
+            rec = draw_spectra(self.figure, self._spectra, opts, DEFAULT)
+        except ValueError as exc:
+            self.figure.clear()
+            self.figure.text(0.5, 0.5, str(exc), ha="center", va="center", wrap=True)
+            self.viewer_note.setText(f"Not drawn: {exc}")
+            log.warning("spectrum view: %s", exc)
+            self.canvas.draw_idle()
+            return
+        procs = {p["mode"] for sr in rec["series"] for p in sr["processing"] if p.get("step") == "normalize"}
+        n = len(self._spectra)
+        self.viewer_note.setText(f"{n} spectrum{'s' if n > 1 else ''}; normalization: {', '.join(sorted(procs))}"
+                                 f"{'; offset ' + format(opts.stack_offset, 'g') + ' per series (display)' if opts.stack_offset else ''}"
+                                 f"{'; ' + '; '.join(rec['display_notes']) if rec['display_notes'] else ''}. Data are not modified.")
         self.canvas.draw_idle()
+
+    def _on_motion(self, event):
+        if not self._spectra or event.inaxes is None or event.xdata is None:
+            return
+        sp = self._spectra[0]
+        e = float(event.xdata)
+        i = int(round((e * 1000 - sp.offset_ev) / sp.ev_per_channel))
+        if not 0 <= i < sp.n_channels:
+            self.cursor_label.setText(f"E = {e:.3f} keV (outside acquired range)")
+            return
+        opts = self.spec_panel.options()
+        try:
+            y, _, _ = normalize(sp, opts.normalization, opts.norm_window_kev)
+            val = f"{y[i]:.5g}"
+        except ValueError:
+            val = "—"
+        tol = fwhm_ev(sp, max(e, 0.1)) / 2000
+        marked = set(self.spec_panel.elements) | set(sp.z_identified)
+        near = sorted(xlines.nearest_lines(e, sp.hv_kv, tol, limit=50), key=lambda t: (t[0].z not in marked, abs(t[1])))[:4]
+        lines = ", ".join(f"{ln.name} {ln.energy_kev:.3f} ({1000 * d:+.0f} eV)" for ln, d in near) or "no line within FWHM/2"
+        self.cursor_label.setText(f"E = {sp.energy_kev[i]:.3f} keV (ch {i})  {sp.label}: counts {int(sp.counts[i])}"
+                                  f"{'' if opts.normalization == 'none' else ', shown ' + val}  |  {lines}")
+
+    # --------------------------------------------------------- spectrum tools
+    def _pick_elements(self):
+        ans = self._selected_analyses()
+        edax = {z for a in ans for z in a.spectrum.z_identified}
+        beam = max((a.spectrum.hv_kv for a in ans), default=None)
+        dlg = PeriodicTableDialog(set(self.spec_panel.elements), edax, beam, self)
+        if dlg.exec():
+            self.spec_panel.set_elements(dlg.selected(), user=True)
+            log.info("line markers: %s", " ".join(map(str, dlg.selected())))
+
+    def _make_rois(self):
+        ans = self._selected_analyses()
+        if not ans or not self.spec_panel.elements:
+            self.viewer_note.setText("Select spectra and mark elements first.")
+            return
+        from ..io.elements import symbol
+        specs = [symbol(z) for z in self.spec_panel.elements]
+        rois, flags = batch.series_rois(ans, specs)
+        for f in flags:
+            log.warning("%s: %s", f.where, f.message)
+        self.spec_panel.set_rois(rois)
+        log.info("default ROIs for %s (line ±1 FWHM, background windows clear of lines): %s",
+                 " ".join(specs), [r.to_dict() for r in rois])
+
+    def _integrate(self):
+        ans = self._selected_analyses()
+        rois = self._current_rois()
+        if not ans or not rois:
+            return
+        res = []
+        for a in ans:
+            z_check = sorted(set(a.spectrum.z_identified) | set(self.spec_panel.elements))
+            for r in rois:
+                own = None
+                try:
+                    own = atomic_number(r.name.split()[0])
+                except ValueError:
+                    pass
+                try:
+                    res.append(integrate_roi(a.spectrum, r, check_z=z_check, own_z=own))
+                except ValueError as exc:
+                    log.error("%s, %s: %s", a.label, r.name, exc)
+        self._roi_results = res
+        self.spec_panel.show_results(res)
+        log.info("integrated %d ROI(s) on %d spectrum(s)", len(rois), len(ans))
 
     # ------------------------------------------------------------- exports
     def _ask_dir(self) -> Path | None:
@@ -313,6 +463,72 @@ class MainWindow(QMainWindow):
             return
         written = export_metadata(self.project, out)
         self.statusBar().showMessage(f"wrote {len(written)} file(s) to {out}")
+
+    def _ask_save(self, title, filt, suggested):
+        default = default_output_dir(self.project.path)
+        path, _ = QFileDialog.getSaveFileName(self, title, str(default / suggested), filt)
+        return Path(path) if path else None
+
+    def _export_spectrum_figure(self):
+        if not self._spectra:
+            return
+        base = self._ask_save("Figure base name (PDF + SVG + PNG + JSON)", "PDF (*.pdf)", "spectra.pdf")
+        if base is None:
+            return
+        opts = self.spec_panel.options(self._current_rois())
+        fig = new_figure(opts.width_mm, opts.height_mm)
+        rec = draw_spectra(fig, self._spectra, opts, DEFAULT)
+        files = save_figure(fig, base.with_suffix(""), rec)
+        self.statusBar().showMessage(f"wrote {len(files)} files: {base.with_suffix('')}.*")
+
+    def _export_spectrum_data(self):
+        if not self._spectra:
+            return
+        out = self._ask_dir()
+        if out is None:
+            return
+        n = 0
+        for sp in self._spectra:
+            stem = safe_name(sp.label.replace(" / ", "__"))
+            write_spectrum_csv(sp, out / f"{stem}.csv")
+            write_msa(sp, out / f"{stem}.msa")
+            n += 2
+        self.statusBar().showMessage(f"wrote {n} files to {out}")
+
+    def _export_roi_table(self):
+        if not self._roi_results:
+            self.viewer_note.setText("Integrate ROIs first.")
+            return
+        path = self._ask_save("ROI table", "CSV (*.csv)", f"{safe_name(self.project.name)}_roi.csv")
+        if path:
+            write_roi_csv(self._roi_results, path)
+            self.statusBar().showMessage(f"wrote {path}")
+
+    def _export_quant(self):
+        tabs = [quant_table(a.quant, a.label) for a in self._selected_analyses() if a.quant is not None]
+        if not tabs:
+            return
+        path = self._ask_save("Quant table", "Excel (*.xlsx)", f"{safe_name(self.project.name)}_quant.xlsx")
+        if path:
+            write_quant_xlsx(tabs, path.with_suffix(".xlsx"))
+            write_quant_csv(tabs, path.with_name(path.stem + "_long.csv"))
+            self.statusBar().showMessage(f"wrote {path.with_suffix('.xlsx')} and the long CSV")
+
+    def _edit_valences(self):
+        dlg = ValenceDialog(self)
+        try:
+            if dlg.exec():
+                log.info("oxide valences saved to the user config folder")
+                self._on_select()
+        except ValueError as exc:
+            QMessageBox.warning(self, APP_NAME, str(exc))
+
+    def _export_everything(self):
+        out = self._ask_dir()
+        if out is None:
+            return
+        files = export_metadata(self.project, out) + batch.export_spectra(self.project, out) + batch.export_quant(self.project, out)
+        self.statusBar().showMessage(f"wrote {len(files)} files to {out}")
 
     def _show_methods(self):
         text = methods_text(self.project)

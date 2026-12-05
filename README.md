@@ -4,16 +4,18 @@ Offline desktop app and command line for EDAX APEX `.edaxh5` SEM-EDS projects: b
 tree, read every metadata field with its unit, and export metadata, spectra, images and figures.
 Raw files are opened read-only and never modified.
 
-Status: format notes and P1 (reader, browser, metadata export, methods text). Spectra (P2) and
-images (P3) follow. The file format is documented in [docs/FORMAT.md](docs/FORMAT.md).
+Status: P1 (reader, browser, metadata, methods text) and P2 (spectra: overlay, normalization,
+line markers from xraylib, ROIs with background and Poisson uncertainties, ratios, EDAX quant as
+wt% / at% / oxide wt%, CSV / EMSA / XLSX / figure export). Images (P3) follow. The file format is documented in [docs/FORMAT.md](docs/FORMAT.md).
 
 ## Use
 
 ```
-py -3.11 -m edsapp info PATH.edaxh5
-py -3.11 -m edsapp export PATH.edaxh5 --metadata [--out FOLDER]
-py -3.11 -m edsapp methods PATH.edaxh5
-py -3.11 -m edsapp gui [PATH.edaxh5]
+edsapp info PATH.edaxh5
+edsapp export PATH.edaxh5 --all [--out FOLDER]
+edsapp export PATH.edaxh5 --roi "Se:L,Si" --ratio Se/Si --nominal nominal.csv --groups ISG,LAW --xlabel "Se (mol%)"
+edsapp methods PATH.edaxh5
+edsapp gui [PATH.edaxh5]
 ```
 
 Default output folder: `processed/<file stem>/` next to the file, or next to its `raw/` folder
