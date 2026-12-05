@@ -12,11 +12,13 @@ from .core.checks import Flag
 from .core.quant import QuantTable, quant_table
 from .core.spectrum import ROI, ROIResult, default_roi, integrate_roi, ratio
 from .export.figures import save_figure
+from .export.image import export_micrograph, write_raw_tiff
 from .export.paths import safe_name
 from .export.spectrum import write_msa, write_spectrum_csv
 from .export.tables import write_quant_csv, write_quant_xlsx, write_roi_csv
 from .io.elements import atomic_number
 from .io.model import Analysis, Project
+from .plot.image import MicrographOptions
 from .plot.ratio import RatioPoint, draw_ratio
 from .plot.spectrum import SpectrumPlotOptions, draw_spectra, new_figure
 
@@ -47,6 +49,20 @@ def export_spectra(project: Project, out: Path, overlay: bool = True) -> list[Pa
         rec = draw_spectra(fig, specs, SpectrumPlotOptions(normalization="live_time", elements=z,
                                                            emax_kev=max(s.hv_kv for s in specs)))
         written += save_figure(fig, Path(out) / "overlay_all_cps", rec)
+    return written
+
+
+def export_images(project: Project, out: Path, opts: MicrographOptions | None = None) -> list[Path]:
+    """Per field: raw TIFF (stored array, pixel size in resolution tags) + annotated figure (PDF/SVG/PNG/JSON)."""
+    written = []
+    for _, f in project.iter_fields():
+        img = f.image
+        if img is None:
+            continue
+        d = Path(out) / safe_name(f.name)
+        stem = f"{safe_name(f.name)}_{safe_name(img.detector) or 'image'}"
+        written += write_raw_tiff(img, d / f"{stem}_raw.tif")
+        written += export_micrograph(f, d / stem, opts)
     return written
 
 

@@ -36,7 +36,7 @@ def main(path: Path, out: Path) -> int:
         raise KeyError(name)
 
     def shot(name, tab):
-        win.tabs.setCurrentIndex(tab)
+        win.tabs.setCurrentWidget(tab)
         app.processEvents()
         win.canvas.draw()
         app.processEvents()
@@ -46,7 +46,22 @@ def main(path: Path, out: Path) -> int:
 
     # P1 views
     win.tree.setCurrentItem(find("Field7"))
-    shot("p1_field_Field7", win.tabs.indexOf(win.table))
+    shot("p1_field_Field7", win.table)
+    # P3: image panel on Field7: auto levels, rotate, crop to a zoom, contrast box scale bar
+    shot("p3_image_default", win.image_scroll)
+    ip = win.image_panel
+    ip._auto()
+    ip._rotate(-1)
+    ax = win.figure.axes[0]
+    v = win._view
+    ax.set_xlim(100 * v.pixel_um_x, 600 * v.pixel_um_x)
+    ax.set_ylim(900 * v.pixel_um_y, 200 * v.pixel_um_y)
+    win._crop_to_view()
+    ip.sb_box.setChecked(True)
+    ip.sb_pos.setCurrentText("lower left")
+    app.processEvents()
+    print("image note:", win.viewer_note.text())
+    shot("p3_image_auto_rot_crop", win.image_scroll)
     # P2: three LAW spectra overlaid, ROIs, integration, cursor readout
     win.tree.clearSelection()
     for f in ("Field6", "Field7", "Field8"):
@@ -61,8 +76,8 @@ def main(path: Path, out: Path) -> int:
     x, y = ax.transData.transform((1.379, 1000))
     win._on_motion(SimpleNamespace(inaxes=ax, xdata=1.379, ydata=1000, x=x, y=y))
     print("cursor:", win.cursor_label.text())
-    shot("p2_spectrum_LAW", 0)
-    shot("p2_quant_LAW", 1)
+    shot("p2_spectrum_LAW", win.spec_scroll)
+    shot("p2_quant_LAW", win.quant_panel)
     print("log lines:", win.log_view.blockCount())
     win.close()
     return 0

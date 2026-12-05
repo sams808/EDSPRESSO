@@ -24,6 +24,10 @@ from ..export.spectrum import write_msa, write_spectrum_csv
 from ..export.tables import write_quant_csv, write_quant_xlsx, write_roi_csv
 from ..io.elements import atomic_number
 from ..plot.spectrum import draw_spectra, new_figure
+from ..core.image import apply_geometry, crop_from_view_rect, view_to_raw_xy
+from ..export.image import export_micrograph, write_raw_tiff
+from ..plot.image import draw_micrograph
+from .image_panel import ImagePanel, value_at
 from .periodic_table import PeriodicTableDialog
 from .quant_panel import QuantPanel
 from .spectrum_panel import SpectrumPanel
@@ -34,7 +38,6 @@ from ..export.metadata import export_metadata, write_analysis_json
 from ..export.paths import default_output_dir, safe_name
 from ..io import open_project
 from ..io.model import Analysis, Field, Project, Specimen
-from ..plot.preview import draw_fov_image
 from ..plot.style import DEFAULT
 
 log = logging.getLogger("edsapp.gui")
@@ -79,6 +82,8 @@ class MainWindow(QMainWindow):
         self.tree.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.tree.itemSelectionChanged.connect(self._on_select)
         self._spectra = []  # spectra currently drawn
+        self._field: Field | None = None  # field whose image is drawn
+        self._view = None  # ImageView currently drawn
         self._roi_results = []
 
         self.figure = Figure(figsize=(6, 5), layout="constrained")
@@ -115,7 +120,18 @@ class MainWindow(QMainWindow):
         self.tabs.insertTab(0, scroll, "Spectrum")
         self.quant_panel = QuantPanel()
         self.tabs.insertTab(1, self.quant_panel, "Quant")
+        self.image_panel = ImagePanel()
+        self.image_scroll = QScrollArea()
+        self.image_scroll.setWidgetResizable(True)
+        self.image_scroll.setWidget(self.image_panel)
+        self.tabs.insertTab(0, self.image_scroll, "Image")
+        self.spec_scroll = scroll
         self.tabs.setCurrentWidget(self.table)
+        ip = self.image_panel
+        ip.changed.connect(self._draw_image)
+        ip.crop_to_view_requested.connect(self._crop_to_view)
+        ip.export_tiff_requested.connect(self._export_tiff)
+        ip.export_figure_requested.connect(self._export_micrograph)
         sp = self.spec_panel
         sp.changed.connect(self._redraw)
         sp.elements_requested.connect(self._pick_elements)
@@ -328,16 +344,64 @@ class MainWindow(QMainWindow):
         nodes = self._selected_nodes()
         if len(nodes) == 1 and isinstance(node, Field) and node.image is not None:
             self._spectra = []
+            if node is not self._field:
+                self.image_panel.set_image(node.image)
+            self._field = node
+            if self.tabs.currentWidget() in (self.spec_scroll, self.quant_panel):
+                self.tabs.setCurrentWidget(self.image_scroll)
+            self._draw_image()
+            return
+        self._field = None
+        self._view = None
+        self._spectra = [a.spectrum for a in self._selected_analyses()]
+        if self._spectra and self.tabs.currentWidget() is self.image_scroll:
+            self.tabs.setCurrentWidget(self.spec_scroll)
+        self._redraw()
+
+    def _draw_image(self):
+        fld = self._field
+        if fld is None:
+            return
+        self.figure.clear()
+        self.figure.set_layout_engine("none")
+        try:
+            opts = self.image_panel.options()
+            rec = draw_micrograph(self.figure, fld, opts, DEFAULT)
+            self._view = apply_geometry(fld.image, opts.geometry)
+        except ValueError as exc:
             self.figure.clear()
-            img = node.image
-            draw_fov_image(self.figure.add_subplot(), img, DEFAULT, title=f"{node.name} ({img.detector})")
-            self.viewer_note.setText(f"Raw {img.data.dtype} {img.data.shape}, display range = full dtype range, no processing. "
-                                     f"Pixel {img.pixel_um_x:.5f} × {img.pixel_um_y:.5f} µm. "
-                                     f"Select an analysis (or several) for spectra.")
+            self.figure.text(0.5, 0.5, str(exc), ha="center", va="center", wrap=True)
+            self.viewer_note.setText(f"Not drawn: {exc}")
+            log.warning("image view: %s", exc)
+            self._view = None
             self.canvas.draw_idle()
             return
-        self._spectra = [a.spectrum for a in self._selected_analyses()]
-        self._redraw()
+        img = fld.image
+        steps = [p["step"] for p in rec["processing"] if p["step"] != "display_levels"]
+        lv = rec["processing"][-1]
+        sb = rec.get("scale_bar")
+        self.viewer_note.setText(
+            f"{fld.name} ({img.detector}): stored {img.data.dtype} {img.data.shape}, pixel {img.pixel_um_x:.7g} × "
+            f"{img.pixel_um_y:.7g} µm (non-square, drawn at true aspect, not resampled). "
+            f"Shown {rec['displayed']['shape'][1]} × {rec['displayed']['shape'][0]} px = "
+            f"{rec['displayed']['width_um']:.4g} × {rec['displayed']['height_um']:.4g} µm"
+            f"{'; geometry: ' + ', '.join(steps) if steps else ''}. Display levels {lv['black']:g}–{lv['white']:g}, "
+            f"γ {lv['gamma']:g}{' (identity)' if lv['identity'] else ' (display only)'}"
+            f"{'; scale bar ' + sb['label'] if sb else ''}"
+            f"{'. ' + '; '.join(rec['notes'][1:]) if len(rec['notes']) > 1 else ''}.")
+        self.canvas.draw_idle()
+
+    def _crop_to_view(self):
+        if self._field is None or self._view is None or not self.figure.axes:
+            return
+        ax = self.figure.axes[0]
+        try:
+            geom = crop_from_view_rect(ax.get_xlim(), ax.get_ylim(), self._view)
+        except ValueError as exc:
+            self.viewer_note.setText(str(exc))
+            return
+        log.info("crop to zoom: rows %d:%d, cols %d:%d (raw pixels)", *geom.crop)
+        self.image_panel.set_geometry(geom)
 
     def _current_rois(self):
         try:
@@ -354,6 +418,7 @@ class MainWindow(QMainWindow):
                 self.canvas.draw_idle()
             return
         self.figure.clear()
+        self.figure.set_layout_engine("constrained")
         opts = self.spec_panel.options(self._current_rois())
         try:
             rec = draw_spectra(self.figure, self._spectra, opts, DEFAULT)
@@ -372,6 +437,15 @@ class MainWindow(QMainWindow):
         self.canvas.draw_idle()
 
     def _on_motion(self, event):
+        if self._field is not None and self._view is not None and event.inaxes is not None and event.xdata is not None:
+            v = self._view
+            xr, yr = view_to_raw_xy(event.xdata / v.pixel_um_x, event.ydata / v.pixel_um_y, v.raw_shape, v.geometry)
+            hit = value_at(self._field.image.data, float(xr), float(yr))
+            if hit:
+                r, c, val = hit
+                self.cursor_label.setText(f"x {event.xdata:.2f} µm, y {event.ydata:.2f} µm (shown)  |  raw pixel row {r}, "
+                                          f"col {c}: stored value {val}")
+            return
         if not self._spectra or event.inaxes is None or event.xdata is None:
             return
         sp = self._spectra[0]
@@ -523,11 +597,37 @@ class MainWindow(QMainWindow):
         except ValueError as exc:
             QMessageBox.warning(self, APP_NAME, str(exc))
 
+    def _export_tiff(self):
+        fld = self._field
+        if fld is None:
+            return
+        path = self._ask_save("Raw TIFF (stored array, unchanged)", "TIFF (*.tif)",
+                              f"{safe_name(fld.name)}/{safe_name(fld.name)}_{safe_name(fld.image.detector)}_raw.tif")
+        if path:
+            files = write_raw_tiff(fld.image, path.with_suffix(".tif"))
+            self.statusBar().showMessage(f"wrote {files[0]} (+ JSON)")
+
+    def _export_micrograph(self):
+        fld = self._field
+        if fld is None:
+            return
+        try:
+            opts = self.image_panel.options()
+        except ValueError as exc:
+            QMessageBox.warning(self, APP_NAME, str(exc))
+            return
+        base = self._ask_save("Figure base name (PDF + SVG + PNG + JSON)", "PDF (*.pdf)",
+                              f"{safe_name(fld.name)}/{safe_name(fld.name)}_{safe_name(fld.image.detector)}.pdf")
+        if base:
+            files = export_micrograph(fld, base.with_suffix(""), opts)
+            self.statusBar().showMessage(f"wrote {len(files)} files: {base.with_suffix('')}.*")
+
     def _export_everything(self):
         out = self._ask_dir()
         if out is None:
             return
-        files = export_metadata(self.project, out) + batch.export_spectra(self.project, out) + batch.export_quant(self.project, out)
+        files = (export_metadata(self.project, out) + batch.export_spectra(self.project, out)
+                 + batch.export_quant(self.project, out) + batch.export_images(self.project, out))
         self.statusBar().showMessage(f"wrote {len(files)} files to {out}")
 
     def _show_methods(self):

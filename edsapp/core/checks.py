@@ -11,6 +11,8 @@ from ..io.model import Analysis, Field
 
 # |sum(wt) - 1| above this is flagged. EDAX normalizes, so any deviation means something is off.
 WT_SUM_TOLERANCE = 0.01
+# Reporting threshold (not a physical constant): above this fraction of pixels at the dtype limit, warn.
+SATURATION_WARN_FRACTION = 0.001
 
 
 @dataclass
@@ -44,6 +46,17 @@ def check_field(fld: Field) -> list[Flag]:
             and int(ipr["TiltCorrected"]) != int(params["TiltCorrected"]):
         out.append(Flag("info", w, f"TiltCorrected differs: FOVIPR={ipr['TiltCorrected']}, "
                                    f"FOVIMAGECOLLECTIONPARAMS={params['TiltCorrected']}"))
+    img = fld.image
+    if img is not None:
+        from .image import saturation
+        sat = saturation(img.data)
+        for key, lim in (("n_at_max", "dtype_max"), ("n_at_min", "dtype_min")):
+            n = sat.get(key, 0)
+            if n:
+                frac = n / sat["n_pixels"]
+                level = "warning" if frac > SATURATION_WARN_FRACTION else "info"
+                out.append(Flag(level, w, f"{img.detector} image: {n} pixels ({100 * frac:.3g} %) at the "
+                                          f"{img.data.dtype} limit {sat[lim]:g} (possibly clipped at acquisition)"))
     return out
 
 

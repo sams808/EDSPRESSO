@@ -10,7 +10,7 @@ import numpy as np
 from matplotlib.axes import Axes
 
 from ..io.model import FovImage, Spectrum
-from .style import DEFAULT, Style
+from .style import DEFAULT, Style, image_cmap
 
 
 def draw_fov_image(ax: Axes, img: FovImage, style: Style = DEFAULT, title: str | None = None):
@@ -22,7 +22,7 @@ def draw_fov_image(ax: Axes, img: FovImage, style: Style = DEFAULT, title: str |
     extent = (0.0, cols * img.pixel_um_x, rows * img.pixel_um_y, 0.0)
     vmin, vmax = (np.iinfo(img.data.dtype).min, np.iinfo(img.data.dtype).max) \
         if np.issubdtype(img.data.dtype, np.integer) else (float(np.nanmin(img.data)), float(np.nanmax(img.data)))
-    h = ax.imshow(img.data, cmap=style.image_cmap, vmin=vmin, vmax=vmax, extent=extent,
+    h = ax.imshow(img.data, cmap=image_cmap(style.image_cmap), vmin=vmin, vmax=vmax, extent=extent,
                   interpolation="nearest", origin="upper")
     ax.set_aspect("equal")
     ax.set_xlabel("x (µm)")

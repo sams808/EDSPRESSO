@@ -20,6 +20,7 @@ log = logging.getLogger("edsapp")
 def _setup_logging(verbose: bool) -> None:
     logging.basicConfig(level=logging.INFO if verbose else logging.WARNING,
                         format="%(levelname)s %(name)s: %(message)s", stream=sys.stderr)
+    logging.getLogger("fontTools").setLevel(logging.WARNING)  # PDF font subsetting chatter
 
 
 def cmd_info(args) -> int:
@@ -61,6 +62,8 @@ def cmd_export(args) -> int:
             written += batch.export_spectra(p, out)
         if args.all or args.quant:
             written += batch.export_quant(p, out)
+        if args.all or args.images:
+            written += batch.export_images(p, out)
         if args.roi:
             pairs = [tuple(r.split("/", 1)) for r in (args.ratio or [])]
             nominal = batch.read_nominal(args.nominal) if args.nominal else None
@@ -71,7 +74,7 @@ def cmd_export(args) -> int:
             print("--ratio needs --roi with both elements")
             return 2
         if not written:
-            print("nothing selected: use --metadata, --spectra, --quant, --roi or --all")
+            print("nothing selected: use --metadata, --spectra, --quant, --images, --roi or --all")
             return 2
         for w in written:
             print(f"  wrote {w}")
@@ -99,13 +102,15 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("file", type=Path)
     p.set_defaults(func=cmd_info)
 
-    p = sub.add_parser("export", help="export metadata, spectra, quant tables, ROI tables and ratio plots")
+    p = sub.add_parser("export", help="export metadata, spectra, quant tables, images, ROI tables and ratio plots")
     p.add_argument("file", type=Path)
     p.add_argument("--out", type=Path, help="output folder (default: sibling processed/<file stem>)")
-    p.add_argument("--all", action="store_true", help="metadata + spectra + quant")
+    p.add_argument("--all", action="store_true", help="metadata + spectra + quant + images")
     p.add_argument("--metadata", action="store_true", help="per-analysis JSON + project summary CSV")
     p.add_argument("--spectra", action="store_true", help="per-analysis CSV, EMSA/MSA and figure; overlay figure")
     p.add_argument("--quant", action="store_true", help="EDAX quant as wt%%, at%%, oxide wt%% (XLSX + CSV)")
+    p.add_argument("--images", action="store_true",
+                   help="per field: raw TIFF (unchanged array, pixel size in resolution tags) + annotated figure")
     p.add_argument("--roi", help="ROI elements, same windows for all spectra, e.g. 'Se:L,Si' (family optional)")
     p.add_argument("--ratio", action="append", help="ratio of two ROI elements, e.g. 'Se/Si' (repeatable)")
     p.add_argument("--nominal", type=Path, help="CSV 'name,value' with nominal x for ratio plots (field names)")
