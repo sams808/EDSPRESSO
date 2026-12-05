@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -7,10 +7,9 @@ name = "edsapp"
 dynamic = ["version"]
 description = "Browse, process and export EDAX APEX .edaxh5 SEM-EDS projects"
 readme = "README.md"
-license = { text = "MIT" }
+license = "MIT"
 authors = [{ name = "Sami Soudani" }]
 requires-python = ">=3.11"
-# Proposed list; nothing is installed until approved.
 dependencies = [
     "h5py>=3.9",
     "numpy>=1.24",

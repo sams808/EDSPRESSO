@@ -8,3 +8,4 @@ dist/
 processed/
 figures/
 *.edaxh5
+!tests/data/*.edaxh5
