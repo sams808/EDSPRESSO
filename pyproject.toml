@@ -34,5 +34,8 @@ version = { attr = "edsapp.__version__" }
 [tool.setuptools.packages.find]
 include = ["edsapp*"]
 
+[tool.setuptools.package-data]
+edsapp = ["data/*.json", "data/*.mplstyle"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]

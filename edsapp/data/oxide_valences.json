@@ -1,0 +1,12 @@
+{
+  "_source": "ASSUMPTION, not reference data: common oxidation states used to write one oxide per cation (valence v -> MO(v/2) if v even, M2Ov if odd). Edit per glass system; a user copy in the config folder overrides this file.",
+  "_excluded_note": "null = element not converted to an oxide (anions, coating/substrate elements, oxygen itself); it is listed separately with its wt%.",
+  "Li": 1, "Be": 2, "B": 3, "C": null, "N": null, "O": null, "F": null,
+  "Na": 1, "Mg": 2, "Al": 3, "Si": 4, "P": 5, "S": 6, "Cl": null,
+  "K": 1, "Ca": 2, "Sc": 3, "Ti": 4, "V": 5, "Cr": 3, "Mn": 2, "Fe": 3, "Co": 2, "Ni": 2, "Cu": 2, "Zn": 2,
+  "Ga": 3, "Ge": 4, "As": 5, "Se": 4, "Br": null,
+  "Rb": 1, "Sr": 2, "Y": 3, "Zr": 4, "Nb": 5, "Mo": 6, "Ag": 1, "Cd": 2, "In": 3, "Sn": 4, "Sb": 3, "Te": 4, "I": null,
+  "Cs": 1, "Ba": 2, "La": 3, "Ce": 4, "Pr": 3, "Nd": 3, "Sm": 3, "Eu": 3, "Gd": 3, "Dy": 3, "Er": 3, "Yb": 3,
+  "Hf": 4, "Ta": 5, "W": 6, "Re": 7, "Os": 4, "Ir": 4, "Pt": 2, "Au": null, "Hg": 2, "Tl": 1, "Pb": 2, "Bi": 3,
+  "Th": 4, "U": 6
+}

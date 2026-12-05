@@ -1,0 +1,30 @@
+# edsapp default plot style. Override any key in <config dir>/user.mplstyle
+# (Windows: %APPDATA%\edsapp\user.mplstyle).
+font.family: sans-serif
+font.sans-serif: Arial, DejaVu Sans
+font.size: 8
+axes.labelsize: 8
+axes.titlesize: 8
+legend.fontsize: 7
+xtick.labelsize: 7
+ytick.labelsize: 7
+axes.linewidth: 0.6
+xtick.direction: in
+ytick.direction: in
+xtick.top: True
+ytick.right: True
+xtick.major.width: 0.6
+ytick.major.width: 0.6
+xtick.minor.visible: True
+ytick.minor.visible: False
+lines.linewidth: 0.8
+legend.frameon: False
+svg.fonttype: none
+pdf.fonttype: 42
+ps.fonttype: 42
+savefig.dpi: 600
+savefig.bbox: standard
+figure.dpi: 100
+mathtext.default: regular
+hatch.linewidth: 0.3
+hatch.color: 0.55
