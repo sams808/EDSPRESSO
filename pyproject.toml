@@ -1,0 +1,39 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "edsapp"
+dynamic = ["version"]
+description = "Browse, process and export EDAX APEX .edaxh5 SEM-EDS projects"
+readme = "README.md"
+license = { text = "MIT" }
+authors = [{ name = "Sami Soudani" }]
+requires-python = ">=3.11"
+# Proposed list; nothing is installed until approved.
+dependencies = [
+    "h5py>=3.9",
+    "numpy>=1.24",
+    "scipy>=1.10",
+    "matplotlib>=3.8",
+    "PySide6>=6.6",
+    "tifffile>=2023.7",
+    "openpyxl>=3.1",
+    "xraylib>=4.1",
+]
+
+[project.optional-dependencies]
+fast = ["pyqtgraph>=0.13"]
+test = ["pytest>=7"]
+
+[project.scripts]
+edsapp = "edsapp.cli:main"
+
+[tool.setuptools.dynamic]
+version = { attr = "edsapp.__version__" }
+
+[tool.setuptools.packages.find]
+include = ["edsapp*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
