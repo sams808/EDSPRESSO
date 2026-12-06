@@ -89,7 +89,7 @@ def main(path: Path) -> int:
                         spc_ds = an["SPC"]
                         spc = rec(spc_ds)
                         xml = rec(an["SPCXML"])
-                        reg = rec(an["REGION"])
+                        reg = rec(an["REGION"]) if "REGION" in an else {}
                         ah = rec(an["HOSTPARAMS"])
                         n = int(spc['NumberofZElements'])
                         za = spc['ZAtoms'][:n].tolist()
@@ -98,7 +98,10 @@ def main(path: Path) -> int:
                         print(f"      analysis {aname!r} GT={attr(an, 'GroupType')} SRT={attr(an, 'SamplingRegionType')} "
                               f"ok={attr(an, 'IsScanSuccessful')} end={ticks_to_dt(attr(an, 'ScanEndTime'))} "
                               f"collect={ticks_to_dt(spc['CollectDateTime'])} children={list(an.keys())}")
-                        print(f"        REGION=({reg['X']}, {reg['Y']}, {reg['Width']}, {reg['Height']}) "
+                        # REGION fields differ by analysis kind (FORMAT.md 7): print them by name
+                        reg_txt = (", ".join(f"{k}={reg[k]}" for k in reg.dtype.names)
+                                   if len(reg) and reg.dtype.names else "absent")
+                        print(f"        REGION({reg_txt}) "
                               f"analysis HOST stage=({ah['StageXPosition']}, {ah['StageYPosition']}) mag={ah['Magnification']} kV={ah['KV']} WD={ah['WD']}")
                         counts = spc['SpectrumCounts']
                         npts = int(spc['NumberOfPoints'])
