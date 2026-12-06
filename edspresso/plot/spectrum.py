@@ -26,7 +26,7 @@ from .style import DEFAULT, MM_PER_INCH, Style
 _RANK_HEIGHT = {1: 0.92, 2: 0.62, 3: 0.42}  # full-height marker heights (axes fraction, "top" mode): display only
 LABEL_MODES = ("above", "top", "none")
 LABEL_TEXTS = ("line", "element")  # "Si Kα" on every line, or "Si" once at the element's strongest line
-MARKER_STYLES = ("leader", "full", "none")  # short leader from the peak, full-height line, no line
+MARKER_STYLES = ("leader", "full", "none")  # leader from the peak, full-height line, no line
 LEGEND_LOCS = ("auto", "upper right", "upper left", "outside right", "below")
 # a white backing under each label: a line or a curve passing behind it never crosses the text
 _LABEL_BOX = {"boxstyle": "square,pad=0.05", "facecolor": "white", "edgecolor": "none", "alpha": 0.85}
@@ -293,11 +293,11 @@ def _draw_markers(fig, ax, opts: SpectrumPlotOptions, beam_kev, emax, drawn, sty
     lab = [it for it in items if it["text"]] if mode != "none" else []
 
     # ---- horizontal placement (independent of the y range)
-    def anchor_of(it, left):  # where the leader meets the label
-        return left - 0.5 * px_per_pt if vertical else left + it["w"] / 2
+    def anchor_of(it, left):  # where the leader meets the label: the middle of its box, centred on the line
+        return left + it["w"] / 2
 
     def want_center(it):
-        return it["x"] + 0.5 * px_per_pt + it["w"] / 2 if vertical else it["x"]
+        return it["x"]
 
     def layout_rows():
         rows, ok = [lab], True

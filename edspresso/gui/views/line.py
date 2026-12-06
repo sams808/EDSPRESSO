@@ -363,9 +363,13 @@ class LineView(DocumentView):
         menu.exec(gpos)
 
     def _spec_menu(self, gpos, e: float):
+        from ..plotkit import add_curve_actions
         menu = QMenu(self)
+        add_curve_actions(menu, self.spec, gpos, self)
         menu.addAction("Identify peak here", lambda: self.peak_clicked.emit(e))
         menu.addAction("View all", self.spec.view_all)
+        from ..plotkit import add_legend_toggle
+        add_legend_toggle(menu, self.spec)
         self._common(menu)
         a = menu.addAction("Log scale", lambda: self.spec.set_log(not self.spec.log_y))
         a.setCheckable(True)
@@ -477,7 +481,10 @@ class LineView(DocumentView):
         from .spectra import spectrum_request
         sp = self.spec_point
         what = self.spectrum_what()
-        return spectrum_request(self.ws, self.project, [sp], [f"{self.an.label}: {what}"], [theme.series_color(0, "light")], ["solid"], log_y=self.spec.log_y,
+        name = self.spec.shown_name("sel", what)
+        return spectrum_request(self.ws, self.project, [sp], [name if name != what else f"{self.an.label}: {what}"],
+                                [self.spec.shown_color("sel", theme.series_color(0, "light"))], ["solid"],
+                                log_y=self.spec.log_y,
                                 x_range=self.spec.x_range(), what=f"Spectrum: {self.an.label}, {what}",
                                 stem=f"{self.an.label.replace(' / ', '__')}_{what.replace(' ', '_')}_spectrum")
 
@@ -563,7 +570,8 @@ class LineView(DocumentView):
         return ([sp], SpectrumPlotOptions(
             yscale="log" if self.spec.log_y else "linear", emin_kev=max(0.0, lo), emax_kev=hi,
             elements=list(els.zs), marker_lines="all" if els.all_lines else "main", show_legend=False,
-            labels=[self.spectrum_what()], colors=["black"], line_width_pt=0.8,
+            labels=[self.spec.shown_name("sel", self.spectrum_what())],
+            colors=[self.spec.shown_color("sel", "black")], line_width_pt=0.8,
             element_colors={z: els.color(z, "light") for z in els.zs}, label_text="element"))
 
     def export_data(self, folder):

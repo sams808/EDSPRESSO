@@ -55,10 +55,46 @@ class Entry:
 
 
 MPL_DASH = {"solid": "-", "dash": "--", "dashdot": "-.", "dot": ":"}
+
+
+# ---- the names and colours the user gave a stored spectrum: kept in gui.ini, found again when the file is reopened
+def _kept_key(sp: Spectrum) -> str | None:
+    if "::" not in sp.source:  # derived spectra (sums, ...) have no stable identity
+        return None
+    import hashlib
+    return "spectrum_looks/" + hashlib.sha1(sp.source.encode("utf-8")).hexdigest()[:20]
+
+
+def kept_look(sp: Spectrum) -> tuple[str | None, str | None]:
+    """(name, colour) the user gave this spectrum in an earlier session, None where none was given."""
+    key = _kept_key(sp)
+    if key is None:
+        return None, None
+    from ..widgets import settings
+    raw = settings().value(key)
+    if not raw:
+        return None, None
+    name, _, color = str(raw).partition("	")
+    return (name or None), (color if color and QColor(color).isValid() else None)
+
+
+def keep_look(sp: Spectrum, name: str | None, color: str | None):
+    key = _kept_key(sp)
+    if key is None:
+        return
+    from ..widgets import settings
+    st = settings()
+    name = name if name and name != sp.label else None
+    if name or color:
+        st.setValue(key, f"{name or ''}	{color or ''}")
+    else:
+        st.remove(key)
+PER_SERIES = 8  # spectra that get their own name and colour fields in the export dialog
+AS_ABOVE = "as chosen above"
 GREYS = ("black", "0.45", "0.65", "0.3", "0.55", "0.75")
 LABEL_MODE = {"above the peaks": "above", "top of the plot": "top", "none (lines only)": "none"}
 LABEL_TEXT = {"line names (Si Kα)": "line", "element symbols (Si)": "element"}
-MARKER_STYLE = {"short leader from the peak": "leader", "full height": "full", "none": "none"}
+MARKER_STYLE = {"leader from the peak": "leader", "full height": "full", "none": "none"}
 WHICH_LINES = {"α lines": "alpha", "α and β lines": "main", "all lines": "all"}
 LOG_FLOOR = {"automatic": None, "10⁻² × the highest": 1e-2, "10⁻³ × the highest": 1e-3, "10⁻⁴ × the highest": 1e-4,
              "10⁻⁵ × the highest": 1e-5, "all data": 0.0}
@@ -90,6 +126,17 @@ def spectrum_request(ws, project, spectra: list[Spectrum], labels: list[str], co
             cols = ["black"] * len(spectra)
         elif look == "greys":
             cols = [GREYS[i % len(GREYS)] for i in range(len(spectra))]
+        names = list(labels)
+        for i in range(min(len(spectra), PER_SERIES)):  # one spectrum's own name and colour win
+            names[i] = str(s.get(f"name{i}", labels[i])).strip() or labels[i]
+            own = s.get(f"color{i}", AS_ABOVE)
+            if own != AS_ABOVE:
+                if cols is None:  # the style cycle: spell it out so one entry can change
+                    import matplotlib as mpl
+                    cyc = mpl.rcParams["axes.prop_cycle"].by_key().get("color", ["black"])
+                    cols = [cyc[k % len(cyc)] for k in range(len(spectra))]
+                cols = list(cols)
+                cols[i] = own
         mark_col = s.get("marker_colors", "element colours") == "element colours"
         floor = LOG_FLOOR.get(s.get("log_floor", "automatic"))
         yscale = "log" if log_y else "linear"
@@ -103,7 +150,7 @@ def spectrum_request(ws, project, spectra: list[Spectrum], labels: list[str], co
             yscale=yscale, normalization=norm, norm_window_kev=window if norm == "window" else None,
             stack_offset=offset * top, emin_kev=lo, emax_kev=hi, elements=list(elements.zs),
             show_markers=bool(s.get("markers", True)), marker_lines=WHICH_LINES.get(s.get("which_lines"), "main"),
-            show_legend=s.get("legend", "auto") != "none", legend_loc=s.get("legend", "auto"), labels=labels,
+            show_legend=s.get("legend", "auto") != "none", legend_loc=s.get("legend", "auto"), labels=names,
             title=s.get("title", ""), width_mm=s["width_mm"], height_mm=s["height_mm"], colors=cols, linestyles=dsh,
             line_width_pt=float(s.get("line_width", 0.8)),
             element_colors={z: elements.color(z, "light") for z in elements.zs} if mark_col else None,
@@ -117,12 +164,12 @@ def spectrum_request(ws, project, spectra: list[Spectrum], labels: list[str], co
             ExportOption("which_lines", "Lines", [lines_default] + [k for k in WHICH_LINES if k != lines_default],
                          "Which lines of each marked element are drawn"),
             ExportOption("label_mode", "Labels", list(LABEL_MODE),
-                         "Above the peaks: each label above its peak, never over another one (the y axis grows to "
-                         "fit). Top: labels hang from the top in tiers. None: lines only"),
+                         "Above the peaks: each label above its peak; crowded labels move sideways, joined to their "
+                         "line. Top: labels in a row along the top. None: lines only. Labels never overlap"),
             ExportOption("label_text", "Label text", list(LABEL_TEXT),
                          "Line names on every line, or the element symbol once (fewer labels on crowded spectra)"),
             ExportOption("marker_style", "Line style", list(MARKER_STYLE),
-                         "Short leader: a line from the peak to its label. Full height: from the axis up"),
+                         "Leader: a line from the peak up to its label. Full height: from the axis up"),
             ExportOption("label_orientation", "Orientation", ["vertical", "horizontal"], "Direction of the labels"),
             ExportOption("marker_colors", "Colours", ["element colours", "grey"],
                          "Element colours: the colour each element has on screen (right-click an element in the "
@@ -134,6 +181,12 @@ def spectrum_request(ws, project, spectra: list[Spectrum], labels: list[str], co
                          suffix=" pt"),
             ExportOption("legend", "Legend", ["auto", "upper right", "upper left", "outside right", "below", "none"],
                          "Where the names of the spectra go")]
+    for i, lab in enumerate(labels[:PER_SERIES]):
+        opts.append(ExportOption(f"name{i}", f"Name {i + 1}", lab, "The name of this spectrum in the legend",
+                                 kind="text", group="Names and colours" if i == 0 else "", remember=False))
+        opts.append(ExportOption(f"color{i}", f"Colour {i + 1}", AS_ABOVE,
+                                 "This spectrum's colour; 'as chosen above' follows the Spectra colours choice",
+                                 kind="color", remember=False))
     if log_y:
         opts.append(ExportOption("log_floor", "Log axis from", list(LOG_FLOOR),
                                  "Lower end of the log axis. Automatic: half the 2nd percentile of the values shown, "
@@ -168,7 +221,8 @@ class SpectraView(DocumentView):
         self.series.verticalHeader().setVisible(False)
         self.series.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.series.setEditTriggers(QAbstractItemView.EditTrigger.DoubleClicked | QAbstractItemView.EditTrigger.EditKeyPressed)
-        self.series.setToolTip("Tick to show, double-click a name to rename it; right-click to remove or reorder")
+        self.series.setToolTip("Tick to show; double-click a name to rename it; right-click for colour, order, "
+                               "remove. A right-click on a curve in the plot renames or recolours it too")
         self.series.itemChanged.connect(self._series_edited)
         self.series.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.series.customContextMenuRequested.connect(self._series_menu)
@@ -249,7 +303,8 @@ class SpectraView(DocumentView):
             slot = next(i for i in range(len(used) + 1) if i not in used)
             used.add(slot)
             shown.add((sp.source, sp.label))
-            self.entries.append(Entry(sp, sp.label, True, slot))
+            name, color = kept_look(sp)
+            self.entries.append(Entry(sp, name or sp.label, True, slot, color))
             added += 1
         if not added and spectra:
             return 0
@@ -354,6 +409,7 @@ class SpectraView(DocumentView):
         e = self.entries[r]
         e.visible = it.checkState() == Qt.CheckState.Checked
         e.label = it.text().strip() or e.spectrum.label
+        keep_look(e.spectrum, e.label, e.color)
         self.redraw(keep_view=True)
         self.touched.emit()
 
@@ -366,6 +422,7 @@ class SpectraView(DocumentView):
             menu.addAction("Move down", lambda: self._move(r, 1)).setEnabled(r < len(self.entries) - 1)
             menu.addAction("Remove", lambda: self.remove_entry(r))
             menu.addSeparator()
+            menu.addAction("Rename…", lambda: self._ask_rename(r))
             menu.addAction("Colour…", lambda: self._choose_color(r))
             menu.addAction("Default colour", lambda: self._set_color(r, None)).setEnabled(
                 self.entries[r].color is not None)
@@ -383,6 +440,7 @@ class SpectraView(DocumentView):
     def _set_color(self, r, color):
         if 0 <= r < len(self.entries):
             self.entries[r].color = color
+            keep_look(self.entries[r].spectrum, self.entries[r].label, color)
             self._fill_series()
             self.redraw(keep_view=True)
             self.touched.emit()
@@ -503,11 +561,37 @@ class SpectraView(DocumentView):
         if self.norm == "window":
             self.redraw(keep_view=True)
 
+    def _entry_of(self, key: str) -> int:
+        return next((r for r, en in enumerate(self.entries) if str(id(en)) == key), -1)
+
+    def rename_entry(self, r: int, name: str | None):
+        if 0 <= r < len(self.entries):
+            e = self.entries[r]
+            e.label = (name or "").strip() or e.spectrum.label
+            keep_look(e.spectrum, e.label, e.color)
+            self._fill_series()
+            self._fill_net()
+            self.redraw(keep_view=True)
+            self.touched.emit()
+
+    def _ask_rename(self, r: int):
+        from PySide6.QtWidgets import QInputDialog
+        name, ok = QInputDialog.getText(self, "Rename spectrum", "Name (on screen, in the legend and in exports):",
+                                        text=self.entries[r].label)
+        if ok:
+            self.rename_entry(r, name)
+
     def _context_menu(self, gpos, e: float):
+        from ..plotkit import add_curve_actions
         menu = QMenu(self)
         menu.setToolTipsVisible(True)
+        add_curve_actions(menu, self.plot, gpos, self,
+                          rename=lambda key, name: self.rename_entry(self._entry_of(key), name),
+                          recolor=lambda key, col: self._set_color(self._entry_of(key), col))
         menu.addAction("Identify peak here", lambda: self.peak_clicked.emit(e))
         menu.addAction("View all", self.plot.view_all)
+        from ..plotkit import add_legend_toggle
+        add_legend_toggle(menu, self.plot)
         win = self.plot.window()
         if win is not None:
             wm = menu.addMenu(f"Window {win[0]:.3f}–{win[1]:.3f} keV")

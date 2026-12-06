@@ -723,7 +723,8 @@ class MapView(DocumentView):
 
     def _show_profile(self):
         d, lines = self.profile_series()
-        self.profile_panel.set_data(d, lines, f"Counts (sum over {self.profile_width} px across)")
+        # short on screen (the panel is low; the long form clipped); the export keeps the full wording
+        self.profile_panel.set_data(d, lines, f"Counts ({self.profile_width} px wide)")
 
     def _profile_hover(self, i: int):
         if i < 0 or self.profile is None:
@@ -911,9 +912,13 @@ class MapView(DocumentView):
         return slot
 
     def _spec_menu(self, gpos, e: float):
+        from ..plotkit import add_curve_actions
         menu = QMenu(self)
+        add_curve_actions(menu, self.spec, gpos, self)
         menu.addAction("Identify peak here", lambda: self.peak_clicked.emit(e))
         menu.addAction("View all", self.spec.view_all)
+        from ..plotkit import add_legend_toggle
+        add_legend_toggle(menu, self.spec)
         menu.addAction("Whole-map spectrum", self.whole_map).setEnabled(self.sel_spec is not self.an.spectrum)
         menu.addAction("Spectrum → Compare", self.send_to_compare)
         a = menu.addAction("Log scale", lambda: self.spec.set_log(not self.spec.log_y))
@@ -1077,8 +1082,11 @@ class MapView(DocumentView):
 
     def spectrum_request(self) -> FigureRequest:
         from .spectra import spectrum_request
-        return spectrum_request(self.ws, self.project, [self.sel_spec], [f"{self.an.label}: {self.sel_what}"],
-                                [theme.series_color(0, "light")], ["solid"], log_y=self.spec.log_y,
+        name = self.spec.shown_name("sel", self.sel_what)
+        return spectrum_request(self.ws, self.project, [self.sel_spec],
+                                [name if name != self.sel_what else f"{self.an.label}: {self.sel_what}"],
+                                [self.spec.shown_color("sel", theme.series_color(0, "light"))], ["solid"],
+                                log_y=self.spec.log_y,
                                 x_range=self.spec.x_range(), what=f"Spectrum: {self.an.label}, {self.sel_what}",
                                 stem=f"{self.an.label.replace(' / ', '__')}_spectrum")
 

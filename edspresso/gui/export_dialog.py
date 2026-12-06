@@ -214,7 +214,7 @@ class ExportDialog(QDialog):
         d = o.default
         kind = o.kind or ("bool" if isinstance(d, bool) else "number" if isinstance(d, (int, float)) else "choice")
         self._kinds[o.key] = kind
-        saved = self._st.value(f"export/{self.req.kind}/{o.key}")
+        saved = self._st.value(f"export/{self.req.kind}/{o.key}") if o.remember else None
         if kind == "bool":
             w = QCheckBox(o.label)
             w.setChecked(str(saved).lower() == "true" if saved is not None else bool(d))
@@ -317,8 +317,10 @@ class ExportDialog(QDialog):
     def _remember(self, *_):
         st = self._st
         st.setValue(f"export/preset_{self.req.kind}", self.preset.currentIndex())
+        keep = {o.key for o in self.req.options if o.remember}
         for k in self.opts:
-            st.setValue(f"export/{self.req.kind}/{k}", self._option_value(k))
+            if k in keep:
+                st.setValue(f"export/{self.req.kind}/{k}", self._option_value(k))
         if PRESETS[self.preset.currentIndex()][1] is None:
             st.setValue("export/custom_width", self.width.value())
         st.setValue("export/font_pt", self.font.value())

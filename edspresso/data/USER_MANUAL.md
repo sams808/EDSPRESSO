@@ -85,7 +85,7 @@ right-click > Overlay, to overlay them. **→ Compare** (in map and line-scan vi
 | Ctrl + drag, middle drag | pan |
 | click | identify the peak under the cursor (Elements panel) |
 | double-click | the whole spectrum |
-| right-click | the menu: identify, window, stack spectra, export |
+| right-click | the menu: identify, window, stack spectra, legend, export; on a curve, also rename it or change its colour |
 
 ### Toolbar
 
@@ -95,13 +95,20 @@ right-click > Overlay, to overlay them. **→ Compare** (in map and line-scan vi
   These are display only, and the choice is recorded in every export.
 - **View all**: the whole energy range.
 
+Line labels stand in a row along the top, each centred on its line; when labels would touch, they move sideways
+and a slanted leader joins each one to its line. The legend sits under the labels (right-click > **Legend** hides it).
+
 Right-click > **Stack spectra** offsets each spectrum by 10, 25 or 50 % of the highest value (display only; the offset
 is written in the legend and in the export record).
 
 ### Series table
 
 Below the plot, the **Series** tab lists every spectrum: tick to show or hide, double-click a name to rename it,
-right-click to show only one, move it up or down, remove it, or give it its own **colour**. The **Net intensities**
+right-click to show only one, move it up or down, remove it, **rename** it, or give it its own **colour**. A
+right-click on a curve of the plot offers the same Rename and Colour for that curve (in map and line-scan views too).
+A name or colour given to a stored spectrum is kept: it comes back when the file is opened again (an empty name
+restores the stored one; **Default colour** the automatic one). The name is used in the legend, in figure exports and
+in data exports. The **Net intensities**
 tab gives, for every marked element, the net counts per second of its main line in every spectrum. The window is the
 line ± 1 FWHM, the background is taken from line-free windows on both sides, and the uncertainty is the Poisson 1 σ.
 A "!" or "✗" in a cell means a check fired (hover the cell to read it).
@@ -172,7 +179,8 @@ of dragged levels, background subtraction, and in Single mode the map over the e
 
 The spectrum of the selection appears under the maps, with the whole-map spectrum scaled to the same live time in
 grey. **Whole map** (Esc) returns to the stored sum spectrum. **→ Compare** sends the selection's spectrum to the
-Compare tab. Live times of summed pixels are nominal (from the dwell time), as APEX stores them.
+Compare tab. Live times of summed pixels are nominal (from the dwell time), as APEX stores them. Right-click the spectrum's curve
+to rename it or change its colour for this view.
 
 ### Profile tab
 
@@ -251,6 +259,7 @@ remembers its settings for each kind of figure.
 | Orientation | vertical or horizontal labels (horizontal labels that need more than one row are turned vertical, and the record says so) |
 | Colours (lines) | element colours (as on screen), or grey |
 | Spectra colours | as on screen (including colours set in the series table), black, greys, or the Okabe–Ito journal palette |
+| Names and colours | the name and colour of each of the first eight spectra, for this figure only (they start from the names on screen every time; "as chosen above" follows Spectra colours) |
 | Line width | 0.2–3 pt |
 | Legend | auto, upper right, upper left, outside right, below, none |
 | Log axis from | (log axis only) automatic, 10⁻² to 10⁻⁵ of the highest value, or all data |
@@ -306,7 +315,8 @@ recorded raises nothing: it is shown as "not recorded".
 
 - **View > Appearance**: follow the system, light, or dark. **View > Text size**: small to larger.
 - **Element colours**: right-click an element in the periodic table.
-- **Spectrum colours**: right-click a spectrum in the series table.
+- **Spectrum names and colours**: right-click a spectrum in the series table, or its curve in the plot. They are
+  kept for each file.
 - **Plot style of exported figures**: a `user.mplstyle` file in the settings folder overrides the default
   matplotlib style (Tools > Open settings folder).
 - **Oxide valences**: Tools > Oxide valences….
@@ -346,6 +356,12 @@ The mouse wheel never changes the value of a field in a panel: it scrolls the pa
 
 **The labels of my spectrum are far from their peaks.** Crowded labels are moved sideways and joined to their lines
 by slanted leaders. For fewer labels, choose element symbols, or α lines only, in the export dialog. On screen, labels that do not fit are left out, and the lines stay named in the status bar when hovered.
+
+**The legend hides part of the spectrum.** Right-click the plot > Legend hides it on screen; the export dialog has
+its own legend position.
+
+**Outline labels of a field sit away from the corner.** When two outlines are close, their labels go to the free
+corner of each outline (they never cover one another); zooming in moves them back.
 
 **Two profiles have similar colours.** Right-click the element in the periodic table and give it another colour.
 Profiles also differ by symbol.

@@ -27,6 +27,7 @@ class ExportOption:
     range: tuple[float, float, float] | None = None  # (minimum, maximum, step) of a number
     suffix: str = ""
     group: str = ""
+    remember: bool = True  # False: always start from the default (names of the spectra of this figure)
 
 
 @dataclass

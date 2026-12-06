@@ -14,7 +14,7 @@ Markers are drawn in view coordinates (their heights follow the visible range), 
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 os.environ.setdefault("PYQTGRAPH_QT_LIB", "PySide6")
 
@@ -22,7 +22,7 @@ import numpy as np  # noqa: E402
 import pyqtgraph as pg  # noqa: E402
 from PySide6.QtCore import QPointF, Qt, Signal  # noqa: E402
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QPen  # noqa: E402
-from PySide6.QtWidgets import QVBoxLayout, QWidget  # noqa: E402
+from PySide6.QtWidgets import QColorDialog, QInputDialog, QMenu, QVBoxLayout, QWidget  # noqa: E402
 
 from ..core import identify  # noqa: E402
 from ..core import lines as xlines  # noqa: E402
@@ -147,7 +147,13 @@ class SpectrumPlot(QWidget):
         lay.addWidget(self.widget)
         self.legend = self.plot.addLegend(offset=(-8, 8), labelTextSize="8pt")
         self._items: dict[str, pg.PlotDataItem] = {}
-        self._curves: list[Curve] = []
+        self._curves: list[Curve] = []  # as drawn (with the user's names and colours)
+        self._given: list[Curve] = []  # as handed in by the view
+        self.user_names: dict[str, tuple[str, str]] = {}  # key -> (name it replaces, new name)
+        self.user_colors: dict[str, str] = {}  # key -> colour chosen by the user
+        # an invisible envelope above the data: autorange leaves room for the line labels at the top
+        # cosmetic pen: a plain QPen is 1 data unit wide, and pyqtgraph pads the bounds by it (0.7 decade on log)
+        self._headroom = pg.PlotDataItem([], [], pen=pg.mkPen(QColor(0, 0, 0, 0), width=1))
         self.log_y = False
         self._x_max = 1.0
         self._markers: list[tuple] = []  # (energy, rank, label, color, style)
@@ -171,6 +177,9 @@ class SpectrumPlot(QWidget):
             self.plot.removeItem(it)
         self.legend.clear()
         self._items = {}
+        self._given = list(curves)
+        curves = [replace(c, label=self.shown_name(c.key, c.label), color=self.user_colors.get(c.key, c.color))
+                  for c in curves]
         self._curves = list(curves)
         for c in curves:
             y = self._display_y(c.y)
@@ -181,6 +190,7 @@ class SpectrumPlot(QWidget):
             self._items[c.key] = it
         self._x_max = x_max if x_max is not None else (max(float(c.x_edges[-1]) for c in curves) if curves else 1.0)
         self.empty_text.setText("")
+        self._update_headroom()
         if old_range is not None:
             self.box.setXRange(*old_range, padding=0)
         else:
@@ -188,8 +198,90 @@ class SpectrumPlot(QWidget):
         self._layout_markers()
 
     def curves(self) -> list[Curve]:
-        """The curves as handed in (y before the log display transform), in drawing order."""
+        """The curves as drawn (y before the log display transform; the user's names and colours), in order."""
         return list(self._curves)
+
+    # ---- the user's names and colours of the curves (kept while the view lives)
+    def shown_name(self, key: str, default: str) -> str:
+        """The user's name of a curve, as long as the curve still shows what it showed when renamed."""
+        old_new = self.user_names.get(key)
+        return old_new[1] if old_new is not None and old_new[0] == default else default
+
+    def shown_color(self, key: str, default: str) -> str:
+        return self.user_colors.get(key, default)
+
+    def rename_curve(self, key: str, name: str | None):
+        given = next((c for c in self._given if c.key == key), None)
+        if given is None:
+            return
+        if name and name.strip() and name.strip() != given.label:
+            self.user_names[key] = (given.label, name.strip())
+        else:
+            self.user_names.pop(key, None)
+        self.set_curves(self._given, self._x_max, keep_view=True)
+
+    def recolor_curve(self, key: str, color: str | None):
+        if color:
+            self.user_colors[key] = QColor(color).name()
+        else:
+            self.user_colors.pop(key, None)
+        self.set_curves(self._given, self._x_max, keep_view=True)
+
+    def curve_near(self, global_pos, tol_px: float = 10.0) -> Curve | None:
+        """The visible curve passing closest to a screen point (within tol_px), or None."""
+        sp = self.widget.mapToScene(self.widget.mapFromGlobal(global_pos))
+        if not self.box.sceneBoundingRect().contains(sp):
+            return None
+        x = self.box.mapSceneToView(sp).x()
+        best = None
+        for c in self._curves:
+            if not c.visible:
+                continue
+            i = int(np.searchsorted(c.x_edges, x)) - 1
+            if not 0 <= i < len(c.y):
+                continue
+            yv = float(self._display_y(np.asarray(c.y[i:i + 1]))[0])
+            if not np.isfinite(yv):
+                continue
+            d = abs(self.box.mapViewToScene(QPointF(x, yv)).y() - sp.y())
+            if d <= tol_px and (best is None or d < best[0]):
+                best = (d, c)
+        return best[1] if best else None
+
+    def _place_legend(self, below_px: float):
+        """The legend under the row of line labels (never over them)."""
+        want = (-8, 8 + int(below_px))
+        if getattr(self, "_legend_offset", None) != want:
+            self._legend_offset = want
+            self.legend.anchor(itemPos=(1, 0), parentPos=(1, 0), offset=want)
+
+    def set_legend_visible(self, on: bool):
+        self.legend.setVisible(bool(on))
+
+    def _update_headroom(self):
+        """Room above the data for the line labels: an invisible copy of the highest curve, raised (counts in the
+        y autorange of the visible x range, so it follows zooming)."""
+        if self._headroom.scene() is None:
+            self.plot.addItem(self._headroom)
+        shown = [c for c in self._curves if c.visible]
+        if not shown or not self._markers:
+            self._headroom.setData([], [])
+            return
+        top = None
+        for c in shown:
+            y = np.asarray(c.y, dtype=np.float64)
+            top = y if top is None or len(y) != len(top) else np.fmax(top, y)
+        c0 = shown[0]
+        if len(top) != len(c0.y):
+            self._headroom.setData([], [])
+            return
+        centres = 0.5 * (c0.x_edges[:-1] + c0.x_edges[1:])
+        if self.log_y:
+            with np.errstate(divide="ignore", invalid="ignore"):
+                y = np.where(top > 0, np.log10(np.where(top > 0, top, 1.0)) + 0.35, np.nan)  # 2.2x above, in decades
+        else:
+            y = top * 1.3
+        self._headroom.setData(centres, y, connect="finite")
 
     def _display_y(self, y: np.ndarray) -> np.ndarray:
         y = np.asarray(y, dtype=np.float64)
@@ -203,6 +295,7 @@ class SpectrumPlot(QWidget):
         self.plot.getAxis("left").setLogMode(self.log_y)
         for c in self._curves:
             self._items[c.key].setData(c.x_edges, self._display_y(c.y))
+        self._update_headroom()
         self.box.enableAutoRange(axis="y", enable=True)
         self._layout_markers()
 
@@ -212,11 +305,13 @@ class SpectrumPlot(QWidget):
     def set_visible(self, key: str, on: bool):
         if key in self._items:
             self._items[key].setVisible(on)
+            self._curves = [replace(c, visible=on) if c.key == key else c for c in self._curves]
+            self._update_headroom()
 
     def show_empty(self, text: str):
         for it in self._items.values():
             self.plot.removeItem(it)
-        self._items, self._curves = {}, []
+        self._items, self._curves, self._given = {}, [], []
         self.legend.clear()
         self.box.setRange(xRange=(0, 1), yRange=(0, 1), padding=0)
         self.empty_text.setText(text)
@@ -237,16 +332,22 @@ class SpectrumPlot(QWidget):
     # ------------------------------------------------------------------ markers
     def set_markers(self, markers: list[tuple]):
         """markers: (energy keV, rank, label, color, style)."""
+        had = bool(self._markers)
         self._markers = list(markers)
+        if had != bool(self._markers):
+            self._update_headroom()
         self._layout_markers()
 
     def _layout_markers(self, *_):
-        """Lines at every marker; labels only where they do not collide (main lines first, at most LABEL_TIERS
-        staggered rows). An unlabelled line is still named in the cursor readout."""
+        """Lines at every marker. Labels (main lines first, the hovered candidate before all) in a row along the
+        top, each centred on its line; crowded labels move sideways and an elbow joins them to their line. Labels
+        that do not fit are left out: their line is still named in the cursor readout."""
+        from ..plot.spectrum import _spread
         for it in self._marker_items:
             self.box.removeItem(it)
         self._marker_items = []
         if not self._markers:
+            self._place_legend(0.0)
             return
         (x0, x1), (y0, y1) = self.box.viewRange()
         w_px, h_px = max(self.box.width(), 1.0), max(self.box.height(), 1.0)
@@ -255,36 +356,50 @@ class SpectrumPlot(QWidget):
         font = QFont()
         font.setPointSizeF(7.5)
         fm = QFontMetrics(font)
-        gap_kev = (fm.height() + 1) * kev_per_px  # vertical text: its height is its width on the energy axis
-        tiers: list[list[float]] = [[] for _ in range(LABEL_TIERS)]
-        order = sorted(self._markers, key=lambda m: (m[4] != "dash", m[1], m[0]))  # hovered candidate first
-        for e, rank, label, color, style in order:
-            if not (x0 <= e <= x1):
-                continue
-            top = y0 + (y1 - y0) * RANK_HEIGHT.get(rank, 0.45)
-            seg = pg.PlotCurveItem([e, e], [y0, top], pen=pen(color, 1.0 if rank <= 2 else 0.8, style, 200))
+        lab_w = fm.height() + 2.0  # vertical text: its height is its width on the energy axis
+        inview = [m for m in self._markers if x0 <= m[0] <= x1]
+        chosen = []
+        if h_px >= 90:
+            used = 0.0
+            for m in sorted(inview, key=lambda m: (m[4] != "dash", m[1], m[0])):
+                if used + lab_w + 2 <= w_px - 4:
+                    chosen.append(m)
+                    used += lab_w + 2
+        chosen.sort(key=lambda m: m[0])
+        lengths = [fm.horizontalAdvance(m[2]) + 8.0 for m in chosen]
+        lefts, _ = _spread([(m[0] - x0) / kev_per_px for m in chosen], [lab_w] * len(chosen), 2.0, w_px - 2.0, 2.0)
+        top_y = y1 - 3 * y_per_px
+        elbow_px = 10.0
+        knee_y = top_y - (max(lengths, default=0.0) + 3.0 + elbow_px) * y_per_px  # under every label
+        self._place_legend(max(lengths, default=0.0) + elbow_px + 6.0 if chosen else 0.0)
+        bg = QColor(theme.tokens().card)
+        bg.setAlpha(215)
+        labelled = {}
+        for m, left, length in zip(chosen, lefts, lengths):
+            labelled[id(m)] = (x0 + (left + lab_w / 2) * kev_per_px, top_y - length * y_per_px)
+        for m in inview:
+            e, rank, label, color, style = m
+            p = pen(color, 1.0 if rank <= 2 else 0.8, style, 200)
+            if id(m) in labelled:
+                xa, bottom = labelled[id(m)]
+                if abs(xa - e) <= 1.0 * kev_per_px:
+                    xs, ys = [e, e], [y0, bottom - 2 * y_per_px]
+                else:  # up its energy to the knee, slanted to the label, up into it
+                    up = knee_y + elbow_px * y_per_px
+                    xs, ys = [e, e, xa, xa], [y0, knee_y, up, bottom - 2 * y_per_px]
+                txt = pg.TextItem(label, color=QColor(color), anchor=(1.0, 0.5), angle=90, fill=bg)
+                txt.setFont(font)
+                txt.setPos(xa, top_y)  # the end of the text at the top, centred on xa
+                txt.setZValue(6)
+                self.box.addItem(txt, ignoreBounds=True)
+                self._marker_items.append(txt)
+            else:
+                top = min(y0 + (y1 - y0) * RANK_HEIGHT.get(rank, 0.45), knee_y if chosen else y1)
+                xs, ys = [e, e], [y0, top]
+            seg = pg.PlotCurveItem(xs, ys, pen=p)
             seg.setZValue(5)
             self.box.addItem(seg, ignoreBounds=True)
-            self._marker_items.append(seg)
-            if h_px < 90:  # a short plot: lines only, names in the readout
-                continue
-            for k, placed in enumerate(tiers):
-                if all(abs(e - q) >= gap_kev for q in placed):
-                    ty = min(top, y1 - 2 * y_per_px) - k * (fm.horizontalAdvance("Wm Lβ1") + 6) * y_per_px
-                    if ty - (fm.horizontalAdvance(label) + 4) * y_per_px < y0:
-                        break  # no room under the top: line only
-                    # vertical text hanging down from the top of its line, just right of it (never crossed by
-                    # its own line), on a half-opaque card so other markers do not run through it
-                    bg = QColor(theme.tokens().card)
-                    bg.setAlpha(215)
-                    txt = pg.TextItem(label, color=QColor(color), anchor=(1.0, 0.0), angle=90, fill=bg)
-                    txt.setFont(font)
-                    txt.setPos(e, ty)
-                    txt.setZValue(6)
-                    self.box.addItem(txt, ignoreBounds=True)
-                    self._marker_items.append(txt)
-                    placed.append(e)
-                    break
+            self._marker_items.insert(0, seg)
 
     # ------------------------------------------------------------------ energy window
     def set_window(self, lo: float | None, hi: float | None = None):
@@ -374,3 +489,39 @@ def edges_of(energy_kev: np.ndarray) -> np.ndarray:
         return np.array([e[0] - 0.005, e[0] + 0.005]) if e.size else np.zeros(2)
     mid = 0.5 * (e[1:] + e[:-1])
     return np.concatenate([[e[0] - (mid[0] - e[0])], mid, [e[-1] + (e[-1] - mid[-1])]])
+
+
+def add_curve_actions(menu: QMenu, plot: SpectrumPlot, global_pos, parent, rename=None, recolor=None) -> Curve | None:
+    """When the right-click was on a curve: a titled group "Rename…", "Colour…", "Default colour" for it.
+    rename(key, name|None) / recolor(key, color|None) default to the plot's own names and colours."""
+    c = plot.curve_near(global_pos)
+    if c is None:
+        return None
+    rename = rename or plot.rename_curve
+    recolor = recolor or plot.recolor_curve
+    head = menu.addAction(f"Spectrum “{c.label[:48]}”")
+    head.setEnabled(False)
+
+    def ask_name():
+        name, ok = QInputDialog.getText(parent, "Rename spectrum", "Name (on screen, in the legend and in exports):",
+                                        text=c.label)
+        if ok:
+            rename(c.key, name)
+
+    def ask_color():
+        col = QColorDialog.getColor(QColor(c.color), parent, f"Colour of {c.label}")
+        if col.isValid():
+            recolor(c.key, col.name())
+
+    menu.addAction("Rename…", ask_name)
+    menu.addAction("Colour…", ask_color)
+    menu.addAction("Default colour", lambda: recolor(c.key, None))
+    menu.addSeparator()
+    return c
+
+
+def add_legend_toggle(menu: QMenu, plot: SpectrumPlot):
+    a = menu.addAction("Legend", lambda: plot.set_legend_visible(not plot.legend.isVisible()))
+    a.setCheckable(True)
+    a.setChecked(plot.legend.isVisible())
+    a.setToolTip("Names of the spectra on the plot (the export has its own legend option)")

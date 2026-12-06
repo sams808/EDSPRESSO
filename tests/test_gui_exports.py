@@ -344,3 +344,174 @@ def test_a_zoom_on_one_tile_is_shown_by_every_tile(app, win):
         for g, w in zip(got, want):
             assert abs((g[0] + g[1]) - (w[0] + w[1])) / 2 < 0.05 and g[0] <= w[0] + 0.01 and g[1] >= w[1] - 0.01, (k, got)
             assert (g[1] - g[0]) < 1.3 * (w[1] - w[0]), (k, got, want)
+
+
+# ============================================================================ spectrum names, colours, line labels
+def _spectra_view(win, app, n=3):
+    win.open_file(SPECTRA)
+    settle(app)
+    p = win.projects[-1]
+    ans = [a for _, _, a in p.iter_analyses() if a.spectrum is not None and not a.is_map and not a.is_line]
+    v = win.open_node(p, ans[:n], pin=True)
+    settle(app)
+    return v
+
+
+def _global_on_curve(plot, c):
+    from PySide6.QtCore import QPointF
+    i = int(np.argmax(c.y))
+    xm = 0.5 * (c.x_edges[i] + c.x_edges[i + 1])
+    yv = float(plot._display_y(np.asarray(c.y[i:i + 1]))[0])
+    scene = plot.box.mapViewToScene(QPointF(xm, yv))
+    return plot.widget.mapToGlobal(plot.widget.mapFromScene(scene))
+
+
+def test_on_screen_line_labels_sit_centred_on_their_lines(app, win):
+    import pyqtgraph as pg
+    win.elements.set([8, 11, 12, 13, 14, 20, 26])
+    v = _spectra_view(win, app)
+    pl = v.plot
+    for log in (False, True):
+        pl.set_log(log)
+        pl.view_all()
+        settle(app)
+        texts = [it for it in pl._marker_items if isinstance(it, pg.TextItem)]
+        tops = np.array([float(s.xData[-1]) for s in pl._marker_items if isinstance(s, pg.PlotCurveItem)])
+        kev_per_px = (pl.x_range()[1] - pl.x_range()[0]) / pl.box.width()
+        assert texts, log
+        for t in texts:
+            t.updateTransform(force=True)
+            r = t.mapRectToScene(t.boundingRect())
+            x_scene = pl.box.mapViewToScene(t.pos()).x()
+            assert abs(r.center().x() - x_scene) <= 1.5, (log, t.textItem.toPlainText(), r.center().x(), x_scene)
+            assert np.min(np.abs(tops - t.pos().x())) <= 1.01 * kev_per_px, t.textItem.toPlainText()  # a line ends under it
+        # room for the labels above the data, but not decades of it
+        top = max(float(np.nanmax(pl._display_y(c.y))) for c in pl.curves())
+        y1 = pl.box.viewRange()[1][1]
+        if log:
+            assert top + 0.2 < y1 < top + 0.6, (top, y1)
+        else:
+            assert 1.2 * top < y1 < 1.45 * top, (top, y1)
+
+
+def test_spectra_rename_and_recolour_reach_screen_table_and_export(app, win):
+    from matplotlib.colors import to_hex
+    v = _spectra_view(win, app)
+    v.rename_entry(0, "  Sample A ")
+    v._set_color(1, "#123456")
+    settle(app)
+    curves = v.plot.curves()
+    assert curves[0].label == "Sample A" and v.series.item(0, 0).text() == "Sample A"
+    assert curves[1].color.lower() == "#123456"
+    legend = [lab.text for _, lab in v.plot.legend.items]
+    assert "Sample A" in legend
+    fig, rec = _build(win, app, v.figure_request())
+    ax = fig.axes[0]
+    assert "Sample A" in [t.get_text() for t in ax.get_legend().get_texts()]
+    assert to_hex(ax.lines[1].get_color()) == "#123456"
+    v.rename_entry(0, "")  # an empty name gives the stored name back
+    assert v.entries[0].label == v.entries[0].spectrum.label
+    v._set_color(1, None)
+
+
+def test_names_and_colours_are_found_again_when_the_file_is_reopened(app, win):
+    from edspresso.gui.views.spectra import kept_look
+    v = _spectra_view(win, app, n=2)
+    sp0, sp1 = v.entries[0].spectrum, v.entries[1].spectrum
+    v.rename_entry(0, "Glass A")
+    v._set_color(1, "#2a6cca")
+    win.close_tab(win.docs.indexOf(v))
+    settle(app)
+    assert kept_look(sp0) == ("Glass A", None) and kept_look(sp1) == (None, "#2a6cca")
+    v2 = _spectra_view(win, app, n=2)
+    assert v2.entries[0].label == "Glass A" and v2.entries[1].color == "#2a6cca"
+    v2.rename_entry(0, None)
+    v2._set_color(1, None)
+    assert kept_look(sp0) == (None, None) and kept_look(sp1) == (None, None)
+
+
+def test_export_names_and_colours_are_per_figure_only(app, win):
+    from matplotlib.colors import to_hex
+    from edspresso.gui.export_dialog import ExportDialog
+    v = _spectra_view(win, app)
+    req = v.figure_request()
+    fig, _ = _build(win, app, req, name1="Only in this figure", color0="magenta")
+    ax = fig.axes[0]
+    assert "Only in this figure" in [t.get_text() for t in ax.get_legend().get_texts()]
+    assert to_hex(ax.lines[0].get_color()) == to_hex("magenta")
+    assert v.plot.curves()[1].label != "Only in this figure"  # the screen keeps its names
+    dlg = ExportDialog(req, win)
+    _set(dlg, "name1", "Only in this figure")
+    _set(dlg, "line_width", 1.5)
+    dlg._remember()
+    dlg.deleteLater()
+    again = ExportDialog(v.figure_request(), win)
+    assert again.opts["name1"].text() == v.entries[1].label  # names are never carried to the next figure
+    assert again.opts["line_width"].value() == 1.5  # ordinary options are
+    again.deleteLater()
+    settle(app)
+
+
+def test_right_click_on_a_curve_offers_rename_and_colour(app, win):
+    from PySide6.QtWidgets import QMenu
+    from edspresso.gui.plotkit import add_curve_actions, add_legend_toggle
+    v = _spectra_view(win, app, n=1)
+    c = v.plot.curves()[0]
+    menu = QMenu()
+    got = add_curve_actions(menu, v.plot, _global_on_curve(v.plot, c), v)
+    assert got is not None and got.key == c.key
+    texts = [a.text() for a in menu.actions()]
+    assert "Rename…" in texts and "Colour…" in texts and "Default colour" in texts
+    add_legend_toggle(menu, v.plot)
+    next(a for a in menu.actions() if a.text() == "Legend").trigger()
+    assert not v.plot.legend.isVisible()
+    v.plot.set_legend_visible(True)
+    # far from every curve: no curve group
+    from PySide6.QtCore import QPointF
+    far = v.plot.widget.mapToGlobal(v.plot.widget.mapFromScene(v.plot.box.mapViewToScene(
+        QPointF(v.plot.x_range()[1] * 0.99, v.plot.box.viewRange()[1][1] * 0.98))))
+    assert add_curve_actions(QMenu(), v.plot, far, v) is None
+    menu.deleteLater()
+
+
+def test_a_renamed_map_spectrum_keeps_its_name_in_the_export(app, win):
+    p, man, _ = _open_maps(win, app)
+    mv = win.open_node(p, man, pin=True)
+    win.jobs.wait(30)
+    settle(app)
+    assert mv.spec.curves()
+    key = mv.spec.curves()[0].key
+    mv.spec.rename_curve(key, "My region")
+    mv.spec.recolor_curve(key, "#2a6cca")
+    assert mv.spec.curves()[0].label == "My region" and mv.spec.curves()[0].color == "#2a6cca"
+    req = mv.spectrum_request()
+    name0 = next(o for o in req.options if o.key == "name0")
+    assert name0.default == "My region"
+    mv.spec.rename_curve(key, None)
+    assert mv.spec.curves()[0].label != "My region"
+
+
+def test_on_screen_outline_labels_do_not_overlap(app, win):
+    from edspresso.gui import theme
+    p, _, _ = _open_maps(win, app)
+    fld = next(f for _, f in p.iter_fields())
+    fv = win.open_node(p, fld, pin=True)
+    settle(app)
+    tile = next(iter(fv.canvas.tiles.values()))
+    (x0, x1), (y0, y1) = tile.box.viewRange()
+    cx, cy, s = (x0 + x1) / 2, (y0 + y1) / 2, 0.1 * (x1 - x0)
+    shapes = [("area", (cx, cy, s, s), theme.series_color(i, "light"), f"Selected Area {i + 1}", False) for i in range(4)]
+    shapes.append(("spot", (cx, cy, 0, 0), theme.series_color(5, "light"), "Spot 1", False))
+    fv.canvas.set_shapes(shapes)
+    settle(app)
+    texts = [it for it in tile.overlays if getattr(it, "_label_of", None)]
+    assert len(texts) == 5
+    for t in texts:
+        t.updateTransform(force=True)
+    rects = [t.mapRectToScene(t.boundingRect()) for t in texts]
+    view = tile.box.sceneBoundingRect()
+    for i, r in enumerate(rects):
+        assert view.contains(r), texts[i].textItem.toPlainText()
+        for j in range(i):
+            inter = r.intersected(rects[j])
+            assert inter.width() * inter.height() < 1.0, (texts[i].textItem.toPlainText(), texts[j].textItem.toPlainText())

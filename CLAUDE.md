@@ -86,7 +86,9 @@ Venv in `.venv` (Python 3.11, editable install `pip install -e ".[test]"`):
 - GUI structure (2026-12 rework): `gui/main_window.py` = workspace (document tabs with VSCode-like preview tabs,
   docks Project `navigator.py`, Elements `elements_panel.py`, Details `details.py`, hidden by default). One
   `ElementSet` shared by every view (stable colour per marked element; colours the user picks are kept in the
-  settings key `element_colors`). Maps and line profiles follow the marked elements (opening a map or a line scan
+  settings key `element_colors`). Names/colours given to a stored spectrum are kept per `Spectrum.source` under `spectrum_looks/<sha1>`
+  (`views/spectra.kept_look`); right-click on a curve = `plotkit.add_curve_actions`. Export per-series names/colours are
+  `ExportOption(remember=False)`. On-screen outline labels are placed in pixels at every zoom (`TileCanvas._place_labels`). Maps and line profiles follow the marked elements (opening a map or a line scan
   marks its stored elements). Profiles (line view and map line tool) are drawn by `profiles.ProfilePanel`.
   User manual: `edspresso/data/USER_MANUAL.md` (Help > User manual, F1); keep it current with every GUI change.
   Map tiles are never linked with setXLink/setYLink (aspect lock + links = runaway range): `TileCanvas._sync_from`.

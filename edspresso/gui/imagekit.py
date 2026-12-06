@@ -315,6 +315,8 @@ class TileCanvas(QWidget):
             # setYLink: with the aspect locked, linked boxes of slightly different sizes correct each other's range
             # in turn and the range grows without bound (tiles shrink to thumbnails)
             box.sigRangeChangedManually.connect(lambda *_, b=box: self._sync_from(b))
+            # outline labels are pixel-sized: their free place changes with the zoom
+            box.sigTransformChanged.connect(lambda *_, t=tile: self._place_labels(t))
         if colorbar and n == 1:
             t = self.tiles[self._order[0]]
             if t.spec.cmap is not None and t.spec.values is not None and t.spec.values.ndim == 2:
@@ -484,12 +486,60 @@ class TileCanvas(QWidget):
                     f.setBold(hi)
                     txt.setFont(f)
                     txt.setPos(x, y)
+                    txt._label_of = (kind, (x, y, w, h))
+                    txt._label_hi = bool(hi)
                     items.append(txt)
                 for it in items:
                     it._extra = True
                     it.setZValue(30)
                     tile.box.addItem(it, ignoreBounds=True)
                     tile.overlays.append(it)
+            self._place_labels(tile)
+
+    @staticmethod
+    def _label_candidates(kind: str, r: QRectF, th: float) -> list[tuple[float, float, float, float]]:
+        """Places for one label around its outline, in scene pixels: (x, y, anchor x, anchor y), best first."""
+        if kind == "spot":
+            c = r.center()
+            near = [(c.x() + 7, c.y(), 0.0, 0.5), (c.x() - 7, c.y(), 1.0, 0.5),
+                    (c.x(), c.y() - 7, 0.5, 1.0), (c.x(), c.y() + 7, 0.5, 0.0)]
+            return near + [(c.x(), c.y() - 7 - th, 0.5, 1.0), (c.x(), c.y() + 7 + th, 0.5, 0.0)]
+        near = [(r.left(), r.top(), 0.0, 1.0), (r.left(), r.bottom(), 0.0, 0.0),
+                (r.right(), r.top(), 1.0, 1.0), (r.right(), r.bottom(), 1.0, 0.0),
+                (r.left(), r.top(), 0.0, 0.0), (r.right(), r.top(), 1.0, 0.0)]
+        # one text line further out: outlines that share a corner (or are drawn twice) still get free places
+        return near + [(r.left(), r.top() - th, 0.0, 1.0), (r.left(), r.bottom() + th, 0.0, 0.0),
+                       (r.right(), r.top() - th, 1.0, 1.0), (r.right(), r.bottom() + th, 1.0, 0.0)]
+
+    def _place_labels(self, tile: "_Tile"):
+        """Each outline label goes to the free place nearest its outline's top-left corner: no label sits on
+        another one or leaves the tile when another place avoids it. In screen pixels, redone at every zoom."""
+        texts = [it for it in tile.overlays if getattr(it, "_label_of", None) is not None]
+        if not texts:
+            return
+        box = tile.box
+        view = box.sceneBoundingRect()
+        placed: list[QRectF] = []
+        for txt in sorted(texts, key=lambda t: not t._label_hi):  # stable: highlighted first, then file order
+            kind, (x, y, w, h) = txt._label_of
+            r = QRectF(box.mapViewToScene(QPointF(x, y)), box.mapViewToScene(QPointF(x + w, y + h))).normalized()
+            size = txt.textItem.boundingRect()
+            tw, th = size.width(), size.height()
+            best = None
+            for rank, (sx, sy, ax, ay) in enumerate(self._label_candidates(kind, r, th)):
+                rect = QRectF(sx - ax * tw, sy - ay * th, tw, th)
+                cost = rank * 1.0
+                for o in placed:
+                    i = rect.intersected(o)
+                    cost += 10.0 * i.width() * i.height()
+                inside = rect.intersected(view)
+                cost += 5.0 * (tw * th - inside.width() * inside.height())
+                if best is None or cost < best[0]:
+                    best = (cost, sx, sy, ax, ay, rect)
+            _, sx, sy, ax, ay, rect = best
+            txt.setAnchor((ax, ay))
+            txt.setPos(box.mapSceneToView(QPointF(sx, sy)))
+            placed.append(rect)
 
     def set_cursor(self, x: float | None, y: float | None):
         """A small cross at the same place on every tile (compare layers pixel by pixel)."""
