@@ -253,7 +253,7 @@ class Analysis(Node):
         net = np.asarray(rec["NetIntensities"][:n], dtype=np.float64)
         processing = []
         # Some map quant records store weight PERCENT (sum exactly 100) and net intensities in counts; verified on
-        # MapsSample against the APEX report an APEX report (FORMAT.md 5, "Two quant conventions").
+        # a real project against an APEX report of the same map (FORMAT.md 5, "Two quant conventions").
         if n and abs(float(wt.sum()) - 100.0) < PERCENT_SUM_TOLERANCE:
             wt = wt / 100.0
             processing.append(f"WeightFractions stored as percent (sum {float(rec['WeightFractions'][:n].sum()):.4f}):"

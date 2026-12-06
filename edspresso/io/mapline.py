@@ -4,7 +4,7 @@ Every size (lines, points, channels, frames) comes from the file: maps of 128 x 
 1024 x 800 pixels occur in one project (docs/FORMAT.md 8). The spectrum cube `SPD` is never read whole by
 default: a 1024 x 800 x 1500 cube is 1.2 GB. Window maps, region sums and pixel spectra stream it in row blocks.
 
-Verified facts used here (docs/FORMAT.md 8-9, `tools/survey_maps_lines.py` on MapsSample.edaxh5):
+Verified facts used here (docs/FORMAT.md 8-9, `tools/survey_maps_lines.py` on a real project):
 - SPD: (lines, points) of uint8[channels]; channel i of every pixel has the energy of channel i of the map's SPC
   (the cube summed over pixels equals SPC.SpectrumCounts[:channels] exactly, in all 11 maps).
 - ROIs/<label>.dat = sum of SPD over channels RoiStartChan..RoiEndChan INCLUSIVE, exactly, in all 11 maps.

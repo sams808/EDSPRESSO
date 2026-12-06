@@ -13,3 +13,7 @@ figures/
 .claude/
 !edspresso/data/selftest.edaxh5
 !edspresso/data/selftest_maps.edaxh5
+# real data and private notes never go in the public repository
+docs/dumps/
+PROMPT_claude_code.md
+tests/local_paths.json

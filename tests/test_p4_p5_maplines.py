@@ -1,12 +1,14 @@
 """P4 maps / P5 line scans: reader, checks, exports.
 
 tests/data/synthetic_maps.edaxh5 (real layout, synthetic counts; tools/make_fixture_maps.py) always runs.
-Real-file tests use MapsSample.edaxh5 (override: EDSPRESSO_MAPS_FILE) and skip when it is absent.
+Real-file tests read a project with maps and a line scan (tests/local_paths.json "maps_file" or EDSPRESSO_MAPS_FILE)
+and skip when it is absent.
 """
 
 from __future__ import annotations
 
 import csv
+import json
 import os
 from pathlib import Path
 
@@ -20,8 +22,9 @@ from edspresso.io.reader import open_project
 
 DATA = Path(__file__).parent / "data"
 SYNTH = DATA / "synthetic_maps.edaxh5"
-REAL = Path(os.environ.get("EDSPRESSO_MAPS_FILE", r"C:\data"
-                                                  r"\MapsSample.edaxh5"))
+_LOCAL_FILE = Path(__file__).with_name("local_paths.json")
+LOCAL = json.loads(_LOCAL_FILE.read_text(encoding="utf-8")) if _LOCAL_FILE.is_file() else {}
+REAL = Path(os.environ.get("EDSPRESSO_MAPS_FILE") or LOCAL.get("maps_file") or "maps-file-not-set")
 real = pytest.mark.skipif(not REAL.is_file(), reason=f"real map file not found: {REAL}")
 
 
@@ -159,24 +162,24 @@ def test_region_and_point_spectra(synth):
 
 # ------------------------------------------------------------------ real file
 @pytest.fixture(scope="module")
-def sample2():
+def real_maps():
     p = open_project(REAL)
     yield p
     p.close()
 
 
 @real
-def test_real_kinds(sample2):
+def test_real_kinds(real_maps):
     kinds = {}
-    for _, _, a in sample2.iter_analyses():
+    for _, _, a in real_maps.iter_analyses():
         kinds[a.kind] = kinds.get(a.kind, 0) + 1
     assert kinds == {"Selected Area": 30, "Map": 11, "Full Area": 1, "Line scan": 1}
 
 
 @real
-def test_real_map_sizes_vary_and_element_maps_match(sample2):
+def test_real_map_sizes_vary_and_element_maps_match(real_maps):
     sizes = set()
-    for _, _, a in sample2.iter_analyses():
+    for _, _, a in real_maps.iter_analyses():
         if a.is_map:
             m = a.map_data
             sizes.add((m.n_points, m.n_lines))
@@ -188,28 +191,31 @@ def test_real_map_sizes_vary_and_element_maps_match(sample2):
 
 
 @real
-def test_real_percent_quant_is_converted_and_reported(sample2):
-    a = next(a for _, _, a in sample2.iter_analyses() if a.label == "Area 6 / Live Map 1")
+def test_real_percent_quant_is_converted_and_reported(real_maps):
+    a = next(a for _, _, a in real_maps.iter_analyses() if a.label == "Area 6 / Live Map 1")
     q = a.quant
     assert float(q.wt_frac.sum()) == pytest.approx(1.0, abs=1e-5)
     assert any("percent" in p for p in q.processing)
-    # APEX report an APEX report (this analysis): values in tests/local_paths.json
+    # the APEX report of this map (an independent source); its values live in the local JSON, not in the repository
+    chk = LOCAL.get("maps_report_check")
+    if not chk:
+        pytest.skip("no maps_report_check in tests/local_paths.json")
     from edspresso.core.quant import quant_table
     t = quant_table(q, a.label)
-    si = next(r for r in t.rows if r.symbol == "Si")
-    assert 100 * si.at_frac == pytest.approx(0.0, abs=0.2)
-    assert 100 * si.wt_rel_unc == pytest.approx(0.0, abs=0.06)
+    row = next(r for r in t.rows if r.symbol == chk["symbol"])
+    assert 100 * row.at_frac == pytest.approx(chk["at_pct"], abs=0.2)
+    assert 100 * row.wt_rel_unc == pytest.approx(chk["error_pct"], abs=0.06)
 
 
 @real
-def test_real_phase_disagreement_is_flagged(sample2):
-    a = next(a for _, _, a in sample2.iter_analyses() if a.label == "Area 5 / Live Map 1")
+def test_real_phase_disagreement_is_flagged(real_maps):
+    a = next(a for _, _, a in real_maps.iter_analyses() if a.label == "Area 5 / Live Map 1")
     assert any("match no listed phase" in f.message and f.level == "warning" for f in check_analysis(a))
 
 
 @real
-def test_real_line(sample2):
-    a = next(a for _, _, a in sample2.iter_analyses() if a.is_line)
+def test_real_line(real_maps):
+    a = next(a for _, _, a in real_maps.iter_analyses() if a.is_line)
     ln = a.line_data
     assert ln.length_um == pytest.approx(12.2, abs=1e-3)
     assert ln.n_points == 62

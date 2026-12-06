@@ -5,8 +5,10 @@ but replaces every measured array with synthetic values (seeded Poisson counts) 
 pixels so the fixture stays small. Derived datasets are recomputed from the synthetic cube so the file is
 self-consistent exactly like a real one (FORMAT.md 8-9): ROI maps = inclusive window sums, CPS = per-pixel totals,
 SPC.SpectrumCounts = cube sum, LSD sum = SPC, CSV.ElementCounts = ROI profiles, phase spectra = sums of their
-pixels. Compound records (acquisition settings, EDAX quant results, ROI windows) are kept as stored. The real file is
-opened read-only.
+pixels. Compound records keep their layout and acquisition settings, but no measured or identifying value leaves the
+real file: quant results (weight fractions, net intensities, errors, uncertainties; the stored sum convention, 1 or
+100, is kept), phase ratios, project / specimen / user names and record ids are replaced by synthetic values
+(`scrub`). The real file is opened read-only.
 
 Usage:
     py -3.11 tools/make_fixture_maps.py REAL.edaxh5 [OUT] [--map "Area 4/Live Map 2"] [--line "Area 5/LineScan 1"]
@@ -34,13 +36,54 @@ def set_attr(obj, key, value):
     obj.attrs[key] = np.asarray([value], dtype=np.asarray(old).dtype)
 
 
+# Measured values inside compound records: replaced by `scrub` wherever they occur
+QUANT_FIELDS = ("WeightFraction", "WeightFractions", "NetIntensities", "IntensityErrors", "Uncertainities")
+SYNTH_IDS = iter(f"00000000-0000-4000-8000-{i:012d}" for i in range(1, 10000))
+
+
+def scrub(rec):
+    """Synthetic quant values in a record (in place): fractions with the stored sum convention kept, positive
+    intensities, small relative errors. Only the entries the record actually uses (non-zero) are filled."""
+    names = rec.dtype.names or ()
+    for f in QUANT_FIELDS:
+        if f not in names:
+            continue
+        v = rec[f][0]
+        used = np.flatnonzero(v)
+        if used.size == 0:
+            continue
+        if f.startswith("WeightFraction"):
+            total = 100.0 if float(v.sum()) > 2.0 else 1.0  # percent or fraction, as stored (FORMAT.md 5)
+            w = RNG.uniform(1.0, 10.0, used.size)
+            v[used] = total * w / w.sum()
+        elif f == "NetIntensities":
+            v[used] = RNG.uniform(50.0, 5000.0, used.size)
+        else:
+            v[used] = RNG.uniform(0.005, 0.2, used.size)
+        rec[f][0] = v
+    return rec
+
+
 def write_record(dst_group, name, src_ds, **changes):
     rec = src_ds[()].copy()
     for k, v in changes.items():
         rec[k][0] = v
+    scrub(rec)
     ds = dst_group.create_dataset(name, data=rec)
     copy_attrs(src_ds, ds)
     return ds
+
+
+def anonymise(group, name):
+    """Synthetic name, user and ids on a project / specimen / field group."""
+    a = group.attrs
+    a["Name"] = np.array([name], dtype=object)
+    for k in ("Id", "LastActiveSpecimenId"):
+        if k in a:
+            a[k] = np.array([next(SYNTH_IDS)], dtype=object)
+    if "UserFirstName" in a:
+        a["UserFirstName"] = np.array(["Test"], dtype=object)
+        a["UserLastName"] = np.array(["Fixture"], dtype=object)
 
 
 def synthetic_spectrum(n_channels, peaks, scale):
@@ -129,7 +172,15 @@ def build_map(src, dst_field):
         sel = (overlay == colors[n]) if n != "Unallocated" else (overlay == -1)
         for suffix in (".Ratios", ".xml"):
             s_ds = src["PHASES"][n + suffix]
-            d = pg.create_dataset(n + suffix, data=s_ds[()])
+            data = s_ds[()]
+            if suffix == ".Ratios" and data.dtype.names and "Percantage" in data.dtype.names:
+                data = data.copy()
+                total = float(data["Percantage"].sum())  # the stored scale (fractions in the verified file)
+                w = RNG.uniform(1.0, 10.0, data.shape[0])
+                data["Percantage"] = total * w / w.sum()
+            elif data.dtype.names:
+                data = scrub(data.copy())  # phase quant records (.xml) carry the same fields as SPCXML
+            d = pg.create_dataset(n + suffix, data=data)
             copy_attrs(s_ds, d)
         p_counts = np.zeros(src["SPC"].dtype["SpectrumCounts"].shape, dtype=np.int32)
         p_counts[:n_ch] = cube[sel].sum(axis=0, dtype=np.int64)  # synthetic phase sum spectrum
@@ -193,14 +244,18 @@ def main():
     with h5py.File(args.real.resolve(), "r") as rf, h5py.File(args.out, "w") as wf:
         proj_src = next(v for v in rf.values() if isinstance(v, h5py.Group))
         spec_src = next(v for v in proj_src.values() if isinstance(v, h5py.Group))
-        proj = wf.create_group(proj_src.name.strip("/"))
+        proj = wf.create_group("SynthMaps")
         copy_attrs(proj_src, proj)
-        spec = proj.create_group(spec_src.name.rsplit("/", 1)[-1])
+        anonymise(proj, "SynthMaps")
+        spec = proj.create_group("spec")
         copy_attrs(spec_src, spec)
+        anonymise(spec, "spec")
         for which, builder in ((args.map, build_map), (args.line, build_line)):
             fname, aname = which.split("/")
             fld = spec[fname] if fname in spec else build_field(spec_src[fname], spec, fname)
             builder(spec_src[fname][aname], fld)
+            anonymise(fld, fname)
+            fld[aname].attrs["Id"] = np.array([next(SYNTH_IDS)], dtype=object)
     print(f"wrote {args.out} ({args.out.stat().st_size} bytes) from {args.real.resolve()} (opened read-only)")
 
 

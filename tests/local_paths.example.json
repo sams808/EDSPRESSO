@@ -1,0 +1,55 @@
+{
+  "reference_file": "C:/path/to/reference.edaxh5",
+  "maps_file": "C:/path/to/a project with maps and a line scan.edaxh5",
+  "maps_report_check": {
+    "analysis": "Area 6 / Live Map 1",
+    "symbol": "Si",
+    "at_pct": 0.0,
+    "error_pct": 0.0,
+    "_note": "at% and Error % of one element in the APEX report of that analysis"
+  },
+  "reference_check": {
+    "_note": "expected values of the reference file (from APEX); tests/test_reference_file.py reads them",
+    "project": "",
+    "product_version": "",
+    "specimens": [
+      ""
+    ],
+    "fields": [
+      "",
+      ""
+    ],
+    "hv_kv": 0.0,
+    "image_shape": [
+      0,
+      0
+    ],
+    "detector": "",
+    "pixel_um": [
+      0.0,
+      0.0
+    ],
+    "alt_field": "a field whose SPCXML has the alternative field order",
+    "alt_live_time_s": 0.0,
+    "alt_wd_mm": 0.0,
+    "alt_takeoff_deg": 0.0,
+    "resolution_ev": 0.0,
+    "alt_collect_time": "YYYY-MM-DD hh:mm:ss",
+    "alt_symbols": [
+      ""
+    ],
+    "alt_shells": [
+      ""
+    ],
+    "alt_peak_strips": 0,
+    "alt_zero_result": "",
+    "alt_scale_bar_um": 0,
+    "alt_info_bar": "",
+    "alt_saturated_pixels": 0,
+    "methods_strings": [
+      ""
+    ],
+    "methods_not_in_file": 0,
+    "metadata_files": 0
+  }
+}
