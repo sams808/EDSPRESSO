@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+import os
 import sys
 from pathlib import Path
 
@@ -105,8 +106,31 @@ def cmd_gui(args) -> int:
     return run(args.file)
 
 
+COMMANDS = ("info", "export", "methods", "gui")
+
+
+def _as_gui_args(argv: list[str]) -> list[str]:
+    """No command means the GUI (a double-clicked app); a lone .edaxh5 path means `gui PATH` (Windows 'Open with',
+    a file association). macOS LaunchServices may add a '-psn_…' argument: dropped."""
+    argv = [a for a in argv if not a.startswith("-psn_")]
+    if not argv:
+        return ["gui"]
+    if argv[0] not in COMMANDS and not argv[0].startswith("-") and argv[0].lower().endswith(".edaxh5"):
+        return ["gui", *argv]
+    return argv
+
+
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(prog=APP_NAME.lower(), description="EDAX APEX .edaxh5 browser / exporter")
+    for name in ("stdout", "stderr"):  # a windowed frozen app has no console: print() must not fail
+        if getattr(sys, name) is None:
+            setattr(sys, name, open(os.devnull, "w", encoding="utf-8"))
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if "--selftest" in argv:
+        return _selftest(argv)
+    argv = _as_gui_args(argv)
+    ap = argparse.ArgumentParser(prog=APP_NAME.lower(), description="EDAX APEX .edaxh5 browser / exporter",
+                                 epilog="--selftest [--platform offscreen|native] [--out FILE.json]: check this "
+                                        "installation (exit code 0 = every check passed)")
     ap.add_argument("--version", action="version", version=f"{APP_NAME} {__version__}")
     ap.add_argument("-v", "--verbose", action="store_true", help="log every read and write")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -147,6 +171,20 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
     _setup_logging(args.verbose)
     return args.func(args)
+
+
+def _selftest(argv: list[str]) -> int:
+    ap = argparse.ArgumentParser(prog=f"{APP_NAME.lower()} --selftest",
+                                 description="check this installation: imports, the bundled sample file, every export, "
+                                             "the window; exit code 0 when every check passed, 1 otherwise")
+    ap.add_argument("--selftest", action="store_true")
+    ap.add_argument("--platform", choices=["offscreen", "native"], default="offscreen",
+                    help="Qt platform of the window checks (native = the real windowing system)")
+    ap.add_argument("--out", type=Path, help="write the JSON report here")
+    ap.add_argument("--no-gui", action="store_true", help="skip the window checks")
+    args = ap.parse_args(argv)
+    from .selftest import run
+    return run(out=args.out, platform=args.platform, gui=not args.no_gui)
 
 
 if __name__ == "__main__":

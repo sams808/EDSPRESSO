@@ -1,0 +1,8 @@
+# bash on a Mac refuses CRLF scripts; cmd and Inno Setup expect CRLF
+*.sh text eol=lf
+packaging/macos_first_launch.txt text eol=lf
+*.bat text eol=crlf
+*.iss text eol=crlf
+*.edaxh5 binary
+*.icns binary
+*.ico binary

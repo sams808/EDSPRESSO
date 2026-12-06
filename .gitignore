@@ -3,6 +3,7 @@ __pycache__/
 *.egg-info/
 .pytest_cache/
 .venv/
+.venv-build/
 build/
 dist/
 processed/
@@ -10,3 +11,5 @@ figures/
 *.edaxh5
 !tests/data/*.edaxh5
 .claude/
+!edspresso/data/selftest.edaxh5
+!edspresso/data/selftest_maps.edaxh5

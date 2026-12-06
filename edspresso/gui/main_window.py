@@ -6,6 +6,7 @@ non-modal read-only windows, remembered window state, drag-and-drop)."""
 from __future__ import annotations
 
 import logging
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -50,7 +51,8 @@ from ..io import open_project
 from ..io.model import Analysis, Field, Project, Specimen
 from ..plot.style import DEFAULT
 from . import theme
-from .widgets import copy_menu, enable_copy_menu, install_no_wheel, settings, wrapping_label
+from .shortcuts import key_text, native_text
+from .widgets import copy_menu, enable_copy_menu, install_no_wheel, open_folder, settings, wrapping_label
 
 log = logging.getLogger("edspresso.gui")
 ROLE_PATH = Qt.ItemDataRole.UserRole
@@ -91,6 +93,16 @@ def fmt(v) -> str:
     return str(v)
 
 
+def menu_actions(widget) -> list[QAction]:
+    """Every action of a menu bar or menu, submenus (and their own menu actions) included."""
+    out = []
+    for a in widget.actions():
+        out.append(a)
+        if a.menu() is not None:
+            out += menu_actions(a.menu())
+    return out
+
+
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -112,8 +124,8 @@ class MainWindow(QMainWindow):
                                  "Magnification as stored by APEX", "Live time of the spectrum (s)"]):
             self.tree.headerItem().setToolTip(c, tip)
         self.tree.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
-        self.tree.setToolTip("Click a field for its image, an analysis for its spectrum; "
-                             "Ctrl/Shift-click to overlay several spectra; right-click for more")
+        self.tree.setToolTip(native_text("Click a field for its image, an analysis for its spectrum; "
+                                         "Ctrl/Shift-click to overlay several spectra; right-click for more"))
         self.tree.itemSelectionChanged.connect(self._on_select)
         self.tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.tree.customContextMenuRequested.connect(self._tree_menu_at)
@@ -262,7 +274,7 @@ class MainWindow(QMainWindow):
         self._build_actions()
         self._restore_state()
         self._show_empty()
-        self.statusBar().showMessage(EMPTY_HINT, 8000)
+        self.statusBar().showMessage(native_text(EMPTY_HINT), 8000)
 
     # ---------------------------------------------------------------- actions
     # Small slot factories: a closure per action, accepting and ignoring whatever the signal sends.
@@ -283,13 +295,16 @@ class MainWindow(QMainWindow):
             self._toggle_tree_column(col, bool(on))
         return slot
 
-    def _act(self, menu, text, slot, tip, shortcut=None):
+    def _act(self, menu, text, slot, tip, shortcut=None, role=QAction.MenuRole.NoRole):
         a = QAction(text, self)
         a.triggered.connect(slot)
         a.setToolTip(tip)
         a.setStatusTip(tip)
         if shortcut:
             a.setShortcut(QKeySequence(shortcut))
+        # macOS: only Quit and About go to the application menu. Qt's default text heuristic would also move any
+        # entry whose text starts with 'settings', 'options', 'setup' or 'quit' (e.g. 'Open settings folder')
+        a.setMenuRole(role)
         menu.addAction(a)
         return a
 
@@ -312,13 +327,14 @@ class MainWindow(QMainWindow):
         self.act_export_all = self._act(ex, "Metadata of the project…", self._export_project,
                                         "Summary CSV + one JSON file per analysis")
         m.addSeparator()
-        self._act(m, "Quit", self.close, "Close EDSPRESSO", "Ctrl+Q")
+        self.act_quit = self._act(m, "Quit", self.close, f"Close {APP_NAME}", "Ctrl+Q", QAction.MenuRole.QuitRole)
         # View
         v = mb.addMenu("&View")
         v.setToolTipsVisible(True)
         ap = v.addMenu("Appearance")
         self._scheme_group = QActionGroup(self)
-        for key, label in (("system", "Follow Windows"), ("light", "Light"), ("dark", "Dark")):
+        system = {"darwin": "macOS", "win32": "Windows"}.get(sys.platform, "the system")
+        for key, label in (("system", f"Follow {system}"), ("light", "Light"), ("dark", "Dark")):
             a = self._act(ap, label, self._call(self.set_scheme, key), f"{label} colours")
             a.setCheckable(True)
             a.setData(key)
@@ -327,7 +343,7 @@ class MainWindow(QMainWindow):
         self._size_group = QActionGroup(self)
         for key in theme.TEXT_SIZES_PT:
             a = self._act(ts, key.capitalize(), self._call(self.set_text_size, key),
-                          f"{theme.TEXT_SIZES_PT[key]} pt interface text")
+                          f"{theme.point_size(key)} pt interface text")
             a.setCheckable(True)
             a.setData(key)
             self._size_group.addAction(a)
@@ -335,6 +351,7 @@ class MainWindow(QMainWindow):
         self.act_log = self.log_dock.toggleViewAction()
         self.act_log.setText("Log panel")
         self.act_log.setShortcut(QKeySequence("Ctrl+L"))
+        self.act_log.setMenuRole(QAction.MenuRole.NoRole)
         v.addAction(self.act_log)
         self._act(v, "Reset layout", self._reset_layout, "Default panel sizes and positions")
         # Tools
@@ -352,7 +369,8 @@ class MainWindow(QMainWindow):
         hm = mb.addMenu("&Help")
         hm.setToolTipsVisible(True)
         self._act(hm, "Keyboard shortcuts", self._show_shortcuts, "List of keyboard shortcuts", "F1")
-        self._act(hm, f"About {APP_NAME}", self._show_about, "Version, author, licence and libraries")
+        self.act_about = self._act(hm, f"About {APP_NAME}", self._show_about, "Version, author, licence and libraries",
+                                   role=QAction.MenuRole.AboutRole)
 
         tb = self.addToolBar("Main")
         tb.setObjectName("main_toolbar")
@@ -362,7 +380,7 @@ class MainWindow(QMainWindow):
         for a, short in ((self.act_open, "Open"), (self.act_export_everything, "Export all"),
                          (self.act_methods, "Methods text")):
             m_ = QAction(short, self)
-            m_.setToolTip(f"{a.toolTip()} ({a.shortcut().toString()})" if not a.shortcut().isEmpty() else a.toolTip())
+            m_.setToolTip(f"{a.toolTip()} ({key_text(a.shortcut())})" if not a.shortcut().isEmpty() else a.toolTip())
             m_.triggered.connect(a.trigger)
             a.changed.connect(self._mirror_enabled(a, m_))
             m_.setEnabled(a.isEnabled())
@@ -373,6 +391,9 @@ class MainWindow(QMainWindow):
         for a in self._project_actions:
             a.setEnabled(False)
         self._refresh_recent()
+        for a in menu_actions(self.menuBar()):  # submenus and Qt's own actions too: no heuristic moves on macOS
+            if a.menuRole() == QAction.MenuRole.TextHeuristicRole:
+                a.setMenuRole(QAction.MenuRole.NoRole)
 
     # ------------------------------------------------------- window state
     def _restore_state(self):
@@ -470,7 +491,10 @@ class MainWindow(QMainWindow):
             a.triggered.connect(self._call(self.open_file, Path(p)))
         if items:
             self.recent_menu.addSeparator()
-            self.recent_menu.addAction("Clear list", lambda: (self._settings.setValue("recent", []), self._refresh_recent()))
+            self.recent_menu.addAction("Clear list", lambda: (self._settings.setValue("recent", []),
+                                                              self._refresh_recent()))
+        for a in self.recent_menu.actions():  # a file named 'settings…' must stay in this menu on macOS
+            a.setMenuRole(QAction.MenuRole.NoRole)
         self.recent_menu.setEnabled(bool(items))
 
     # -------------------------------------------------------- drag & drop
@@ -1015,7 +1039,7 @@ class MainWindow(QMainWindow):
         self.figure.clear()
         self.figure.set_layout_engine("none")
         self.figure.set_facecolor(t.paper)
-        self.figure.text(0.5, 0.5, text or (EMPTY_HINT if self.project is None else
+        self.figure.text(0.5, 0.5, text or (native_text(EMPTY_HINT) if self.project is None else
                                             "Select a field for its image, or one or more analyses for their spectra"),
                          ha="center", va="center", color=t.muted, fontsize=11, wrap=True)
         self.viewer_note.setText("")
@@ -1361,23 +1385,24 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------------------- help
     def _open_config_dir(self):
-        from PySide6.QtCore import QUrl
-        from PySide6.QtGui import QDesktopServices
-
         from ..config import user_dir
         d = user_dir()
         d.mkdir(parents=True, exist_ok=True)
-        QDesktopServices.openUrl(QUrl.fromLocalFile(str(d)))
+        if not open_folder(d):
+            self.statusBar().showMessage(f"could not open the folder: {d}", 10000)
 
-    def _show_shortcuts(self):
-        rows = [(a.text().replace("&", ""), a.shortcut().toString()) for a in self.findChildren(QAction)
+    def shortcuts_text(self, platform: str | None = None) -> str:
+        """Help > Keyboard shortcuts: every action with a shortcut, keys as this platform writes them (⌘ on macOS)."""
+        rows = [(a.text().replace("&", ""), key_text(a.shortcut(), platform)) for a in self.findChildren(QAction)
                 if not a.shortcut().isEmpty()]
         rows.sort(key=lambda r: r[1])
-        text = "\n".join(f"{k:<14}{t}" for t, k in rows)
+        return "\n".join(f"{k:<14}{t}" for t, k in rows)
+
+    def _show_shortcuts(self):
         box = QMessageBox(self)
         box.setWindowTitle("Keyboard shortcuts")
-        box.setText(f"<pre>{text}</pre>The mouse wheel scrolls the side panels and never changes a value: "
-                    f"type it, use the arrows, or the Up/Down keys.")
+        box.setText(f"<pre>{self.shortcuts_text()}</pre>The mouse wheel scrolls the side panels and never changes a "
+                    f"value: type it, use the arrows, or the Up/Down keys.")
         box.setModal(False)
         box.show()
 

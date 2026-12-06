@@ -1,0 +1,512 @@
+name: build
+
+# The expensive part, kept out of every push (private repository: macOS minutes are billed 10x, Windows 2x):
+# by hand (gh workflow run build.yml --ref <branch>) and for a v* tag only.
+#   tests-macos    the test suite and the self-test from source on macOS 15 (Apple silicon)
+#   build-windows  frozen EDSPRESSO.exe + edspresso-cli.exe: version resource, licences, self-tests (offscreen and
+#                  native), headless CLI; per-user setup: silent install, installed self-tests, shortcuts, .edaxh5
+#                  association opened through Explorer's verb, upgrade, uninstall (user settings kept); portable zip
+#   build-macos    EDSPRESSO.app for arm64 (macos-15) and x86_64 (macos-15-intel): ad-hoc signature, architecture,
+#                  measured minimum macOS (packaging/min_macos.txt), Info.plist document type, self-test direct, native
+#                  and through `open` (the Finder way, cwd '/'), an .edaxh5 sent as an Apple Event, disk image
+#   test-macos     each disk image on macOS 15, macOS 26 and macOS 15 Intel: mounted read-only, self-tests from the
+#                  image, copy to Applications, quarantine add/remove, .edaxh5 opened by LaunchServices, and
+#                  packaging/install_mac.sh end to end against the quarantined disk image
+#   checksums      SHA256SUMS.txt of the installers + the install kit (install_mac.sh, the two install guides)
+#   release        on a v* tag: a DRAFT GitHub release with every asset (publishing stays the owner's decision)
+# Every job has a timeout, and every step that runs the frozen app one of 5 to 10 minutes: a frozen app that waits on a
+# window fails the run instead of holding a billed runner. A bash step runs with -e: each check is a command of its own.
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  PYTHONIOENCODING: utf-8
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+
+jobs:
+  tests-macos:
+    runs-on: macos-15
+    timeout-minutes: 25
+    env:
+      QT_QPA_PLATFORM: offscreen
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install
+        run: python -m pip install -e ".[test]"
+      - name: Tests
+        timeout-minutes: 15
+        run: python -m pytest -q -rs
+      - name: Self-test from source (offscreen and native Cocoa)
+        timeout-minutes: 5
+        run: |
+          python -m edspresso --selftest --out selftest-source-macos.json
+          env -u QT_QPA_PLATFORM python -m edspresso --selftest --platform native --out selftest-source-macos-native.json
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: selftest-tests-macos
+          path: selftest-*.json
+          if-no-files-found: ignore
+
+  build-windows:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install (non-editable, pinned, clean environment)
+        run: python -m pip install ".[build]" -c packaging/constraints.txt
+      - name: Version
+        id: v
+        shell: bash
+        run: echo "version=$(python packaging/specutil.py version)" >> "$GITHUB_OUTPUT"
+      - name: Freeze
+        timeout-minutes: 25
+        run: pyinstaller --noconfirm --clean packaging/edspresso.spec
+      - name: Version resource, licences, build provenance, xraylib extension
+        timeout-minutes: 5
+        shell: pwsh
+        run: |
+          $v = "${{ steps.v.outputs.version }}"
+          foreach ($exe in "EDSPRESSO.exe", "edspresso-cli.exe") {
+            $vi = (Get-Item "dist\EDSPRESSO\$exe").VersionInfo
+            "$exe : $($vi.ProductName) $($vi.ProductVersion) / $($vi.FileVersion), $($vi.CompanyName), $($vi.LegalCopyright)"
+            if ($vi.ProductVersion -ne "$v.0" -or $vi.FileVersion -ne "$v.0") { throw "$exe carries version $($vi.ProductVersion), not $v.0" }
+          }
+          foreach ($f in "LICENSE", "THIRD_PARTY_LICENSES.txt", "LICENSES\LGPL-3.0.txt", "LICENSES\xraylib-BSD.txt",
+                         "_internal\edspresso\licenses\THIRD_PARTY_LICENSES.txt", "_internal\edspresso\_build.json",
+                         "_internal\edspresso\data\selftest.edaxh5", "_internal\edspresso\data\edspresso.mplstyle") {
+            if (-not (Test-Path "dist\EDSPRESSO\$f")) { throw "dist\EDSPRESSO\$f is missing" }
+          }
+          if (-not (Get-ChildItem -Recurse dist\EDSPRESSO\_internal -Filter "_xraylib*.pyd")) { throw "no _xraylib extension in the bundle" }
+          Get-Content dist\EDSPRESSO\_internal\edspresso\_build.json
+          "bundle: {0:N0} MB" -f ((Get-ChildItem -Recurse dist\EDSPRESSO | Measure-Object Length -Sum).Sum / 1MB)
+      - name: Frozen self-test (offscreen, console twin; nothing written into the application folder)
+        timeout-minutes: 5
+        shell: pwsh
+        run: |
+          $before = (Get-ChildItem -Recurse dist\EDSPRESSO | Measure-Object).Count
+          & dist\EDSPRESSO\edspresso-cli.exe --selftest --out selftest-frozen-offscreen.json
+          if ($LASTEXITCODE -ne 0) { throw "frozen self-test failed ($LASTEXITCODE)" }
+          $after = (Get-ChildItem -Recurse dist\EDSPRESSO | Measure-Object).Count
+          if ($before -ne $after) { throw "the self-test wrote into the application folder ($before -> $after files)" }
+      - name: Frozen self-test (native Windows platform, windowed EDSPRESSO.exe)
+        timeout-minutes: 5
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath "dist\EDSPRESSO\EDSPRESSO.exe" -ArgumentList "--selftest --platform native --out `"$PWD\selftest-frozen-native.json`"" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { Get-Content selftest-frozen-native.json -ErrorAction SilentlyContinue; throw "native self-test failed ($($p.ExitCode))" }
+          $j = Get-Content selftest-frozen-native.json -Raw | ConvertFrom-Json
+          if (-not $j.ok -or $j.qt_platform -ne "windows") { throw "native self-test: ok=$($j.ok) on $($j.qt_platform)" }
+          "frozen native self-test: $($j.checks.Count) checks ok on $($j.qt_platform), build $($j.build.describe)"
+      - name: Headless CLI from the frozen build
+        timeout-minutes: 5
+        shell: pwsh
+        run: |
+          $cli = "dist\EDSPRESSO\edspresso-cli.exe"
+          $sample = "dist\EDSPRESSO\_internal\edspresso\data\selftest.edaxh5"
+          & $cli --version
+          if ($LASTEXITCODE -ne 0) { throw "--version failed" }
+          $out = & $cli info $sample | Out-String
+          if ($LASTEXITCODE -ne 0 -or $out -notmatch "Synth") { throw "info failed" }
+          & $cli export $sample --all --out "$env:RUNNER_TEMP\cli export"
+          if ($LASTEXITCODE -ne 0) { throw "export --all failed" }
+          foreach ($ext in "csv", "msa", "pdf", "svg", "png", "xlsx", "tif", "json") {
+            if (-not (Get-ChildItem -Recurse "$env:RUNNER_TEMP\cli export" -Filter "*.$ext")) { throw "export --all wrote no .$ext" }
+          }
+          & $cli info "$env:RUNNER_TEMP\no such file.edaxh5" 2>$null
+          if ($LASTEXITCODE -eq 0) { throw "a missing file must not exit 0" }
+          exit 0
+      - name: Installer (Inno Setup 6, per user)
+        timeout-minutes: 10
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress; if ($LASTEXITCODE -ne 0) { throw "choco install innosetup failed" } }
+          & $iscc /Q "/DMyAppVersion=${{ steps.v.outputs.version }}" packaging\edspresso.iss
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed" }
+          Get-Item "dist\EDSPRESSO-${{ steps.v.outputs.version }}-windows-x64-setup.exe" | Format-List Name, Length
+      - name: Silent per-user install (Start menu, desktop shortcut, .edaxh5 association)
+        timeout-minutes: 5
+        shell: pwsh
+        run: |
+          $setup = (Get-Item "dist\EDSPRESSO-${{ steps.v.outputs.version }}-windows-x64-setup.exe").FullName
+          $app = "$env:LOCALAPPDATA\Programs\EDSPRESSO"
+          $p = Start-Process -FilePath $setup -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CURRENTUSER /TASKS=desktopicon,assoc /LOG=`"$PWD\install.log`"" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { Get-Content install.log; throw "install failed ($($p.ExitCode))" }
+          $startLnk = "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\EDSPRESSO\EDSPRESSO.lnk"
+          $deskLnk = Join-Path ([Environment]::GetFolderPath('Desktop')) "EDSPRESSO.lnk"
+          foreach ($f in "$app\EDSPRESSO.exe", "$app\edspresso-cli.exe", "$app\LICENSE", "$app\THIRD_PARTY_LICENSES.txt", $startLnk, $deskLnk,
+                         "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{64078C50-C1A6-42F1-96ED-15BF04100B16}_is1",
+                         "HKCU:\Software\Classes\EDSPRESSO.edaxh5\shell\open\command") {
+            if (-not (Test-Path $f)) { throw "$f missing after the install" }
+          }
+          if ((Get-ItemProperty "HKCU:\Software\Classes\.edaxh5").'(default)' -ne "EDSPRESSO.edaxh5") { throw ".edaxh5 is not associated" }
+          "open command: $((Get-ItemProperty 'HKCU:\Software\Classes\EDSPRESSO.edaxh5\shell\open\command').'(default)')"
+      - name: Installed self-tests (windowed native, console twin offscreen)
+        timeout-minutes: 5
+        shell: pwsh
+        run: |
+          $app = "$env:LOCALAPPDATA\Programs\EDSPRESSO"
+          $p = Start-Process -FilePath "$app\EDSPRESSO.exe" -ArgumentList "--selftest --platform native --out `"$PWD\selftest-installed-native.json`"" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "installed native self-test failed ($($p.ExitCode))" }
+          & "$app\edspresso-cli.exe" --selftest --out selftest-installed.json
+          if ($LASTEXITCODE -ne 0) { throw "installed self-test failed" }
+      - name: An .edaxh5 opened through the Explorer association (ShellExecute 'open')
+        timeout-minutes: 5
+        shell: pwsh
+        run: |
+          $app = "$env:LOCALAPPDATA\Programs\EDSPRESSO"
+          $file = "$env:RUNNER_TEMP\double clicked é.edaxh5"
+          Copy-Item "$app\_internal\edspresso\data\selftest.edaxh5" $file
+          $probe = "$PWD\probe-association.json"
+          $env:EDSPRESSO_OPEN_PROBE = $probe
+          Start-Process -FilePath $file                      # what a double-click in Explorer does
+          for ($i = 0; $i -lt 150 -and -not (Test-Path $probe); $i++) { Start-Sleep -Seconds 1 }
+          Remove-Item Env:\EDSPRESSO_OPEN_PROBE
+          if (-not (Test-Path $probe)) { throw "EDSPRESSO did not report an opened file within 150 s" }
+          Start-Sleep -Seconds 3
+          $j = Get-Content $probe -Raw | ConvertFrom-Json
+          $j | Format-List
+          if ($j.via -ne "argv" -or (Split-Path $j.opened -Leaf) -ne (Split-Path $file -Leaf)) { throw "the association did not open the file" }
+      - name: Upgrade over the installed copy (the old runtime is wiped)
+        timeout-minutes: 5
+        shell: pwsh
+        run: |
+          $setup = (Get-Item "dist\EDSPRESSO-${{ steps.v.outputs.version }}-windows-x64-setup.exe").FullName
+          $app = "$env:LOCALAPPDATA\Programs\EDSPRESSO"
+          Set-Content "$app\_internal\stale.txt" "left by an older version"
+          $p = Start-Process -FilePath $setup -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CURRENTUSER" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "upgrade failed ($($p.ExitCode))" }
+          if (Test-Path "$app\_internal\stale.txt") { throw "the upgrade kept the old _internal (stale.txt)" }
+          & "$app\edspresso-cli.exe" --version
+          if ($LASTEXITCODE -ne 0) { throw "edspresso-cli --version failed after the upgrade" }
+      - name: Uninstall (app, shortcuts, association and uninstall entry go; the user's settings stay)
+        timeout-minutes: 5
+        shell: pwsh
+        run: |
+          $app = "$env:LOCALAPPDATA\Programs\EDSPRESSO"
+          New-Item -ItemType Directory -Force "$env:APPDATA\edspresso" | Out-Null
+          Set-Content "$env:APPDATA\edspresso\ci-marker.txt" "keep"
+          Start-Process -FilePath "$app\unins000.exe" -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART" -Wait
+          for ($i = 0; $i -lt 60 -and (Test-Path $app); $i++) { Start-Sleep -Seconds 1 }
+          if (Test-Path $app) { Get-ChildItem -Recurse $app | Select-Object -First 20; throw "uninstall left $app" }
+          $deskLnk = Join-Path ([Environment]::GetFolderPath('Desktop')) "EDSPRESSO.lnk"
+          foreach ($f in $deskLnk, "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\EDSPRESSO\EDSPRESSO.lnk",
+                         "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{64078C50-C1A6-42F1-96ED-15BF04100B16}_is1",
+                         "HKCU:\Software\Classes\EDSPRESSO.edaxh5") {
+            if (Test-Path $f) { throw "uninstall left $f" }
+          }
+          $ext = Get-ItemProperty "HKCU:\Software\Classes\.edaxh5" -ErrorAction SilentlyContinue
+          if ($ext -and $ext.'(default)' -eq "EDSPRESSO.edaxh5") { throw "uninstall left the .edaxh5 association" }
+          if (-not (Test-Path "$env:APPDATA\edspresso\ci-marker.txt")) { throw "uninstall removed the user's settings folder" }
+          "install / self-tests / association / upgrade / uninstall ok"
+      - name: Portable zip (unpacked into a new folder, self-test from there)
+        timeout-minutes: 8
+        shell: pwsh
+        run: |
+          $zip = "dist\EDSPRESSO-${{ steps.v.outputs.version }}-windows-x64.zip"
+          Compress-Archive -Path dist\EDSPRESSO -DestinationPath $zip
+          $dir = "$env:RUNNER_TEMP\EDSPRESSO portable"
+          Expand-Archive -Path $zip -DestinationPath $dir
+          & "$dir\EDSPRESSO\edspresso-cli.exe" --selftest --out selftest-zip.json
+          if ($LASTEXITCODE -ne 0) { throw "self-test from the portable zip failed" }
+          Get-Item $zip | Format-List Name, Length
+      - uses: actions/upload-artifact@v7
+        with:
+          name: EDSPRESSO-windows
+          path: |
+            dist/EDSPRESSO-*-windows-x64-setup.exe
+            dist/EDSPRESSO-*-windows-x64.zip
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: selftest-windows-build
+          path: |
+            selftest-*.json
+            probe-*.json
+            install.log
+          if-no-files-found: ignore
+
+  build-macos:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {runner: macos-15, arch: arm64}
+          - {runner: macos-15-intel, arch: x86_64}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install (non-editable, pinned, clean environment)
+        run: python -m pip install ".[build]" -c packaging/constraints.txt
+      - name: Version
+        id: v
+        run: echo "version=$(python packaging/specutil.py version)" >> "$GITHUB_OUTPUT"
+      - name: Freeze
+        timeout-minutes: 25
+        run: pyinstaller --noconfirm --clean packaging/edspresso.spec
+      - name: Signature, architecture, measured minimum macOS, Info.plist, licences, xraylib extension
+        timeout-minutes: 5
+        run: |
+          APP=dist/EDSPRESSO.app
+          codesign --force --deep --sign - "$APP"
+          codesign --verify --deep --strict --verbose=2 "$APP"
+          file "$APP/Contents/MacOS/EDSPRESSO"
+          /usr/libexec/PlistBuddy -c 'Print' "$APP/Contents/Info.plist"
+          DECLARED=$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$APP/Contents/Info.plist")
+          test "$DECLARED" = "$(python packaging/specutil.py min-macos)"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Contents/Info.plist")" = "${{ steps.v.outputs.version }}"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleDocumentTypes:0:LSItemContentTypes:0' "$APP/Contents/Info.plist")" = "edu.wsu.edspresso.edaxh5"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :UTImportedTypeDeclarations:0:UTTypeTagSpecification:public.filename-extension:0' "$APP/Contents/Info.plist")" = "edaxh5"
+          # every bundled Mach-O: no file may need a newer macOS than min_macos.txt promises, each carries the arch
+          python packaging/macos_minos.py "$APP" --check packaging/min_macos.txt --arch ${{ matrix.arch }}
+          test -f "$APP/Contents/Resources/edspresso/licenses/THIRD_PARTY_LICENSES.txt"
+          test -f "$APP/Contents/Resources/edspresso/licenses/LICENSE"
+          test -f "$APP/Contents/Resources/edspresso/data/selftest.edaxh5"
+          find "$APP" -name '_xraylib*.so' | grep .
+          cat "$APP/Contents/Resources/edspresso/_build.json"
+          du -sh "$APP"
+      - name: Self-test, direct (offscreen and native Cocoa)
+        timeout-minutes: 6
+        run: |
+          dist/EDSPRESSO.app/Contents/MacOS/EDSPRESSO --selftest --out "$PWD/selftest-${{ matrix.arch }}-offscreen.json"
+          dist/EDSPRESSO.app/Contents/MacOS/EDSPRESSO --selftest --platform native --out "$PWD/selftest-${{ matrix.arch }}-native.json"
+      - name: Self-test through `open` (LaunchServices, the way Finder starts the app)
+        timeout-minutes: 5
+        run: |
+          open -W -n dist/EDSPRESSO.app --args --selftest --platform native --out "$PWD/selftest-${{ matrix.arch }}-open.json"
+          python -c "import json,sys; d=json.load(open(sys.argv[1])); print(d['qt_platform'], d['cwd'], d['machine'], sum(c['ok'] for c in d['checks']), '/', len(d['checks'])); sys.exit(0 if d['ok'] and d['cwd'] == '/' and d['qt_platform'] == 'cocoa' and d['machine'] == sys.argv[2] else 1)" "selftest-${{ matrix.arch }}-open.json" ${{ matrix.arch }}
+      - name: An .edaxh5 sent to the app as an Apple Event (open -a, like a drop on the Dock icon)
+        timeout-minutes: 5
+        run: |
+          F="$RUNNER_TEMP/sent from Finder é.edaxh5"
+          cp dist/EDSPRESSO.app/Contents/Resources/edspresso/data/selftest.edaxh5 "$F"
+          # open -a takes an application name or an absolute path (a relative path is looked up as a name)
+          open -W -n --env EDSPRESSO_OPEN_PROBE="$PWD/probe-${{ matrix.arch }}-apple-event.json" -a "$PWD/dist/EDSPRESSO.app" "$F"
+          cat "probe-${{ matrix.arch }}-apple-event.json"
+          # macOS hands the path over in decomposed Unicode (e + combining accent): names are compared NFC
+          python -c "import json,sys,os,unicodedata as u; n=lambda p: u.normalize('NFC', os.path.basename(p)); d=json.load(open(sys.argv[1])); sys.exit(0 if d['via'] == 'QFileOpenEvent' and n(d['opened']) == n(sys.argv[2]) else 1)" "probe-${{ matrix.arch }}-apple-event.json" "$F"
+      - name: Disk image
+        timeout-minutes: 8
+        run: |
+          chmod +x packaging/make_dmg.sh
+          packaging/make_dmg.sh dist/EDSPRESSO.app "dist/EDSPRESSO-${{ steps.v.outputs.version }}-macos-${{ matrix.arch }}.dmg"
+          ls -la dist/*.dmg
+      - uses: actions/upload-artifact@v7
+        with:
+          name: EDSPRESSO-macos-${{ matrix.arch }}
+          path: dist/EDSPRESSO-*-macos-${{ matrix.arch }}.dmg
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: selftest-macos-build-${{ matrix.arch }}
+          path: |
+            selftest-*.json
+            probe-*.json
+          if-no-files-found: ignore
+
+  test-macos:
+    needs: build-macos
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {runner: macos-15, arch: arm64}
+          - {runner: macos-26, arch: arm64}
+          - {runner: macos-15-intel, arch: x86_64}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: packaging
+      - uses: actions/download-artifact@v8
+        with:
+          name: EDSPRESSO-macos-${{ matrix.arch }}
+          path: pkg
+      - name: Mount read-only, check the image, architecture, minimum macOS
+        timeout-minutes: 5
+        run: |
+          sw_vers; uname -m
+          MNT="$RUNNER_TEMP/edspresso-dmg"
+          mkdir -p "$MNT"
+          hdiutil attach -readonly -nobrowse -mountpoint "$MNT" "$(ls pkg/*.dmg)"
+          ls -la "$MNT"
+          test -L "$MNT/Applications"
+          for f in "If macOS blocks EDSPRESSO.txt" install_mac.sh LICENSE THIRD_PARTY_LICENSES.txt LICENSES/LGPL-3.0.txt; do
+            test -f "$MNT/$f" || { echo "$f is missing from the disk image"; exit 1; }
+          done
+          grep -q "Open Anyway" "$MNT/If macOS blocks EDSPRESSO.txt"
+          grep -q "xattr -dr com.apple.quarantine" "$MNT/If macOS blocks EDSPRESSO.txt"
+          grep -q "macOS $(tr -d '[:space:]' < packaging/min_macos.txt) (Sequoia) or later" "$MNT/If macOS blocks EDSPRESSO.txt"
+          codesign --verify --deep --strict --verbose=2 "$MNT/EDSPRESSO.app"
+          python3 packaging/macos_minos.py "$MNT/EDSPRESSO.app" --check packaging/min_macos.txt --arch ${{ matrix.arch }}
+      - name: Self-test from the read-only image, directly
+        timeout-minutes: 5
+        run: |
+          "$RUNNER_TEMP/edspresso-dmg/EDSPRESSO.app/Contents/MacOS/EDSPRESSO" --selftest --out "$PWD/selftest-${{ matrix.runner }}-image.json"
+      - name: Self-test from the read-only image, the Finder way (open, LaunchServices)
+        timeout-minutes: 5
+        run: |
+          MNT="$RUNNER_TEMP/edspresso-dmg"
+          open -W -n "$MNT/EDSPRESSO.app" --args --selftest --platform native --out "$PWD/selftest-${{ matrix.runner }}-image-open.json"
+          python3 -c "import json,sys; d=json.load(open(sys.argv[1])); print('open:', d['qt_platform'], 'cwd', d['cwd']); sys.exit(0 if d['ok'] and d['cwd'] == '/' and d['qt_platform'] == 'cocoa' else 1)" "selftest-${{ matrix.runner }}-image-open.json"
+          codesign --verify --deep --strict "$MNT/EDSPRESSO.app"
+          spctl --assess --type execute -vv "$MNT/EDSPRESSO.app" || echo "Gatekeeper: not notarised (expected; see the first-launch note)"
+          hdiutil detach "$MNT"
+      - name: Copy to Applications, native self-test, .edaxh5 opened by LaunchServices, quarantine workaround
+        timeout-minutes: 6
+        run: |
+          MNT="$RUNNER_TEMP/edspresso-dmg"
+          hdiutil attach -readonly -nobrowse -mountpoint "$MNT" "$(ls pkg/*.dmg)"
+          mkdir -p "$HOME/Applications"
+          ditto "$MNT/EDSPRESSO.app" "$HOME/Applications/EDSPRESSO.app"
+          hdiutil detach "$MNT"
+          APP="$HOME/Applications/EDSPRESSO.app"
+          codesign --verify --deep --strict "$APP"
+          "$APP/Contents/MacOS/EDSPRESSO" --selftest --platform native --out "$PWD/selftest-${{ matrix.runner }}-native.json"
+          # the document type: LaunchServices sends a plain `open file.edaxh5` (a Finder double-click) to EDSPRESSO
+          /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$APP"
+          F="$RUNNER_TEMP/double clicked é.edaxh5"
+          cp "$APP/Contents/Resources/edspresso/data/selftest.edaxh5" "$F"
+          open -W --env EDSPRESSO_OPEN_PROBE="$PWD/probe-${{ matrix.runner }}-double-click.json" "$F"
+          cat "probe-${{ matrix.runner }}-double-click.json"
+          python3 -c "import json,sys,os,unicodedata as u; n=lambda p: u.normalize('NFC', os.path.basename(p)); d=json.load(open(sys.argv[1])); sys.exit(0 if d['via'] == 'QFileOpenEvent' and n(d['opened']) == n(sys.argv[2]) else 1)" "probe-${{ matrix.runner }}-double-click.json" "$F"
+          # a downloaded copy carries the quarantine flag; the first-launch note's command removes it
+          xattr -w com.apple.quarantine "0083;$(printf %x $(date +%s));Safari;" "$APP"
+          xattr -dr com.apple.quarantine "$APP"
+          if xattr -p com.apple.quarantine "$APP" 2>/dev/null; then echo "quarantine flag still set"; exit 1; fi
+          rm -rf "$APP"
+      - name: install_mac.sh end to end (a quarantined disk image next to the script, as a browser download leaves it)
+        timeout-minutes: 8
+        env:
+          EDSPRESSO_NO_OPEN: "1"
+          EDSPRESSO_SELFTEST: "1"
+        run: |
+          DL="$RUNNER_TEMP/Downloads é"
+          mkdir -p "$DL"
+          cp pkg/*.dmg packaging/install_mac.sh "$DL/"
+          DMG="$(ls "$DL"/*.dmg)"
+          (cd "$DL" && shasum -a 256 "$(basename "$DMG")" > SHA256SUMS.txt)
+          xattr -w com.apple.quarantine "0083;$(printf %x $(date +%s));Safari;" "$DMG"
+          xattr -w com.apple.quarantine "0083;$(printf %x $(date +%s));Safari;" "$DL/install_mac.sh"
+          bash "$DL/install_mac.sh"
+          APP=/Applications/EDSPRESSO.app
+          test -d "$APP"
+          if xattr -lr "$APP" | grep -q com.apple.quarantine; then echo "quarantine left on the installed app"; exit 1; fi
+          codesign --verify --deep --strict "$APP"
+          "$APP/Contents/MacOS/EDSPRESSO" --version
+          # update: the same image again, given by path, while it is also open in Finder (mounted under /Volumes)
+          hdiutil attach -readonly -noautoopen "$DMG"
+          ls -d /Volumes/EDSPRESSO*
+          bash "$DL/install_mac.sh" "$DMG"
+          ls -d /Volumes/EDSPRESSO*                  # the installer leaves a Finder mount alone
+          for v in /Volumes/EDSPRESSO*; do hdiutil detach "$v" || true; done
+          # a wrong checksum is refused and leaves the installed copy alone
+          echo "0000000000000000000000000000000000000000000000000000000000000000  $(basename "$DMG")" > "$DL/SHA256SUMS.txt"
+          if bash "$DL/install_mac.sh" "$DMG"; then echo "a wrong checksum was accepted"; exit 1; fi
+          test -d "$APP"
+          "$APP/Contents/MacOS/EDSPRESSO" --selftest --out "$PWD/selftest-${{ matrix.runner }}-installed.json"
+          rm -rf "$APP"
+      - name: Every self-test passed on the expected architecture
+        run: |
+          for f in selftest-*.json; do
+            python3 -c "import json,sys; d=json.load(open(sys.argv[1])); print(sys.argv[1], d['platform'], d['machine'], d['qt_platform'], sum(c['ok'] for c in d['checks']), '/', len(d['checks'])); sys.exit(0 if d['ok'] and d['machine'] == sys.argv[2] else 1)" "$f" ${{ matrix.arch }}
+          done
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: selftest-${{ matrix.runner }}-${{ matrix.arch }}
+          path: |
+            selftest-*.json
+            probe-*.json
+          if-no-files-found: ignore
+
+  checksums:
+    needs: [build-windows, build-macos]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: EDSPRESSO-*
+          path: assets
+          merge-multiple: true
+      - name: SHA256SUMS.txt and the install kit
+        run: |
+          ls -la assets
+          (cd assets && sha256sum EDSPRESSO-* > SHA256SUMS.txt && cat SHA256SUMS.txt)
+          test "$(wc -l < assets/SHA256SUMS.txt)" -eq 4
+          cp packaging/install_mac.sh docs/INSTALL_MAC.md docs/INSTALL_WINDOWS.md assets/
+      - uses: actions/upload-artifact@v7
+        with:
+          name: install-kit
+          path: |
+            assets/SHA256SUMS.txt
+            assets/install_mac.sh
+            assets/INSTALL_MAC.md
+            assets/INSTALL_WINDOWS.md
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [checksums, tests-macos, test-macos]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - name: The tag names the version of edspresso/__init__.py
+        id: v
+        run: |
+          VER="$(python3 packaging/specutil.py version)"
+          test "$GITHUB_REF_NAME" = "v$VER" || { echo "::error::tag $GITHUB_REF_NAME does not match edspresso.__version__ $VER"; exit 1; }
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: "{EDSPRESSO-*,install-kit}"
+          path: assets
+          merge-multiple: true
+      - name: Draft release (never published here)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VER: ${{ steps.v.outputs.version }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          ls -la assets
+          (cd assets && sha256sum -c SHA256SUMS.txt)
+          printf 'EDSPRESSO %s\n\nWindows: EDSPRESSO-%s-windows-x64-setup.exe (see INSTALL_WINDOWS.md).\nmacOS 15 or later: the arm64 (Apple silicon) or x86_64 (Intel) disk image with install_mac.sh (see INSTALL_MAC.md).\nNot signed by Microsoft or notarised by Apple.\n' "$VER" "$VER" > notes.md
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            test "$(gh release view "$TAG" --json isDraft --jq .isDraft)" = "true" || { echo "::error::release $TAG is published already"; exit 1; }
+            gh release upload "$TAG" assets/* --clobber
+          else
+            gh release create "$TAG" assets/* --draft --verify-tag --title "EDSPRESSO $VER" --notes-file notes.md
+          fi

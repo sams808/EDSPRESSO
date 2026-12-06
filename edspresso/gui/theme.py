@@ -10,10 +10,11 @@ page; only the margins around a micrograph take the window colour.
 
 from __future__ import annotations
 
+import sys
 from dataclasses import dataclass
 
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QColor, QFont, QGuiApplication, QPalette
+from PySide6.QtGui import QColor, QFont, QFontDatabase, QGuiApplication, QPalette
 from PySide6.QtWidgets import QApplication
 
 SCHEMES = ("system", "light", "dark")
@@ -141,16 +142,38 @@ def apply(app: QApplication, scheme: str = "system", text_size: str = "normal") 
         pass
     app.setPalette(build_palette(t))
     f = QFont(app.font())
-    f.setFamilies(["Segoe UI", "Helvetica Neue", "DejaVu Sans"])
-    f.setPointSize(TEXT_SIZES_PT.get(text_size, 9))
+    f.setFamilies(ui_families())
+    f.setPointSize(point_size(text_size))
     app.setFont(f)
     app.setStyleSheet(qss(t))
     return t
 
 
+# Font families per platform, the one that exists there first (Qt falls back along the list).
+UI_FAMILIES = {"win32": ["Segoe UI", "Arial"], "darwin": ["Helvetica Neue", "Arial"]}
+MONO_FAMILIES = {"win32": ["Consolas", "Courier New"], "darwin": ["Menlo", "Monaco"]}
+# Qt counts a point as 1/72 inch of logical pixels on macOS and 1/96 on Windows, so the same point size is 3/4 as
+# tall on a Mac: macOS sizes are scaled to give the same pixel height as on Windows (9 pt -> 12 pt).
+MAC_POINT_SCALE = 4 / 3
+
+
+def ui_families(platform: str | None = None) -> list[str]:
+    platform = platform or sys.platform
+    fams = list(UI_FAMILIES.get(platform, ["DejaVu Sans", "Noto Sans", "Liberation Sans"]))
+    if platform == "darwin" and platform == sys.platform:
+        # the system font (San Francisco) first: not installable as a named family, Qt reports its name
+        fams.insert(0, QFontDatabase.systemFont(QFontDatabase.SystemFont.GeneralFont).family())
+    return fams
+
+
+def point_size(text_size: str = "normal", platform: str | None = None) -> int:
+    pt = TEXT_SIZES_PT.get(text_size, TEXT_SIZES_PT["normal"])
+    return round(pt * MAC_POINT_SCALE) if (platform or sys.platform) == "darwin" else pt
+
+
 def mono_font(point_size: int | None = None) -> QFont:
     f = QFont()
-    f.setFamilies(["Consolas", "Menlo", "DejaVu Sans Mono"])
+    f.setFamilies(MONO_FAMILIES.get(sys.platform, ["DejaVu Sans Mono", "Liberation Mono"]))
     f.setStyleHint(QFont.StyleHint.Monospace)
     if point_size:
         f.setPointSize(point_size)
