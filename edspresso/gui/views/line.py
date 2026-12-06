@@ -1,8 +1,12 @@
-"""Line-scan view: the field image with the line, the element profiles (overlaid or stacked, counts or counts per
-second, optional ratio of two profiles with Poisson errors) and the spectrum of any point.
+"""Line-scan view: the field image with the line, the element profiles (stacked or overlaid, counts or counts per
+second, each scaled to its maximum, optional ratio of two profiles with Poisson errors) and the spectrum of any point.
 
-Profiles are the windows APEX stored (ROIs) plus, for each marked element without one, its main line ± 1 FWHM summed
-from the stored point spectra (LSD). Gross counts (background included), as APEX's profiles are.
+Profiles follow the marked elements: the windows APEX stored (ROIs) for marked elements, and for each marked element
+without one, its main line ± 1 FWHM summed from the stored point spectra (LSD). Unmarking an element removes its
+profile; "EDAX set" marks every element with a stored profile. Gross counts (background included), as APEX's are.
+
+Export: the toolbar's Export gives the layout figure (image with the line, profiles, optionally the spectrum); the
+right-click menu of each part exports that part (the spectrum menu exports the spectrum).
 """
 
 from __future__ import annotations
@@ -10,22 +14,23 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import numpy as np
-import pyqtgraph as pg
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QColor, QKeySequence, QShortcut
-from PySide6.QtWidgets import (QFrame, QHBoxLayout, QLabel, QMenu, QScrollArea, QSizePolicy, QSplitter, QToolButton,
-                               QVBoxLayout, QWidget)
+from PySide6.QtGui import QKeySequence, QShortcut
+from PySide6.QtWidgets import QHBoxLayout, QLabel, QMenu, QSizePolicy, QSplitter, QToolButton, QVBoxLayout, QWidget
 
 from ...core import lines as xlines
 from ...core.mapline import line_point_spectrum
 from ...core.maptools import channels_of
 from ...core.spectrum import default_roi, fwhm_ev
-from ...io.elements import atomic_number, symbol
+from ...io.elements import atomic_number
 from ...plot.mapline import line_point_um
 from .. import theme
 from ..imagekit import TileCanvas, TileSpec, auto_levels, colormap
-from ..plotkit import Curve, SpectrumPlot, edges_of, element_markers, pen, style_plot
+from ..plotkit import Curve, SpectrumPlot, edges_of, element_markers
+from ..profiles import ProfileLine, ProfilePanel
 from .base import DocumentView, ExportOption, FigureRequest
+
+PARTS = ("Image with the line", "Profiles", "Spectrum (picked point or line sum)")
 
 
 @dataclass
@@ -35,25 +40,6 @@ class Profile:
     counts: np.ndarray  # gross counts per point
     z: int | None
     note: str
-
-
-ROW_PX = 70  # height of one stacked profile; with many profiles the stack scrolls
-LABEL_PX = 64  # width of the profile names column
-
-
-class _ProfileBox(pg.ViewBox):
-    """x zoom and pan only; when the stack scrolls, the wheel scrolls it (Ctrl+wheel zooms)."""
-
-    def __init__(self, view: "LineView"):
-        super().__init__(enableMenu=False)
-        self.view = view
-        self.setMouseEnabled(x=True, y=False)
-
-    def wheelEvent(self, ev, axis=None):
-        if self.view.prof_scrolling and not (ev.modifiers() & Qt.KeyboardModifier.ControlModifier):
-            ev.ignore()
-            return
-        super().wheelEvent(ev, axis)
 
 
 def _z_of(label: str) -> int | None:
@@ -74,47 +60,48 @@ class LineView(DocumentView):
         self.ln = analysis.line_data
         self.fld = field
         self.per_second = False
-        self.stacked = True
         self.point: int | None = None
         self.ratio: tuple[str, str] | None = None
         self.d = np.asarray(self.ln.distance_um, dtype=np.float64)
         self.spec_point = analysis.spectrum
+        self._hidden_stored: list[str] = []
+        # opening the view marks the elements of its stored profiles (added to the marked set, nothing unmarked);
+        # unmarking one afterwards hides its profile here and in every other view
+        new = [z for z in self.stored_zs() if z not in self.ws.elements.zs]
+        if new:
+            self.ws.elements.set(list(self.ws.elements.zs) + new)
 
         self.unit_group = self.tb_choice([("counts", "Counts", "Counts per point (gross, as stored)"),
                                           ("cps", "Counts / s", "Counts divided by the dwell time per point")],
                                          "counts", self._set_unit)
         self.toolbar.addSeparator()
         self.layout_group = self.tb_choice([("stacked", "Stacked", "One row per element, shared distance axis"),
-                                            ("overlaid", "Overlaid", "All profiles on one axis")],
+                                            ("overlaid", "Overlaid", "All profiles on one axis, legend at the right")],
                                            "stacked", self._set_layout)
+        self.per_max_action = self.tb_action("÷ max", "Each profile divided by its own maximum, so profiles of very "
+                                             "different intensity compare on one axis (display only)",
+                                             self._set_per_max, checkable=True)
         self.toolbar.addSeparator()
         self.ratio_menu = QMenu(self)
         self.ratio_menu.aboutToShow.connect(self._fill_ratio_menu)
         self.tb_menu_button("Ratio ▾", "Ratio of two profiles point by point (Poisson 1 sigma band)", self.ratio_menu)
         self.tb_spacer()
-        self.tb_action("Export…", "Figure of the profiles, live preview (Ctrl+E)", self._export)
+        self.tb_action("Export…", "Figure: the image with the line, the profiles, and the spectrum if you want it; "
+                       "live preview (Ctrl+E)", self._export)
 
         # left: field image with the line
         self.canvas = TileCanvas()
         self.canvas.hovered.connect(self._image_hover)
-        self.canvas.context_requested.connect(lambda k, g, x, y: self._menu(g))
+        self.canvas.context_requested.connect(lambda k, g, x, y: self._image_menu(g))
         # right: profiles over the point spectrum
-        self.prof = pg.GraphicsLayoutWidget()
-        self.prof_scroll = QScrollArea()
-        self.prof_scroll.setWidgetResizable(True)
-        self.prof_scroll.setFrameShape(QFrame.Shape.NoFrame)
-        self.prof_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.prof_scroll.setWidget(self.prof)
-        self.prof.scene().sigMouseMoved.connect(self._prof_moved)
-        self.prof.scene().sigMouseClicked.connect(self._prof_clicked)
-        self.prof.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-        self.prof.customContextMenuRequested.connect(lambda pos: self._menu(self.prof.mapToGlobal(pos)))
-        self._plots: list[pg.PlotItem] = []
-        self._vlines: list[pg.InfiniteLine] = []
+        self.profiles_panel = ProfilePanel(empty_text="No profile: mark elements (Elements panel, or EDAX set)")
+        self.profiles_panel.hovered.connect(self._prof_moved)
+        self.profiles_panel.clicked.connect(self.set_point)
+        self.profiles_panel.context_requested.connect(self._profiles_menu)
         self.spec = SpectrumPlot()
         self.spec.hovered.connect(self._spec_hover)
         self.spec.clicked.connect(self.peak_clicked.emit)
-        self.spec.context_requested.connect(lambda g, e: self._menu(g, e))
+        self.spec.context_requested.connect(self._spec_menu)
         spec_box = QWidget()
         sl = QVBoxLayout(spec_box)
         sl.setContentsMargins(0, 0, 0, 0)
@@ -137,7 +124,7 @@ class LineView(DocumentView):
         sl.addLayout(head)
         sl.addWidget(self.spec, 1)
         right = QSplitter(Qt.Orientation.Vertical)
-        right.addWidget(self.prof_scroll)
+        right.addWidget(self.profiles_panel)
         right.addWidget(spec_box)
         right.setSizes([420, 260])
         split = QSplitter(Qt.Orientation.Horizontal)
@@ -156,32 +143,66 @@ class LineView(DocumentView):
         self.redraw()
         self._show_spectrum()
 
+    # ------------------------------------------------------------------ compatibility (tests, snapshots)
+    @property
+    def stacked(self) -> bool:
+        return self.profiles_panel.stacked
+
+    @property
+    def prof(self):
+        return self.profiles_panel.gw
+
+    @property
+    def prof_scroll(self):
+        return self.profiles_panel.scroll
+
+    @property
+    def prof_scrolling(self) -> bool:
+        return self.profiles_panel.scrolling
+
+    @property
+    def _plots(self):
+        return self.profiles_panel.plots
+
     # ------------------------------------------------------------------ data
+    def stored_zs(self) -> list[int]:
+        return [z for z in (_z_of(p.label) for p in self.ln.profiles) if z]
+
     def _build_profiles(self) -> list[Profile]:
+        """Profiles of the marked elements (stored window if APEX kept one, else summed from the point spectra),
+        plus stored profiles that name no element. Stored profiles of unmarked elements are left out (listed in the
+        note)."""
         ln, an = self.ln, self.an
+        marked = self.ws.elements.zs
         out, have = [], set()
+        self._hidden_stored = []
         for p in ln.profiles:
             z = _z_of(p.label)
+            if z and z not in marked:
+                self._hidden_stored.append(p.label)
+                continue
             out.append(Profile(f"stored:{p.label}", p.label, np.asarray(p.counts, dtype=np.float64), z,
                                f"stored by APEX: channels {p.start_channel}–{p.end_channel} "
                                f"({p.start_kev:.3f}–{p.end_kev:.3f} keV), gross counts per point"))
             if z:
                 have.add(z)
         beam = self.beam_kev()
-        zs = self.ws.elements.zs
-        for z in zs:
+        for z in marked:
             if z in have or not beam:
                 continue
             line = xlines.main_line(z, beam)
             if line is None:
                 continue
-            roi = default_roi(an.spectrum, line, avoid_z=zs)
+            roi = default_roi(an.spectrum, line, avoid_z=marked)
             ch = channels_of(ln.energy_kev, roi.lo_kev, roi.hi_kev, ln.n_channels)
             if ch is None:
                 continue
             out.append(Profile(f"win:{line.name}", line.name, ln.window_profile(*ch).astype(np.float64), z,
                                f"{line.name} ± 1 FWHM: channels {ch[0]}–{ch[1]} summed from the point spectra (LSD), "
                                f"gross counts per point"))
+        # marking order: the profiles follow the order of the Elements panel
+        order = {z: i for i, z in enumerate(marked)}
+        out.sort(key=lambda p: order.get(p.z, len(order)))
         return out
 
     def _profile(self, key) -> Profile | None:
@@ -189,14 +210,14 @@ class LineView(DocumentView):
 
     def _colour(self, p: Profile, scheme: str | None = None) -> str:
         els = self.ws.elements
-        pal = theme.element_palette(scheme)
         if p.z and p.z in els:
-            return pal[els.slot(p.z) % len(pal)]
+            return els.color(p.z, scheme)
+        pal = theme.element_palette(scheme)
         unmarked = [q.key for q in self.profiles if not (q.z and q.z in els)]
         return pal[(len(els.zs) + unmarked.index(p.key)) % len(pal)]
 
     def series(self, scheme: str | None = None):
-        """[(label, y, sigma or None, colour, note)] as shown."""
+        """[(label, y, sigma or None, colour, note)] as shown (counts or counts per second; before ÷ max)."""
         k = 1.0 / self.ln.dwell_s if self.per_second else 1.0
         out = [(p.label, p.counts * k, None, self._colour(p, scheme), p.note) for p in self.profiles]
         if self.ratio is not None:
@@ -211,10 +232,6 @@ class LineView(DocumentView):
                             f"{b.label} = 0"))
         return out
 
-    @property
-    def prof_scrolling(self) -> bool:
-        return self.prof.minimumHeight() > self.prof_scroll.viewport().height()
-
     def y_label(self) -> str:
         return "Counts / s" if self.per_second else "Counts per point"
 
@@ -225,10 +242,12 @@ class LineView(DocumentView):
         if img is not None:
             rows, cols = img.data.shape[:2]
             w, h = cols * img.pixel_um_x, rows * img.pixel_um_y
+            self._img_levels = auto_levels(img.data, (0.1, 99.9))
             spec = TileSpec("image", f"{self.fld.name}  ({img.detector})", w, h, values=img.data,
-                            cmap=colormap("gray"), levels=auto_levels(img.data, (0.1, 99.9)))
+                            cmap=colormap("gray"), levels=self._img_levels)
         else:
             w, h = ln.field_width_um, ln.field_height_um
+            self._img_levels = (0, 1)
             spec = TileSpec("image", "no field image stored", w, h, values=np.zeros((2, 2)), cmap=colormap("gray"),
                             levels=(0, 1))
         self.canvas.set_tiles([spec], columns=1)
@@ -241,68 +260,21 @@ class LineView(DocumentView):
                      yRange=(max(0.0, min(y0, y1) - pad), min(h, max(y0, y1) + pad)), padding=0)
 
     def redraw(self):
-        gw = self.prof
-        gw.clear()
-        t = theme.tokens()
-        gw.setBackground(t.card)
-        self._plots, self._vlines = [], []
-        series = self.series()
-        n = len(series) if self.stacked else 1
-        self.prof.setMinimumHeight(n * ROW_PX + 40 if self.stacked else 0)  # taller than the pane: it scrolls
-        first = None
-        for i in range(max(1, n)):
-            if self.stacked and series:
-                label, _, _, col, note = series[i]
-                lab = gw.addLabel(label, row=i, col=0, color=QColor(col), size="9pt", bold=True, justify="right")
-                lab.setFixedWidth(LABEL_PX)
-            pi = gw.addPlot(row=i, col=1, viewBox=_ProfileBox(self))
-            pi.hideButtons()
-            pi.setMenuEnabled(False)
-            style_plot(pi)
-            pi.getAxis("left").setWidth(52)
-            if first is None:
-                first = pi
-            else:
-                pi.setXLink(first)
-            if i < n - 1:
-                pi.getAxis("bottom").setStyle(showValues=False)
-            self._plots.append(pi)
-            v = pg.InfiniteLine(angle=90, movable=False, pen=pen(t.muted, 1.0, "dot"))
-            v.hide()
-            pi.addItem(v, ignoreBounds=True)
-            self._vlines.append(v)
-        if not series:
-            return
-        if not self.stacked:
-            self._plots[0].addLegend(offset=(-8, 8), labelTextSize="8pt")
-        for i, (label, y, sig, col, note) in enumerate(series):
-            pi = self._plots[i if self.stacked else 0]
-            if sig is not None:
-                lo = pg.PlotDataItem(self.d, y - sig, pen=pen(col, 0.5, "dot"))
-                hi = pg.PlotDataItem(self.d, y + sig, pen=pen(col, 0.5, "dot"))
-                c = QColor(col)
-                c.setAlpha(50)
-                pi.addItem(pg.FillBetweenItem(lo, hi, brush=c))
-            pi.plot(self.d, y, pen=pen(col, 1.4), symbol="o", symbolSize=4, symbolBrush=QColor(col),
-                    symbolPen=None, name=label, connect="finite")
-        self._plots[-1].setLabel("bottom", "Distance along the line (µm)")
-        if not self.stacked:
-            self._plots[0].setLabel("left", self.y_label())
+        lines = [ProfileLine(label, y, sig, col, note) for label, y, sig, col, note in self.series()]
+        self.profiles_panel.set_data(self.d, lines, self.y_label())
         self._place_point()
         parts = [f"{self.ln.n_points} points over {self.ln.length_um:.4g} µm (step {self.ln.step_um:.4g} µm)",
-                 f"dwell {self.ln.dwell_s:g} s per point", f"y: {self.y_label().lower()}"]
+                 f"dwell {self.ln.dwell_s:g} s per point", f"y: {self.profiles_panel.shown_y_label().lower()}"]
         n_comp = sum(1 for p in self.profiles if p.key.startswith("win:"))
         if n_comp:
             parts.append(f"{n_comp} profile(s) summed from the point spectra for marked elements")
+        if self._hidden_stored:
+            parts.append(f"{len(self._hidden_stored)} stored profile(s) of unmarked elements hidden "
+                         f"({', '.join(self._hidden_stored)}): mark them, or EDAX set")
         self.note.setText(". ".join(parts) + ". Gross counts (background included), as stored.")
 
     def _place_point(self):
-        for v in self._vlines:
-            if self.point is None:
-                v.hide()
-            else:
-                v.setPos(self.d[self.point])
-                v.show()
+        self.profiles_panel.set_point(self.point)
         if self.point is None:
             self.canvas.set_cursor(None, None)
         else:
@@ -317,7 +289,7 @@ class LineView(DocumentView):
             k = sp.live_time_s / whole.live_time_s
             curves.append(Curve("whole", f"line sum × {k:.3g} (live-time scaled)", edges_of(whole.energy_kev),
                                 whole.counts * k, theme.tokens().muted, "solid", True, 1.0))
-        what = "line sum (stored)" if sp is whole else sp.label.split(", ", 1)[-1]
+        what = self.spectrum_what()
         curves.append(Curve("sel", what, edges_of(sp.energy_kev), sp.counts, theme.series_color(0)))
         beam = self.beam_kev() or float(sp.energy_kev[-1])
         self.spec.set_curves(curves, x_max=min(beam, float(sp.energy_kev[-1])), keep_view=keep_view)
@@ -325,6 +297,12 @@ class LineView(DocumentView):
         self.sel_label.setText(f"Spectrum: {what}  ·  {int(sp.counts.sum()):,} counts  ·  live time "
                                f"{sp.live_time_s:.4g} s")
         self.sum_button.setEnabled(sp is not whole)
+        self.sum_button.setToolTip("Back to the stored sum spectrum of the whole line (Esc)" if sp is not whole
+                                   else "The line sum is shown: click a point of a profile for its spectrum")
+
+    def spectrum_what(self) -> str:
+        sp = self.spec_point
+        return "line sum (stored)" if sp is self.an.spectrum else sp.label.split(", ", 1)[-1]
 
     def set_point(self, i: int | None):
         self.point = i
@@ -334,29 +312,14 @@ class LineView(DocumentView):
         self.touched.emit()
 
     # ------------------------------------------------------------------ mouse
-    def _point_at_scene(self, pos):
-        for pi in self._plots:
-            if pi.vb.sceneBoundingRect().contains(pos):
-                x = pi.vb.mapSceneToView(pos).x()
-                return int(np.argmin(np.abs(self.d - x)))
-        return None
-
-    def _prof_moved(self, pos):
-        i = self._point_at_scene(pos)
-        if i is None:
+    def _prof_moved(self, i: int):
+        if i < 0:
             self.readout.emit("")
             return
         vals = "  ·  ".join(f"{label} {y[i]:.4g}" for label, y, _, _, _ in self.series())
         self.readout.emit(f"point {i} at {self.d[i]:.3f} µm  |  {vals}  |  click: its spectrum")
         x, y = line_point_um(self.ln, i)
         self.canvas.set_cursor(x, y)
-
-    def _prof_clicked(self, ev):
-        if ev.button() != Qt.MouseButton.LeftButton:
-            return
-        i = self._point_at_scene(ev.scenePos())
-        if i is not None:
-            self.set_point(i)
 
     def _image_hover(self, key, x, y):
         if not key or not np.isfinite(x):
@@ -376,16 +339,41 @@ class LineView(DocumentView):
         self.readout.emit(f"E {e:.3f} keV: {cnt}   |   " +
                           (", ".join(f"{ln.name} {1000 * d:+.0f} eV" for ln, d in near) or "no line within FWHM/2"))
 
-    def _menu(self, gpos, e: float | None = None):
-        menu = QMenu(self)
-        if e is not None:
-            menu.addAction("Identify peak here", lambda: self.peak_clicked.emit(e))
+    def _common(self, menu: QMenu):
         menu.addAction("Line sum spectrum", lambda: self.set_point(None)).setEnabled(self.point is not None)
         menu.addAction("Spectrum → Compare", self.send_to_compare)
+
+    def _image_menu(self, gpos):
+        menu = QMenu(self)
+        self._common(menu)
         menu.addSeparator()
-        menu.addAction("Export figure…", self._export)
+        menu.addAction("Export figure (image, profiles, spectrum)…", self._export)
         menu.addAction("Export line data (CSV)…", self.export_data_dialog)
-        menu.addAction("Copy profiles as image", lambda: self.ws.copy_image(self.prof.grab()))
+        menu.addAction("Copy view as image", lambda: self.ws.copy_image(self.canvas.grab_image()))
+        menu.exec(gpos)
+
+    def _profiles_menu(self, gpos):
+        menu = QMenu(self)
+        self._common(menu)
+        menu.addSeparator()
+        menu.addAction("Export profiles figure…", self._export_profiles)
+        menu.addAction("Export figure (image, profiles, spectrum)…", self._export)
+        menu.addAction("Export line data (CSV)…", self.export_data_dialog)
+        menu.addAction("Copy profiles as image", lambda: self.ws.copy_image(self.profiles_panel.grab_image()))
+        menu.exec(gpos)
+
+    def _spec_menu(self, gpos, e: float):
+        menu = QMenu(self)
+        menu.addAction("Identify peak here", lambda: self.peak_clicked.emit(e))
+        menu.addAction("View all", self.spec.view_all)
+        self._common(menu)
+        a = menu.addAction("Log scale", lambda: self.spec.set_log(not self.spec.log_y))
+        a.setCheckable(True)
+        a.setChecked(self.spec.log_y)
+        menu.addSeparator()
+        menu.addAction("Export spectrum figure…", self._export_spectrum)
+        menu.addAction("Export spectrum (CSV + MSA)…", self._export_spectrum_data)
+        menu.addAction("Copy spectrum as image", lambda: self.ws.copy_image(self.spec.grab_image()))
         menu.exec(gpos)
 
     def _fill_ratio_menu(self):
@@ -394,6 +382,8 @@ class LineView(DocumentView):
         a = m.addAction("No ratio", self._ratio_setter(None))
         a.setCheckable(True)
         a.setChecked(self.ratio is None)
+        if len(self.profiles) < 2:
+            m.addAction("Mark two elements for a ratio").setEnabled(False)
         for p in self.profiles:
             sub = m.addMenu(f"{p.label} / …")
             for q in self.profiles:
@@ -415,7 +405,14 @@ class LineView(DocumentView):
         self.touched.emit()
 
     def _set_layout(self, key):
-        self.stacked = key == "stacked"
+        for a in self.layout_group.actions():  # the toolbar follows when the layout is set from elsewhere
+            a.setChecked(a.data() == key)
+        self.profiles_panel.set_stacked(key == "stacked")
+        self._place_point()
+        self.touched.emit()
+
+    def _set_per_max(self, on):
+        self.profiles_panel.set_per_max(on)
         self.redraw()
         self.touched.emit()
 
@@ -436,7 +433,9 @@ class LineView(DocumentView):
         return self.an.spectrum.hv_kv if self.an.spectrum is not None else None
 
     def edax_zs(self):
-        return list(self.an.spectrum.z_identified) if self.an.spectrum else []
+        """EDAX's identified elements and every element with a stored profile."""
+        zs = list(self.an.spectrum.z_identified) if self.an.spectrum else []
+        return zs + [z for z in self.stored_zs() if z not in zs]
 
     def fwhm_at(self):
         sp = self.an.spectrum
@@ -464,32 +463,108 @@ class LineView(DocumentView):
         self.redraw()
         self._show_spectrum(keep_view=True)
 
+    # ------------------------------------------------------------------ export
     def _export(self):
         self.ws.export_figure(self)
 
-    def figure_request(self) -> FigureRequest:
+    def _export_profiles(self):
+        self.ws.export_figure(self, self.figure_request(parts=("Profiles",)))
+
+    def _export_spectrum(self):
+        self.ws.export_figure(self, self.spectrum_request())
+
+    def spectrum_request(self) -> FigureRequest:
+        from .spectra import spectrum_request
+        sp = self.spec_point
+        what = self.spectrum_what()
+        return spectrum_request(self.ws, self.project, [sp], [f"{self.an.label}: {what}"], [theme.series_color(0, "light")], ["solid"], log_y=self.spec.log_y,
+                                x_range=self.spec.x_range(), what=f"Spectrum: {self.an.label}, {what}",
+                                stem=f"{self.an.label.replace(' / ', '__')}_{what.replace(' ', '_')}_spectrum")
+
+    def _line_image(self, s, scheme="light"):
+        from ...plot.mapline import LineImage
+        img = self.fld.image if (self.fld is not None and self.fld.image is not None) else None
+        (x0, y0), (x1, y1) = self.ln.start_um, self.ln.end_um
+        pt = line_point_um(self.ln, self.point) if (self.point is not None and s.get("point", True)) else None
+        if img is None:
+            return None
+        rows, cols = img.data.shape[:2]
+        return LineImage(img.data, cols * img.pixel_um_x, rows * img.pixel_um_y, (x0, y0, x1, y1), "gray",
+                         self._img_levels, f"{self.fld.name} ({img.detector})" if s.get("image_title", True) else "",
+                         s.get("line_color", "orange"), pt, s.get("image_area", "around the line") == "around the line",
+                         bool(s.get("scale_bar", True)), img.source)
+
+    def figure_request(self, parts: tuple[str, ...] | None = None) -> FigureRequest:
         from ...plot.mapline import ProfileSeries, draw_profiles
-        ser = [ProfileSeries(label, y, col, note, sig) for label, y, sig, col, note in self.series("light")]
+        from ..profiles import normalized
+        has_image = self.fld is not None and self.fld.image is not None
+        default_parts = parts or ((PARTS[0], PARTS[1]) if has_image else (PARTS[1],))
+        n_series = len(self.series("light"))
+
+        def chosen(s):
+            got = s.get("parts", list(default_parts))
+            return [p for p in PARTS if p in got] or [PARTS[1]]
 
         def draw(fig, s):
-            stacked = s.get("layout", "stacked" if self.stacked else "overlaid") == "stacked"
-            rec = draw_profiles(fig, self.d, ser, self.y_label(), stacked, s["style"], s.get("title", ""),
-                                self.point if s.get("point", False) else None)
+            got = chosen(s)
+            lines = [ProfileLine(label, y, sig, col, note) for label, y, sig, col, note in self.series("light")]
+            per_max = s.get("scale", "counts") == "each ÷ its maximum"
+            if per_max:
+                lines = normalized(lines)
+            ser = [ProfileSeries(p.label, p.y, p.color, p.note, p.sigma) for p in lines]
+            stacked = s.get("layout", "stacked") == "stacked"
+            ylabel = "Fraction of each profile's maximum" if per_max else self.y_label()
+            spectrum = None
+            if PARTS[2] in got:
+                spectrum = self._spectrum_for()
+            rec = draw_profiles(fig, self.d, ser if PARTS[1] in got else [], ylabel, stacked, s["style"],
+                                s.get("title", ""), self.point if s.get("point", True) else None,
+                                image=self._line_image(s) if (PARTS[0] in got and has_image) else None,
+                                spectrum=spectrum, legend=s.get("legend", "outside right"))
             rec["line"] = self.an.label
             rec["source"] = self.ln.source
             return rec
 
         def height_for(w, s):
+            got = chosen(s)
             stacked = s.get("layout", "stacked") == "stacked"
-            return 18.0 + (22.0 * len(ser) if stacked else 60.0)
+            prof = 14.0 + (16.0 * n_series if stacked else 55.0)
+            top = max(prof, w * 0.32) if PARTS[0] in got else prof
+            return top + (55.0 if PARTS[2] in got else 0.0)
 
+        opts = [ExportOption("parts", "Parts", [(p, p in default_parts) for p in PARTS],
+                             "What the figure shows: the image with the line drawn (start = dot), the profiles, the "
+                             "spectrum of the picked point (or the line sum)", kind="multi"),
+                ExportOption("layout", "Profiles", ["stacked", "overlaid"] if self.stacked else ["overlaid", "stacked"],
+                             "One row per profile, or all on one axis", group="Profiles"),
+                ExportOption("scale", "Scale", ["each ÷ its maximum", "counts"] if self.profiles_panel.per_max
+                             else ["counts", "each ÷ its maximum"],
+                             "Counts as shown, or each profile divided by its own maximum (display only, recorded)"),
+                ExportOption("legend", "Legend (overlaid)", ["outside right", "below", "best", "none"],
+                             "Where the profile names go when they share one axis"),
+                ExportOption("point", "Mark the picked point", True, "A dotted line at the point (and a + on the "
+                             "image)"),
+                ExportOption("image_area", "Image", ["around the line", "whole field"],
+                             "The image around the line (as on screen) or the whole field", group="Image"),
+                ExportOption("line_color", "Line colour", "orange", "Colour of the line on the image", kind="color"),
+                ExportOption("scale_bar", "Scale bar", True, "On the image"),
+                ExportOption("image_title", "Image title", True, "The field name above the image")]
         return FigureRequest(
-            what=f"Line {self.an.label}", suggested_name=f"{self.an.label.replace(' / ', '__')}_profiles",
-            folder=self.ws.default_dir(self.project), draw=draw, width_mm=160, height_for=height_for,
-            options=[ExportOption("layout", "Layout", ["stacked", "overlaid"] if self.stacked else
-                                  ["overlaid", "stacked"], "One row per profile, or all on one axis"),
-                     ExportOption("point", "Mark the picked point", False, "A dotted line at the point shown below")],
-            data_export=self.export_data)
+            what=f"Line {self.an.label}", suggested_name=f"{self.an.label.replace(' / ', '__')}_line",
+            folder=self.ws.default_dir(self.project), draw=draw, width_mm=175, height_for=height_for,
+            options=opts, data_export=self.export_data, kind="line" if parts is None else "line_profiles")
+
+    def _spectrum_for(self):
+        """(spectra, SpectrumPlotOptions) of the spectrum part, with the spectrum export defaults."""
+        from ...plot.spectrum import SpectrumPlotOptions
+        els = self.ws.elements
+        sp = self.spec_point
+        lo, hi = self.spec.x_range()
+        return ([sp], SpectrumPlotOptions(
+            yscale="log" if self.spec.log_y else "linear", emin_kev=max(0.0, lo), emax_kev=hi,
+            elements=list(els.zs), marker_lines="all" if els.all_lines else "main", show_legend=False,
+            labels=[self.spectrum_what()], colors=["black"], line_width_pt=0.8,
+            element_colors={z: els.color(z, "light") for z in els.zs}, label_text="element"))
 
     def export_data(self, folder):
         from ...export.mapline import export_line
@@ -503,3 +578,17 @@ class LineView(DocumentView):
         files = self.ws.guarded_write(lambda: self.export_data(folder), folder)
         if files:
             self.message.emit(f"wrote {len(files)} files → {folder}")
+
+    def _export_spectrum_data(self):
+        sp = self.spec_point
+        from ...export.paths import safe_name
+        from ...export.spectrum import write_msa, write_spectrum_csv
+        base = self.ws.ask_save(self.project, "Spectrum (CSV + EMSA/MSA)", "CSV (*.csv)",
+                                f"{safe_name(sp.label.replace(' / ', '__').replace(', ', '__'))}.csv")
+        if base is None:
+            return
+        proc = [sp.header["derived"]] if "derived" in sp.header else None
+        files = self.ws.guarded_write(lambda: [write_spectrum_csv(sp, base.with_suffix(".csv"), processing=proc),
+                                               write_msa(sp, base.with_suffix(".msa"))], base.parent)
+        if files:
+            self.message.emit(f"wrote {files[0].name} and {files[1].name} → {base.parent}")

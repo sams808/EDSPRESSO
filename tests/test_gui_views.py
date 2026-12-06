@@ -248,7 +248,7 @@ def test_line_profile_on_the_map(app, win):
     mv._line("x", 0.5 * mv.px, y, (an.map_data.n_points - 0.5) * mv.px, y)
     settle(app)
     assert mv.profile is not None and mv.bottom.currentIndex() == 1
-    items = [it for it in mv.profile_plot.getPlotItem().listDataItems()]
+    items = [it for pl in mv.profile_panel.plots for it in pl.listDataItems()]
     assert items  # one curve per shown layer
     first = mv.element_layers()[0]
     ys = [np.asarray(it.yData) for it in items]
@@ -256,15 +256,23 @@ def test_line_profile_on_the_map(app, win):
 
 
 # ============================================================================ line scans
+def lv_z(label):
+    from edspresso.gui.views.line import _z_of
+    return _z_of(label)
+
+
 def test_line_view_point_pick(app, win):
     p, _, lan = _open_maps(win, app)
     lv = win.open_node(p, lan, pin=True)
     settle(app)
     ln = lan.line_data
     stored = [pr for pr in lv.profiles if pr.key.startswith("stored:")]
-    assert len(stored) == len(ln.profiles)
-    for pr, ref in zip(stored, ln.profiles):
-        assert np.array_equal(pr.counts, ref.counts)
+    marked = set(win.elements.zs)
+    want = [r for r in ln.profiles if not lv_z(r.label) or lv_z(r.label) in marked]  # profiles follow the marks
+    assert stored and len(stored) == len(want)
+    by_label = {r.label: r for r in ln.profiles}
+    for pr in stored:
+        assert np.array_equal(pr.counts, by_label[pr.label].counts)
     drawn = [np.asarray(it.yData) for pl in lv._plots for it in pl.listDataItems()]
     assert any(np.array_equal(y, stored[0].counts) for y in drawn)  # drawn = stored
     lv.set_point(10)

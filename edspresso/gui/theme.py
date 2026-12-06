@@ -55,10 +55,13 @@ TONE_GLYPH = {"error": "✗", "warning": "!", "info": "·"}
 _SERIES = {"light": ["#2A6CCA", "#DB4A12", "#0FA175", "#B74898", "#BE881D", "#1393B4"],
            "dark": ["#6FA8F5", "#F2804F", "#3CCB9E", "#DD86C8", "#E4B451", "#4CC6E4"]}
 # Element colours: one per marked element, the same in every view (markers, map tiles, chips, RGB channels)
-_ELEMENTS = {"light": ["#1F5FBF", "#C8361A", "#0B8A62", "#A23C8C", "#A6740F", "#0F7F9C", "#5B4FC4", "#B23A5B",
-                       "#4F7A12", "#8A5A2B"],
-             "dark": ["#7DB2FF", "#FF8A66", "#4FD9AA", "#E68BD3", "#F0C060", "#5FD2F0", "#A79CFF", "#FF8FAD",
-                      "#A9D86A", "#D9A66F"]}
+_ELEMENTS = {"light": ["#1F5FBF", "#D55E00", "#0B8A62", "#B0359E", "#9A7000", "#00838F", "#C62828", "#6A3FC4",
+                       "#5F7F00", "#8A5A2B", "#D81B60", "#6B6B6B"],
+             "dark": ["#6FA8FF", "#FF9640", "#4CD97A", "#F07BE0", "#F2D649", "#3FD4E6", "#FF5C5C", "#B08CFF",
+                      "#B5E655", "#D9A066", "#FF8FB8", "#C8CCD4"]}
+# Twelve hues spread round the colour wheel (blue, orange, green, magenta, yellow, cyan, red, violet, olive, brown,
+# pink, grey): neighbours in marking order never look alike. Any element can take a colour of its own (right-click
+# it in the periodic table); profiles and series also differ by symbol or dash, never by colour alone.
 # The three channels of an RGB composite (pure primaries by definition of the composite)
 RGB_PRIMARIES = ("#FF0000", "#00FF00", "#0000FF")
 # Electron images are drawn on black whatever the scheme (a grey image on a light page reads as washed out)
@@ -66,11 +69,13 @@ IMAGE_BG = "#000000"
 IMAGE_INK = "#FFFFFF"
 
 
-def series_color(i: int) -> str:
-    """Colour of spectrum i on screen: 0 = ink, then the series hues."""
+def series_color(i: int, scheme: str | None = None) -> str:
+    """Colour of spectrum i: 0 = ink (black in a figure), then the series hues. scheme None = the window's."""
+    name = scheme or _current.name
     if i == 0:
-        return _current.ink
-    s = _SERIES[_current.name]
+        return (LIGHT if name == "light" else DARK).ink if scheme is None else ("#000000" if name == "light"
+                                                                                 else DARK.ink)
+    s = _SERIES[name]
     return s[(i - 1) % len(s)]
 
 

@@ -8,6 +8,7 @@ always the one in the readout. Outline positions: REGION as fractions of the fie
 from __future__ import annotations
 
 import numpy as np
+from PySide6.QtGui import QActionGroup
 from PySide6.QtWidgets import QMenu
 
 from ...core.image import DisplayLevels, analysis_regions, dtype_range
@@ -33,7 +34,7 @@ class FieldView(DocumentView):
         self.width_um, self.height_um = cols * self.px, rows * self.py
         self.levels = auto_levels(im.data, (0.1, 99.9))
         self.show_outlines = True
-        self.show_labels = True
+        self.label_mode = "name"  # name | short | number | none (plot.image.REGION_LABELS)
         self.full_field = False
         self._hover_name: str | None = None
         shapes, self.region_notes = analysis_regions(field.analyses, im.data.shape)
@@ -42,8 +43,18 @@ class FieldView(DocumentView):
 
         self.out_action = self.tb_action("Outlines", "Where each analysis was acquired (click one to open it)",
                                          self._toggle_outlines, checkable=True, checked=True)
-        self.lab_action = self.tb_action("Names", "Analysis names next to the outlines", self._toggle_labels,
-                                         checkable=True, checked=True)
+        lab_menu = QMenu(self)
+        lab_menu.setToolTipsVisible(True)
+        g = QActionGroup(lab_menu)
+        for key, text, tip in (("name", "Full names", "Selected Area 3"), ("short", "Short", "SA3, LM1, L1, S2"),
+                               ("number", "Numbers", "3"), ("none", "None", "Outlines only")):
+            a = lab_menu.addAction(text, self._label_setter(key))
+            a.setCheckable(True)
+            a.setChecked(key == self.label_mode)
+            a.setToolTip(tip)
+            g.addAction(a)
+        self.tb_menu_button("Labels ▾", "Text next to each outline: full names, short codes, numbers or none",
+                            lab_menu)
         self.toolbar.addSeparator()
         menu = QMenu(self)
         menu.setToolTipsVisible(True)
@@ -95,7 +106,8 @@ class FieldView(DocumentView):
                 continue
             an = self.by_name.get(s.analysis)
             col = theme.tokens().action if (an is not None and an.is_map) else pal[i % len(pal)]
-            out.append((s.kind, self._shape_um(s), col, s.analysis if self.show_labels else "",
+            from ...plot.image import _label_text
+            out.append((s.kind, self._shape_um(s), col, _label_text(s.analysis, self.label_mode),
                         s.analysis == self._hover_name))
         self.canvas.set_shapes(out)
 
@@ -103,9 +115,16 @@ class FieldView(DocumentView):
         self.show_outlines = on
         self._draw_shapes()
 
-    def _toggle_labels(self, on):
-        self.show_labels = on
-        self._draw_shapes()
+    @property
+    def show_labels(self) -> bool:
+        return self.label_mode != "none"
+
+    def _label_setter(self, key):
+        def slot(*_):
+            self.label_mode = key
+            self._draw_shapes()
+            self.touched.emit()
+        return slot
 
     def _levels_setter(self, key):
         def slot(*_):
@@ -251,18 +270,35 @@ class FieldView(DocumentView):
 
     def figure_request(self) -> FigureRequest:
         from ...core.image import Geometry
-        from ...plot.image import MicrographOptions, draw_micrograph, figure_height_mm
+        from ...plot.image import (INFO_ITEMS, LINESTYLES, REGION_COLOR_MODES, MicrographOptions, draw_micrograph,
+                                   figure_height_mm)
         fld = self.field
         lo, hi = self.levels
         crop = self.visible_crop()
+        names = [s.analysis for s in self.shapes if self.full_field or not s.covers_field]
+        info_names = {"detector": "Detector", "hv": "kV", "wd": "Working distance", "hfw": "Field width",
+                      "mag": "Magnification", "date": "Date"}
+        label_modes = {"full names": "name", "short (SA3, LM1, L1)": "short", "numbers": "number", "none": "none"}
+        current_label = next(k for k, v in label_modes.items() if v == self.label_mode)
 
         def opts_for(w, s):
             geom = Geometry(crop if (crop is not None and s.get("crop", True)) else None,
                             self.ROTATIONS.get(s.get("rotate", "none"), 0))
-            return MicrographOptions(levels=DisplayLevels(lo, hi, 1.0), geometry=geom,
-                                     scale_bar=bool(s.get("scale_bar", True)),
-                                     info_bar=bool(s.get("info_bar", True)), regions=bool(s.get("regions", True)),
-                                     regions_full_field=self.full_field, title=s.get("title", ""), width_mm=w)
+            length = float(s.get("scale_length", 0.0))
+            items = tuple(k for k in INFO_ITEMS if info_names[k] in s.get("info_items", []))
+            return MicrographOptions(
+                levels=DisplayLevels(lo, hi, 1.0), geometry=geom, scale_bar=bool(s.get("scale_bar", True)),
+                scale_length_um=length if length > 0 else None, scale_position=s.get("scale_position", "lower right"),
+                scale_color=s.get("scale_color", "white"), scale_box=bool(s.get("scale_box", False)),
+                scale_font_pt=float(s.get("label_pt", 8.0)),
+                info_bar=bool(s.get("info_bar", True)) and bool(items), info_items=items or ("detector",),
+                regions=bool(s.get("regions", True)), regions_full_field=self.full_field,
+                regions_include=list(s.get("which", names)), region_label=label_modes.get(s.get("labels"), "name"),
+                region_label_place=s.get("label_place", "inside"), region_label_box=bool(s.get("label_box", False)),
+                region_color=s.get("region_color", "orange"),
+                region_color_mode=s.get("color_mode", "one colour"),
+                region_font_pt=float(s.get("label_pt", 8.0)), region_line_pt=float(s.get("line_pt", 1.0)),
+                region_linestyle=s.get("linestyle", "dashed"), title=s.get("title", ""), width_mm=w)
 
         def draw(fig, s):
             return draw_micrograph(fig, fld, opts_for(s["width_mm"], s), s["style"])
@@ -273,12 +309,36 @@ class FieldView(DocumentView):
             options.append(ExportOption("crop", "Only the area on screen", True,
                                         f"Crop to rows {r0}–{r1 - 1}, columns {c0}–{c1 - 1} (whole pixels; recorded "
                                         "in the JSON). Untick for the whole image."))
-        options += [ExportOption("rotate", "Rotate", list(self.ROTATIONS),
-                                 "Exact 90° turns of the stored pixels (numpy.rot90, no interpolation; recorded)"),
-                    ExportOption("scale_bar", "Scale bar", True, "Length chosen automatically (≤ 20 % of the width)"),
-                    ExportOption("info_bar", "Info bar", True, "kV, magnification, detector, field width"),
-                    ExportOption("regions", "Analysis outlines", True, "Where each analysis was acquired")]
+        options += [
+            ExportOption("rotate", "Rotate", list(self.ROTATIONS),
+                         "Exact 90° turns of the stored pixels (numpy.rot90, no interpolation; recorded)"),
+            ExportOption("regions", "Outlines", True, "Where each analysis was acquired", group="Analyses"),
+            ExportOption("which", "Which", [(n, True) for n in names],
+                         "Tick the analyses to outline", kind="multi"),
+            ExportOption("labels", "Labels", [current_label] + [k for k in label_modes if k != current_label],
+                         "Text next to each outline"),
+            ExportOption("label_place", "Label place", ["inside", "above", "below", "right"],
+                         "Preferred place; a label that would overlap another one moves to the next free place"),
+            ExportOption("label_pt", "Text size", 8.0, "Size of the labels and the scale bar text",
+                         range=(4.0, 24.0, 0.5), suffix=" pt"),
+            ExportOption("label_box", "Dark box behind labels", False, "Readable on any background"),
+            ExportOption("color_mode", "Colours", list(REGION_COLOR_MODES),
+                         "One colour for all, one per kind (area, spot, line, map), or each its own"),
+            ExportOption("region_color", "Colour", "orange", "The colour of the outlines (one colour)", kind="color"),
+            ExportOption("linestyle", "Outline", list(LINESTYLES), "Line style of the area outlines"),
+            ExportOption("line_pt", "Line width", 1.0, "Width of the outlines", range=(0.3, 4.0, 0.1), suffix=" pt"),
+            ExportOption("scale_bar", "Scale bar", True, "Its length is exact in the image's micrometres",
+                         group="Scale bar"),
+            ExportOption("scale_length", "Length", 0.0, "0 = automatic (≤ 20 % of the width)", range=(0.0, 5000.0, 1.0),
+                         suffix=" µm"),
+            ExportOption("scale_position", "Position", ["lower right", "lower left", "upper right", "upper left"],
+                         "Corner of the scale bar"),
+            ExportOption("scale_color", "Colour", "white", "Colour of the bar and its label", kind="color"),
+            ExportOption("scale_box", "Box behind it", False, "A contrasting box behind the bar and its label"),
+            ExportOption("info_bar", "Info bar", True, "The black band under the image", group="Info bar"),
+            ExportOption("info_items", "Shows", [(info_names[k], k in ("detector", "hv", "wd", "hfw", "date"))
+                                                for k in INFO_ITEMS], "What the info bar lists", kind="multi")]
         return FigureRequest(
             what=f"Field {fld.name}", suggested_name=f"{fld.name}_{self.img.detector}",
             folder=self.ws.default_dir(self.project), draw=draw, width_mm=85,
-            height_for=lambda w, s: figure_height_mm(fld, opts_for(w, s)), options=options)
+            height_for=lambda w, s: figure_height_mm(fld, opts_for(w, s)), options=options, kind="field")

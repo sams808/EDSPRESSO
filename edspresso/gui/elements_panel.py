@@ -1,8 +1,10 @@
 """The Elements panel: the one set of marked elements every view shares, and the identification tools.
 
 - ElementSet: marked elements in marking order, each with a stable colour used everywhere (spectrum markers, map tiles,
-  RGB channels). Display options (all lines, escape peaks, sum peaks) live here too, so every view agrees.
-- ElementsPanel: compact periodic table (click = mark / unmark), the marked list with overlap checks, and the peak
+  RGB channels, profiles, exported figures). A colour can be chosen per element (kept between sessions). Display
+  options (all lines, escape peaks, sum peaks) live here too, so every view agrees.
+- ElementsPanel: compact periodic table (click = mark / unmark, right-click = colour, mark only this), the marked list
+  with overlap checks, and the peak
   identification list filled when a spectrum is clicked (candidates within the detector FWHM, escape and sum peaks of
   the marked elements). Line energies: xraylib (core.lines.SOURCE).
 """
@@ -11,8 +13,8 @@ from __future__ import annotations
 
 from PySide6.QtCore import QObject, QSize, Qt, Signal
 from PySide6.QtGui import QAction, QColor, QFont, QFontMetrics
-from PySide6.QtWidgets import (QGridLayout, QHBoxLayout, QLabel, QListWidget, QListWidgetItem, QMenu, QSizePolicy,
-                               QToolButton, QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QColorDialog, QGridLayout, QHBoxLayout, QLabel, QListWidget, QListWidgetItem, QMenu,
+                               QSizePolicy, QToolButton, QVBoxLayout, QWidget)
 
 from ..core import identify
 from ..core import lines as xlines
@@ -39,6 +41,8 @@ class ElementSet(QObject):
         self.escape = False
         self.sums = False
         self.preview: int | None = None  # candidate element shown dashed while hovered
+        self._custom: dict[int, str] = {}  # z -> colour chosen by the user (both schemes, screen and figures)
+        self._load_custom()
 
     # ---- marked elements
     @property
@@ -48,10 +52,41 @@ class ElementSet(QObject):
     def __contains__(self, z) -> bool:
         return z in self._slot
 
-    def color(self, z: int) -> str:
+    def color(self, z: int, scheme: str | None = None) -> str:
+        """Colour of an element: the user's choice, else its palette slot (scheme None = the window's scheme;
+        'light' for figures, which are always on white)."""
+        if z in self._custom:
+            return self._custom[z]
         if z not in self._slot:
             return theme.tokens().action  # a candidate preview
-        return theme.element_color(self._slot[z])
+        pal = theme.element_palette(scheme)
+        return pal[self._slot[z] % len(pal)]
+
+    # ---- colours chosen by the user
+    def custom_color(self, z: int) -> str | None:
+        return self._custom.get(z)
+
+    def set_color(self, z: int, color: str | None):
+        """Give an element its own colour (None: back to the palette). Kept in the settings file."""
+        if color:
+            self._custom[int(z)] = QColor(color).name()
+        else:
+            self._custom.pop(int(z), None)
+        self._save_custom()
+        self.changed.emit()
+
+    def _load_custom(self):
+        from .widgets import settings
+        raw = str(settings().value("element_colors", "") or "")
+        for part in raw.split(";"):
+            if "=" in part:
+                k, v = part.split("=", 1)
+                if k.strip().isdigit() and QColor(v.strip()).isValid():
+                    self._custom[int(k)] = QColor(v.strip()).name()
+
+    def _save_custom(self):
+        from .widgets import settings
+        settings().setValue("element_colors", ";".join(f"{z}={c}" for z, c in sorted(self._custom.items())))
 
     def slot(self, z: int) -> int | None:
         """Colour slot of a marked element (exports use the light palette at the same slot)."""
@@ -84,6 +119,9 @@ class ElementSet(QObject):
     def toggle(self, z: int):
         self.remove(z) if z in self._slot else self.add(z)
 
+    def only(self, z: int):
+        self.set([z])
+
     def clear(self):
         self.set([])
 
@@ -105,6 +143,7 @@ class _Cell(QToolButton):
         self.setText(symbol(z))
         self.setAutoRaise(False)
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
 
 
 class ElementsPanel(QWidget):
@@ -147,6 +186,7 @@ class ElementsPanel(QWidget):
             cell = _Cell(z)
             cell.setEnabled(xlines.has_lines(z))
             cell.clicked.connect(self._cell_clicked(z))
+            cell.customContextMenuRequested.connect(self._cell_menu_slot(z))
             grid.addWidget(cell, r + (1 if r >= 8 else 0), c)
             self.cells[z] = cell
         grid.setRowMinimumHeight(8, 5)  # gap above the f-block
@@ -173,15 +213,16 @@ class ElementsPanel(QWidget):
         mh.addWidget(self.edax_button)
         self.clear_button = QToolButton()
         self.clear_button.setText("Clear")
-        self.clear_button.setToolTip("Unmark every element")
+        self.clear_button.setToolTip("Unmark every element (maps and profiles of unmarked elements are hidden)")
         self.clear_button.clicked.connect(self.elements.clear)
         mh.addWidget(self.clear_button)
         lay.addLayout(mh)
         self.marked = QListWidget()
         self.marked.setToolTip("Marked elements: their main line and any line of another marked element closer than "
-                               "the detector FWHM (not resolved). Right-click to remove")
+                               "the detector FWHM (not resolved). Click a row to unmark it; right-click for its colour")
         self.marked.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.marked.customContextMenuRequested.connect(self._marked_menu)
+        self.marked.itemClicked.connect(self._marked_clicked)
         self.marked.setWordWrap(True)
         self.marked.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)
         lay.addWidget(self.marked, 2)
@@ -219,6 +260,38 @@ class ElementsPanel(QWidget):
             self.elements.toggle(z)
         return slot
 
+    def _cell_menu_slot(self, z):
+        def slot(pos):
+            self.cell_menu(z).exec(self.cells[z].mapToGlobal(pos))
+        return slot
+
+    def cell_menu(self, z: int) -> QMenu:
+        """Right-click on an element (table cell or marked row): mark, unmark, only this, its colour."""
+        menu = QMenu(self)
+        menu.setToolTipsVisible(True)
+        sym = symbol(z)
+        if z in self.elements:
+            menu.addAction(f"Unmark {sym}", lambda: self.elements.remove(z))
+        else:
+            menu.addAction(f"Mark {sym}", lambda: self.elements.add(z)).setEnabled(xlines.has_lines(z))
+        menu.addAction(f"Mark only {sym}", lambda: self.elements.only(z)).setEnabled(xlines.has_lines(z))
+        menu.addSeparator()
+        menu.addAction(f"Colour of {sym}…", lambda: self.choose_color(z)).setEnabled(xlines.has_lines(z))
+        a = menu.addAction("Default colour", lambda: self.elements.set_color(z, None))
+        a.setEnabled(self.elements.custom_color(z) is not None)
+        a.setToolTip("Back to the colour of its place in the marked list")
+        if self.elements.zs:
+            menu.addSeparator()
+            menu.addAction("Unmark all", self.elements.clear)
+        return menu
+
+    def choose_color(self, z: int):
+        c = QColorDialog.getColor(QColor(self.elements.color(z)), self, f"Colour of {symbol(z)}")
+        if c.isValid():
+            self.elements.set_color(z, c.name())
+            if z not in self.elements:
+                self.elements.add(z)
+
     def _cell_tip(self, z: int) -> str:
         tip = f"{symbol(z)}, Z = {z}"
         beam = self._beam_kev
@@ -232,7 +305,7 @@ class ElementsPanel(QWidget):
             tip += "\nidentified by EDAX"
         if z in self._candidates_z:
             tip += "\ncandidate for the clicked peak"
-        tip += "\nclick to mark or unmark"
+        tip += "\nclick to mark or unmark; right-click for its colour or to mark it alone"
         return tip
 
     def _size_cells(self):
@@ -283,13 +356,13 @@ class ElementsPanel(QWidget):
         self._style_cells()
         self.legend.setText(("Bold underlined = identified by EDAX. " if self._edax else "")
                             + ("Dimmed = no line excited at " + f"{self._beam_kev:g} kV. " if self._beam_kev else "")
-                            + "Click to mark.")
+                            + "Click to mark or unmark; right-click for colours.")
         self.marked.clear()
         beam = self._beam_kev
         ov = identify.overlaps(self.elements.zs, beam, self._fwhm_at) if (beam and self._fwhm_at) else []
         for z in self.elements.zs:
             ln = xlines.main_line(z, beam) if beam else next(iter(xlines.element_lines(z)), None)
-            text = f"●  {symbol(z)}"
+            text = f"●  {symbol(z)}" + ("  (own colour)" if self.elements.custom_color(z) else "")
             if ln is not None:
                 text += f"   {ln.label} {ln.energy_kev:.3f} keV"
             elif beam:
@@ -318,12 +391,16 @@ class ElementsPanel(QWidget):
 
     def _marked_menu(self, pos):
         it = self.marked.itemAt(pos)
-        menu = QMenu(self)
         if it is not None and it.data(ROLE_Z):
-            z = int(it.data(ROLE_Z))
-            menu.addAction(f"Unmark {symbol(z)}", lambda: self.elements.remove(z))
-        menu.addAction("Clear all", self.elements.clear)
+            menu = self.cell_menu(int(it.data(ROLE_Z)))
+        else:
+            menu = QMenu(self)
+            menu.addAction("Unmark all", self.elements.clear).setEnabled(bool(self.elements.zs))
         menu.exec(self.marked.viewport().mapToGlobal(pos))
+
+    def _marked_clicked(self, it: QListWidgetItem):
+        if it.data(ROLE_Z):
+            self.elements.remove(int(it.data(ROLE_Z)))
 
     # ------------------------------------------------------------------ peak identification
     def _hint_peaks(self):

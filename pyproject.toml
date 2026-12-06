@@ -36,7 +36,7 @@ version = { attr = "edspresso.__version__" }
 include = ["edspresso*"]
 
 [tool.setuptools.package-data]
-edspresso = ["data/*.json", "data/*.mplstyle", "data/*.edaxh5", "data/*.png"]
+edspresso = ["data/*.json", "data/*.mplstyle", "data/*.edaxh5", "data/*.png", "data/*.md"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

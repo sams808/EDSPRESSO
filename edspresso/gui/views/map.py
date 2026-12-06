@@ -4,6 +4,9 @@ of any pixel, box, lasso, phase or brightest fraction of a layer; a map of any e
 Layers come from the file (APEX element maps, total counts, electron image, phase image) or are recomputed from the
 spectrum cube in the background (marked elements without a stored map, energy bands, background-subtracted maps),
 all in one pass over the cube. The values are never altered: colour tables and levels are display-only.
+
+Element maps follow the marked elements: unmarking an element removes its map; "EDAX set" marks every element with a
+stored map (opening a map adds them to the marked elements).
 """
 
 from __future__ import annotations
@@ -12,12 +15,13 @@ import dataclasses
 import logging
 
 import numpy as np
-import pyqtgraph as pg
 from matplotlib.path import Path as MplPath
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QAction, QActionGroup, QColor
+from PySide6.QtGui import QActionGroup
 from PySide6.QtWidgets import (QHBoxLayout, QLabel, QMenu, QSizePolicy, QSplitter, QTabWidget, QToolButton,
                                QVBoxLayout, QWidget)
+
+from ..profiles import ProfileLine, ProfilePanel
 
 from ...core import lines as xlines
 from ...core import maptools
@@ -29,7 +33,7 @@ from ...io.mapline import UNALLOCATED_ARGB
 from ...plot.mapline import phase_rgb
 from .. import theme
 from ..imagekit import TileCanvas, TileSpec, auto_levels, colormap, minmax_levels
-from ..plotkit import Curve, SpectrumPlot, edges_of, element_markers, pen, style_plot
+from ..plotkit import Curve, SpectrumPlot, edges_of, element_markers
 from .base import DocumentView, ExportOption, FigureRequest
 
 log = logging.getLogger("edspresso.gui")
@@ -82,6 +86,12 @@ class MapView(DocumentView):
         self.sel_what = "whole map (stored sum spectrum)"
         self.profile: tuple | None = None  # (x0, y0, x1, y1) um
         self.profile_width = 1
+        self._hidden_stored: list[str] = []
+        # opening the view marks the elements of its stored maps (added to the marked set, nothing unmarked);
+        # unmarking one afterwards hides its map here and in every other view
+        new = [z for z in self.stored_zs() if z not in self.ws.elements.zs]
+        if new:
+            self.ws.elements.set(list(self.ws.elements.zs) + new)
 
         self._build_toolbar()
         self.canvas = TileCanvas()
@@ -120,16 +130,13 @@ class MapView(DocumentView):
         head.addWidget(self.compare_button)
         sl.addLayout(head)
         sl.addWidget(self.spec, 1)
-        self.profile_plot = pg.PlotWidget()
-        self.profile_plot.getPlotItem().setLabel("bottom", "Distance along the line (µm)")
-        self.profile_plot.getPlotItem().addLegend(offset=(-8, 8), labelTextSize="8pt")
-        self.profile_plot.setMenuEnabled(False)
-        self.profile_plot.getPlotItem().hideButtons()
-        self.profile_plot.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-        self.profile_plot.customContextMenuRequested.connect(self._profile_menu)
+        self.profile_panel = ProfilePanel(empty_text="Line tool (toolbar): draw a line on a map for its profile")
+        self.profile_panel.stacked = False
+        self.profile_panel.hovered.connect(self._profile_hover)
+        self.profile_panel.context_requested.connect(self._profile_menu)
         self.bottom = QTabWidget()
         self.bottom.addTab(spec_box, "Spectrum")
-        self.bottom.addTab(self.profile_plot, "Profile")
+        self.bottom.addTab(self.profile_panel, "Profile")
         split = QSplitter(Qt.Orientation.Vertical)
         split.addWidget(self.canvas)
         split.addWidget(self.bottom)
@@ -255,8 +262,13 @@ class MapView(DocumentView):
                              "MAPIMAGE: the electron image recorded with the map, as stored", values=m.electron_image))
         elems: list[Layer] = []
         stored_z: dict[int, str] = {}
+        marked = self.ws.elements.zs
+        self._hidden_stored = []
         for e in m.element_maps:
             z = _z_of(e.element)
+            if z and z not in marked:
+                self._hidden_stored.append(f"{e.element} {e.family}".strip())
+                continue
             ly = Layer(f"stored:{e.label}", f"{e.element} {e.family}".strip(), "stored", "counts",
                        f"stored by APEX: counts per pixel in channels {e.start_channel}–{e.end_channel} "
                        f"({e.start_kev:.3f}–{e.end_kev:.3f} keV), background included", z=z,
@@ -276,6 +288,8 @@ class MapView(DocumentView):
                 elems.append(maptools.window_layer(an, line, self._avoid()))
             except ValueError as exc:
                 self._skipped.append(str(exc))
+        order = {z: i for i, z in enumerate(marked)}  # the order of the Elements panel
+        elems.sort(key=lambda ly: order.get(ly.z, len(order)))
         if self.net:
             nets = []
             for ly in elems:
@@ -302,6 +316,9 @@ class MapView(DocumentView):
             if ly.values is None and ly.key in self._cache:
                 ly.values = self._cache[ly.key]
         return out
+
+    def stored_zs(self) -> list[int]:
+        return [z for z in (_z_of(e.element) for e in self.m.element_maps) if z]
 
     def layer(self, key: str | None) -> Layer | None:
         return next((ly for ly in self.layers if ly.key == key), None)
@@ -364,7 +381,7 @@ class MapView(DocumentView):
         els = self.ws.elements
         pal = theme.element_palette(scheme)
         if ly.z and ly.z in els:
-            return pal[els.slot(ly.z) % len(pal)]
+            return els.color(ly.z, scheme)
         if ly.kind == "band":
             return theme.tokens().action if scheme is None else pal[-1]
         unmarked = [x.key for x in self.element_layers() if not (x.z and x.z in els)]
@@ -484,7 +501,6 @@ class MapView(DocumentView):
     def restyle(self):
         self.canvas.restyle()
         self.spec.restyle()
-        style_plot(self.profile_plot.getPlotItem(), self.profile_plot)
         self.redraw(keep_view=True)
         self._show_spectrum(keep_view=True)
 
@@ -676,49 +692,72 @@ class MapView(DocumentView):
         self.touched.emit()
 
     # ================================================================== profile
-    def _show_profile(self):
-        pi = self.profile_plot.getPlotItem()
-        pi.clear()
-        if pi.legend is not None:
-            pi.legend.clear()
-        style_plot(pi, self.profile_plot)
-        if self.profile is None:
-            t = pg.TextItem("Line tool: draw a line on a map for its profile", color=QColor(theme.tokens().muted),
-                            anchor=(0.5, 0.5))
-            pi.addItem(t)
-            t.setPos(0.5, 0.5)
-            pi.setRange(xRange=(0, 1), yRange=(0, 1))
-            return
-        x0, y0, x1, y1 = self.profile
-        p0, p1 = (x0 / self.px, y0 / self.py), (x1 / self.px, y1 / self.py)
-        length_um = float(np.hypot(x1 - x0, y1 - y0))
+    def profile_layers(self) -> list[Layer]:
+        """The layers whose profiles are shown: the maps shown in the current mode (not the electron image)."""
         if self.mode == "single":
             shown = [self.layer(self.single_key)]
         elif self.mode == "rgb":
             shown = [self.layer(k) for k in self.rgb_keys]
         else:
             shown = [ly for ly in self.layers if ly.key not in self.hidden]
-        shown = [ly for ly in shown if ly is not None and ly.values is not None and ly.values.ndim == 2
-                 and ly.kind != "electron"]
-        for ly in shown:
+        return [ly for ly in shown if ly is not None and ly.values is not None and ly.values.ndim == 2
+                and ly.kind not in ("electron", "phases")]
+
+    def profile_series(self, scheme: str | None = None) -> tuple[np.ndarray, list[ProfileLine]]:
+        """(distance µm, profiles) along the drawn line, summed over profile_width pixels across."""
+        if self.profile is None:
+            return np.zeros(0), []
+        x0, y0, x1, y1 = self.profile
+        p0, p1 = (x0 / self.px, y0 / self.py), (x1 / self.px, y1 / self.py)
+        length_um = float(np.hypot(x1 - x0, y1 - y0))
+        out, d = [], np.zeros(0)
+        for ly in self.profile_layers():
             d_px, sums, n = maptools.line_profile(np.asarray(ly.values, dtype=np.float64), p0, p1, self.profile_width)
             scale = length_um / d_px[-1] if d_px[-1] > 0 else 0.0
-            col = self._colour(ly) if ly.kind in ("stored", "window", "net", "band") else theme.tokens().ink
-            pi.plot(d_px * scale, sums, pen=pen(col, 1.4), name=ly.title)
-        pi.setLabel("left", f"Counts (sum over {self.profile_width} px across)")
-        pi.enableAutoRange()
+            d = d_px * scale
+            col = (self._colour(ly, scheme) if ly.kind in ("stored", "window", "net", "band")
+                   else (theme.tokens().ink if scheme is None else "black"))
+            out.append(ProfileLine(ly.title, np.asarray(sums, dtype=np.float64), None, col,
+                                   f"{ly.note}; summed over {self.profile_width} px across the line"))
+        return d, out
 
-    def _profile_menu(self, pos):
+    def _show_profile(self):
+        d, lines = self.profile_series()
+        self.profile_panel.set_data(d, lines, f"Counts (sum over {self.profile_width} px across)")
+
+    def _profile_hover(self, i: int):
+        if i < 0 or self.profile is None:
+            return
+        d, lines = self.profile_series()
+        if not 0 <= i < d.size:
+            return
+        x0, y0, x1, y1 = self.profile
+        f = d[i] / d[-1] if d[-1] > 0 else 0.0
+        self.canvas.set_cursor(x0 + f * (x1 - x0), y0 + f * (y1 - y0))
+        vals = "  ·  ".join(f"{p.label} {p.y[i]:.4g}" for p in lines)
+        self.readout.emit(f"{d[i]:.3f} µm along the line  |  {vals}")
+
+    def _profile_menu(self, gpos):
         menu = QMenu(self)
+        wm = menu.addMenu("Width across the line")
         for w in (1, 3, 5, 9, 15):
-            a = menu.addAction(f"Width {w} px", self._width_setter(w))
+            a = wm.addAction(f"{w} px", self._width_setter(w))
             a.setCheckable(True)
             a.setChecked(self.profile_width == w)
+        a = menu.addAction("Stacked", lambda: (self.profile_panel.set_stacked(not self.profile_panel.stacked)))
+        a.setCheckable(True)
+        a.setChecked(self.profile_panel.stacked)
+        a = menu.addAction("Each ÷ its maximum", lambda: self.profile_panel.set_per_max(not self.profile_panel.per_max))
+        a.setCheckable(True)
+        a.setChecked(self.profile_panel.per_max)
         menu.addSeparator()
-        a = menu.addAction("Clear the line", self._clear_profile)
-        a.setEnabled(self.profile is not None)
-        menu.addAction("Copy view as image", lambda: self.ws.copy_image(self.profile_plot.grab()))
-        menu.exec(self.profile_plot.mapToGlobal(pos))
+        has = self.profile is not None
+        menu.addAction("Export profile figure (with the map)…", self._export_profile).setEnabled(has)
+        menu.addAction("Export profile data (CSV)…", self._export_profile_data).setEnabled(has)
+        menu.addAction("Copy profile as image", lambda: self.ws.copy_image(self.profile_panel.grab_image()))
+        menu.addSeparator()
+        menu.addAction("Clear the line", self._clear_profile).setEnabled(has)
+        menu.exec(gpos)
 
     def _width_setter(self, w):
         def slot(*_):
@@ -731,6 +770,106 @@ class MapView(DocumentView):
         self.canvas.set_selection(None)
         self._show_profile()
 
+    def _export_profile(self):
+        if self.profile is not None:
+            self.ws.export_figure(self, self.profile_request())
+
+    def profile_request(self) -> FigureRequest:
+        from ...plot.layers import element_cmap
+        from ...plot.mapline import LineImage, ProfileSeries, draw_profiles
+        from ..profiles import normalized
+        n = len(self.profile_layers())
+        layers = self.profile_layers()
+        x0, y0, x1, y1 = self.profile
+
+        def image_for(s):
+            want = s.get("image_layer", "")
+            ly = next((x for x in self.layers if x.title == want), None) or (layers[0] if layers else None)
+            if ly is None or ly.values is None:
+                return None
+            name, col = self._cmap_for(ly, "light")
+            cmap = element_cmap(col) if (name == "element" and col) else name
+            return LineImage(ly.values, self.width_um, self.height_um, (x0, y0, x1, y1),
+                             cmap if ly.kind != "phases" else None, self.levels_of(ly),
+                             ly.title if s.get("image_title", True) else "", s.get("line_color", "white"), None,
+                             s.get("image_area", "whole map") == "around the line", bool(s.get("scale_bar", True)),
+                             self.m.source)
+
+        def draw(fig, s):
+            d, lines = self.profile_series("light")
+            per_max = s.get("scale", "counts") == "each ÷ its maximum"
+            if per_max:
+                lines = normalized(lines)
+            ser = [ProfileSeries(p.label, p.y, p.color, p.note, p.sigma) for p in lines]
+            ylabel = ("Fraction of each profile's maximum" if per_max
+                      else f"Counts (sum over {self.profile_width} px across)")
+            rec = draw_profiles(fig, d, ser, ylabel, s.get("layout", "overlaid") == "stacked", s["style"],
+                                s.get("title", ""), None, image=image_for(s) if s.get("with_image", True) else None,
+                                legend=s.get("legend", "outside right"))
+            rec["map"] = self.an.label
+            rec["line_um"] = list(self.profile)
+            rec["width_px"] = self.profile_width
+            return rec
+
+        def height_for(w, s):
+            stacked = s.get("layout", "overlaid") == "stacked"
+            prof = 14.0 + (16.0 * n if stacked else 55.0)
+            return max(prof, w * 0.36) if s.get("with_image", True) else prof
+
+        titles = [ly.title for ly in self.layers if ly.values is not None and ly.kind != "phases"]
+        first = layers[0].title if layers else (titles[0] if titles else "")
+        opts = [ExportOption("layout", "Profiles", ["stacked", "overlaid"] if self.profile_panel.stacked
+                             else ["overlaid", "stacked"], "All profiles on one axis, or one row each"),
+                ExportOption("scale", "Scale", ["each ÷ its maximum", "counts"] if self.profile_panel.per_max
+                             else ["counts", "each ÷ its maximum"], "Counts, or each profile divided by its maximum"),
+                ExportOption("legend", "Legend (overlaid)", ["outside right", "below", "best", "none"],
+                             "Where the profile names go when they share one axis"),
+                ExportOption("with_image", "The map with the line", True, "The map beside the profiles, the line "
+                             "drawn on it (start = dot)", group="Map"),
+                ExportOption("image_layer", "Map", [first] + [t for t in titles if t != first],
+                             "Which map is drawn beside the profiles"),
+                ExportOption("image_area", "Area", ["whole map", "around the line"], "The whole map, or zoomed on "
+                             "the line"),
+                ExportOption("line_color", "Line colour", "white", "Colour of the line on the map", kind="color"),
+                ExportOption("scale_bar", "Scale bar", True, "On the map"),
+                ExportOption("image_title", "Map title", True, "The map's name above it")]
+        return FigureRequest(what=f"Profile on {self.an.label}",
+                             suggested_name=f"{self.an.label.replace(' / ', '__')}_profile",
+                             folder=self.ws.default_dir(self.project), draw=draw, width_mm=175, height_for=height_for,
+                             options=opts, data_export=self.export_profile_data, kind="map_profile")
+
+    def export_profile_data(self, folder):
+        """CSV: distance and every profile shown (sums over the width across), with a JSON record."""
+        import csv
+        import json
+        from ...export.paths import safe_name
+        folder.mkdir(parents=True, exist_ok=True)
+        d, lines = self.profile_series("light")
+        stem = safe_name(self.an.label.replace(" / ", "__")) + "_profile"
+        path = folder / f"{stem}.csv"
+        with path.open("w", newline="", encoding="utf-8") as f:
+            w = csv.writer(f)
+            w.writerow(["distance_um"] + [p.label for p in lines])
+            for i in range(d.size):
+                w.writerow([f"{d[i]:.10g}"] + [f"{p.y[i]:.10g}" for p in lines])  # summed counts can pass 1e6
+        meta = folder / f"{stem}.json"
+        meta.write_text(json.dumps({"source": self.m.source, "map": self.an.label, "line_um": list(self.profile),
+                                    "width_px": self.profile_width,
+                                    "profiles": [{"label": p.label, "definition": p.note} for p in lines],
+                                    "values": "counts summed over the width across the line, per sample along it"},
+                                   indent=2), encoding="utf-8")
+        return [path, meta]
+
+    def _export_profile_data(self):
+        if self.profile is None:
+            return
+        folder = self.ws.ask_dir(self.project)
+        if folder is None:
+            return
+        files = self.ws.guarded_write(lambda: self.export_profile_data(folder), folder)
+        if files:
+            self.message.emit(f"wrote {files[0].name} → {folder}")
+
     # ================================================================== menus
     def _tile_menu(self, key: str, gpos, x: float, y: float):
         menu = QMenu(self)
@@ -740,7 +879,9 @@ class MapView(DocumentView):
             if self.mode != "single":
                 menu.addAction(f"Show {ly.title} large", self._single_setter(ly.key))
             if self.mode == "grid":
-                menu.addAction(f"Hide {ly.title}", lambda: (self.hidden.add(key), self.redraw()))
+                menu.addAction(f"Hide {ly.title} here", lambda: (self.hidden.add(key), self.redraw()))
+            if ly.z and ly.z in self.ws.elements:
+                menu.addAction(f"Unmark {symbol(ly.z)} (every view)", lambda: self.ws.elements.remove(ly.z))
             if ly.values is not None and ly.values.ndim == 2 and ly.kind != "electron":
                 sub = menu.addMenu(f"Spectrum of the brightest pixels of {ly.title}")
                 for f in (0.05, 0.1, 0.25):
@@ -781,8 +922,9 @@ class MapView(DocumentView):
         band = menu.addAction("Map an energy band: Shift + drag here")
         band.setEnabled(False)
         menu.addSeparator()
+        menu.addAction("Export spectrum figure…", self._export_spectrum_figure)
         menu.addAction("Export spectrum (CSV + MSA)…", self._export_spectrum)
-        menu.addAction("Copy view as image", lambda: self.ws.copy_image(self.spec.grab_image()))
+        menu.addAction("Copy spectrum as image", lambda: self.ws.copy_image(self.spec.grab_image()))
         menu.exec(gpos)
 
     def _note(self):
@@ -797,6 +939,9 @@ class MapView(DocumentView):
             parts.append("element maps background-subtracted (can be negative)")
         if getattr(self, "_skipped", None):
             parts.append("not mapped: " + "; ".join(self._skipped))
+        if self._hidden_stored:
+            parts.append(f"{len(self._hidden_stored)} stored map(s) of unmarked elements hidden "
+                         f"({', '.join(self._hidden_stored)}): mark them, or EDAX set")
         self.note.setText(". ".join(parts) + ". Display levels and colours are display-only.")
 
     # ================================================================== contract
@@ -810,7 +955,9 @@ class MapView(DocumentView):
         return f"{self.project.path.name}: {self.an.label} (spectrum map)"
 
     def edax_zs(self):
-        return list(self.an.spectrum.z_identified) if self.an.spectrum else []
+        """EDAX's identified elements and every element with a stored map."""
+        zs = list(self.an.spectrum.z_identified) if self.an.spectrum else []
+        return zs + [z for z in self.stored_zs() if z not in zs]
 
     def fwhm_at(self):
         sp = self.an.spectrum
@@ -869,26 +1016,33 @@ class MapView(DocumentView):
             cols = 1 if single else int(s.get("columns", "auto") if str(s.get("columns", "auto")).isdigit() else 0) or \
                 max(1, min(n, int(np.ceil(np.sqrt(n * 1.3)))))
             return grid_height_mm(n, cols, w, aspect, colorbar=single and bool(s.get("colorbar", True)),
-                                  title=bool(s.get("title")))
+                                  title=bool(s.get("title")), titles=bool(s.get("titles", True)))
 
         def draw(fig, s):
             cols = 1 if single else (int(s["columns"]) if str(s.get("columns", "auto")).isdigit() else 0)
             rec = draw_panels(fig, panels, self.width_um, self.height_um, columns=cols,
                               scale_bar=bool(s.get("scale_bar", True)),
                               colorbar=single and bool(s.get("colorbar", True)), title=s.get("title", ""),
-                              style=s["style"], source=self.m.source)
+                              style=s["style"], source=self.m.source, titles=bool(s.get("titles", True)),
+                              scale_color=s.get("scale_color", "white"))
             rec["map"] = self.an.label
             return rec
 
-        opts = [ExportOption("scale_bar", "Scale bar", True, "On the first map; every map has the same scale")]
-        if single:
+        opts = [ExportOption("titles", "Map names" if self.mode != "rgb" else "Channel names", True,
+                             "The name above each map (element and line, or the energy band). Untick for the bare "
+                             "image"),
+                ExportOption("scale_bar", "Scale bar", True, "On the first map; every map has the same scale"),
+                ExportOption("scale_color", "Scale bar colour", "white", "Colour of the scale bar and its label",
+                             kind="color")]
+        if single and self.mode != "rgb":
             opts.append(ExportOption("colorbar", "Colour bar", True, "Values of the colours (the display levels)"))
-        else:
+        elif not single:
             opts.append(ExportOption("columns", "Columns", ["auto", "1", "2", "3", "4", "5", "6"], "Maps per row"))
         stem = f"{self.an.label.replace(' / ', '__')}_{self.mode}"
         return FigureRequest(what=f"Map: {self.an.label} ({self.mode})", suggested_name=stem,
                              folder=self.ws.default_dir(self.project), draw=draw, width_mm=175 if not single else 120,
-                             height_for=height_for, options=opts, data_export=self.export_data)
+                             height_for=height_for, options=opts, data_export=self.export_data,
+                             kind=f"map_{self.mode}")
 
     def export_data(self, folder):
         from ...export.mapline import export_map, write_array_tiff
@@ -916,6 +1070,17 @@ class MapView(DocumentView):
         files = self.ws.guarded_write(lambda: self.export_data(folder), folder)
         if files:
             self.message.emit(f"wrote {len(files)} files → {folder}")
+
+    def _export_spectrum_figure(self):
+        if self.sel_spec is not None:
+            self.ws.export_figure(self, self.spectrum_request())
+
+    def spectrum_request(self) -> FigureRequest:
+        from .spectra import spectrum_request
+        return spectrum_request(self.ws, self.project, [self.sel_spec], [f"{self.an.label}: {self.sel_what}"],
+                                [theme.series_color(0, "light")], ["solid"], log_y=self.spec.log_y,
+                                x_range=self.spec.x_range(), what=f"Spectrum: {self.an.label}, {self.sel_what}",
+                                stem=f"{self.an.label.replace(' / ', '__')}_spectrum")
 
     def _export_spectrum(self):
         sp = self.sel_spec

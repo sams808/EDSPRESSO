@@ -12,7 +12,7 @@ from PySide6.QtGui import QColor, QFont, QFontMetrics, QIcon, QImage, QPainter, 
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QLineEdit, QStyle, QStyledItemDelegate,
                                QStyleOptionViewItem, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
 
-from ..io.model import Analysis, Field, Project, Specimen
+from ..io.model import Analysis, Field, Project
 from . import theme
 
 ROLE_NODE = Qt.ItemDataRole.UserRole  # h5 path

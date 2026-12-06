@@ -14,10 +14,19 @@ from PySide6.QtWidgets import QLabel, QSizePolicy, QToolBar, QToolButton, QVBoxL
 
 @dataclass
 class ExportOption:
+    """One control of the export dialog. The kind follows the default unless given:
+    bool -> check box; list of strings -> choice (first = default); float -> number (range, step, suffix);
+    kind 'color' -> colour choice (default = a colour name); kind 'multi' -> check list (default = [(text, on)]);
+    kind 'text' -> one-line text. `group` starts a new titled section in the form."""
+
     key: str
     label: str
-    default: object  # bool -> check box; list of strings -> choice (first = default)
+    default: object
     tip: str = ""
+    kind: str = ""  # "", "color", "multi", "text"
+    range: tuple[float, float, float] | None = None  # (minimum, maximum, step) of a number
+    suffix: str = ""
+    group: str = ""
 
 
 @dataclass
@@ -34,6 +43,7 @@ class FigureRequest:
     height_for: Callable | None = None  # height_for(width_mm, settings) -> height_mm (overrides aspect)
     options: list[ExportOption] = field(default_factory=list)
     data_export: Callable | None = None  # data_export(folder) -> list[Path]: the numbers behind the figure
+    kind: str = "figure"  # settings are remembered per kind: spectra, map, field, line, profile, layout
 
 
 class DocumentView(QWidget):

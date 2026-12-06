@@ -1,4 +1,5 @@
-"""Main window: Project navigator (left), document tabs (centre), Elements panel (right), Details (bottom).
+"""Main window: Project navigator (left), document tabs (centre), Elements panel (right), Details (bottom, hidden
+until asked for: View > Details panel, Ctrl+3).
 
 The centre holds one tab per opened item: a field (image with its analyses), a spectrum map (map explorer), a line
 scan, or spectra (one or many, overlaid). Clicking in the navigator opens a preview tab that the next click replaces;
@@ -55,23 +56,21 @@ def menu_actions(widget) -> list[QAction]:
     return out
 
 
-QUICK_START = """\
-<h3>EDSPRESSO in one minute</h3>
+QUICK_START = """<h3>EDSPRESSO in one minute</h3>
 <p><b>Open</b> one or more .edaxh5 files (File &gt; Open, or drop them on the window). They are never modified.</p>
 <p><b>Click</b> an item on the left to look at it: a field shows its image with every analysis outlined (click an
 outline to open it); a map opens the map explorer; a line scan its profiles; an area or spot its spectrum.
 <b>Ctrl/Shift-click</b> several analyses to overlay their spectra. A click opens a preview tab; working in it, or a
 double-click, keeps it.</p>
 <p><b>Identify elements</b>: click a peak in any spectrum. The Elements panel lists the lines within one detector
-FWHM, with escape and sum peaks of what is already marked. Click a candidate (or the periodic table) to mark it:
-its lines appear on every spectrum, its map in every map view, its profile in every line scan, its net intensity in
-the Compare table.</p>
-<p><b>Spectra</b>: drag to zoom an energy range, wheel to zoom, Shift + drag for an energy window, double-click for
-everything. <b>Maps</b>: Grid / Single / RGB; Pick, Box, Lasso or Line tools give the spectrum of a pixel or a region,
-or a profile; Shift + drag on the map's spectrum maps that energy band. <b>→ Compare</b> collects spectra from
-anywhere into one tab.</p>
-<p><b>Export</b> (Ctrl+E) shows the exact figure it will write, at a journal column width or a slide size, in PNG,
-PDF, SVG or TIFF, with a JSON record of every source and setting. Right-click anything for more.</p>
+FWHM. Click a candidate, or a cell of the periodic table, to mark or unmark it: its lines appear on every spectrum,
+its map in every map view, its profile in every line scan. <b>Right-click</b> an element for its colour.</p>
+<p><b>Spectra</b>: drag to zoom, wheel to zoom, Shift + drag for an energy window, double-click for everything.
+<b>Maps</b>: Grid / Single / RGB; Pick, Box, Lasso or Line give the spectrum of a pixel or a region, or a profile.
+<b>→ Compare</b> collects spectra from anywhere into one tab.</p>
+<p><b>Export</b> (Ctrl+E, or right-click the part you want) shows the exact figure it will write, with its options:
+labels, colours, parts, scale bar. Metadata and checks: View &gt; Details panel (Ctrl+3). Everything else: Help &gt;
+User manual (F1).</p>
 """
 
 
@@ -200,9 +199,13 @@ class MainWindow(QMainWindow):
         b.clicked.connect(self._open_dialog)
         row.addWidget(b)
         q = QPushButton("Quick start")
-        q.setToolTip("How to use EDSPRESSO, in one minute (F1)")
+        q.setToolTip("How to use EDSPRESSO, in one minute")
         q.clicked.connect(self._show_quick_start)
         row.addWidget(q)
+        man = QPushButton("User manual")
+        man.setToolTip("Every view, tool and export option explained (F1)")
+        man.clicked.connect(self.show_manual)
+        row.addWidget(man)
         row.addStretch(1)
         lay.addLayout(row)
         rec = QLabel("Recent files")
@@ -281,10 +284,15 @@ class MainWindow(QMainWindow):
             a.setData(key)
             self._size_group.addAction(a)
         v.addSeparator()
-        for dock, short, text in ((self.nav_dock, "Ctrl+1", "Project panel"), (self.el_dock, "Ctrl+2", "Elements panel"),
-                                  (self.det_dock, "Ctrl+3", "Details panel")):
+        for dock, short, text, tip in (
+                (self.nav_dock, "Ctrl+1", "Project panel", "The files and their fields and analyses"),
+                (self.el_dock, "Ctrl+2", "Elements panel", "Periodic table, marked elements, peak identification"),
+                (self.det_dock, "Ctrl+3", "Details panel", "Metadata, quant table, checks and the log of the active "
+                                                           "item (hidden by default)")):
             a = dock.toggleViewAction()
             a.setText(text)
+            a.setToolTip(tip)
+            a.setStatusTip(tip)
             a.setShortcut(QKeySequence(short))
             a.setMenuRole(QAction.MenuRole.NoRole)
             v.addAction(a)
@@ -309,7 +317,8 @@ class MainWindow(QMainWindow):
 
         hm = mb.addMenu("&Help")
         hm.setToolTipsVisible(True)
-        self._act(hm, "Quick start", self._show_quick_start, "How to use EDSPRESSO, in one minute", "F1")
+        self._act(hm, "User manual", self.show_manual, "Every view, tool and export option explained", "F1")
+        self._act(hm, "Quick start", self._show_quick_start, "How to use EDSPRESSO, in one minute")
         self._act(hm, "Keyboard shortcuts", self._show_shortcuts, "Every keyboard shortcut")
         self.act_about = self._act(hm, f"About {APP_NAME}", self._show_about, "Version, author, licence and libraries",
                                    role=QAction.MenuRole.AboutRole)
@@ -360,7 +369,7 @@ class MainWindow(QMainWindow):
             self.restoreGeometry(geo)
         else:
             self._fit_to_screen()
-        state = st.value("window_state_v2")
+        state = st.value("window_state_v3")
         if state is None or not self.restoreState(state):
             self._reset_layout()
             self._default_layout_pending = True  # sizes again once the window has its real size
@@ -387,12 +396,13 @@ class MainWindow(QMainWindow):
     def _save_state(self):
         st = self._settings
         st.setValue("geometry", self.saveGeometry())
-        st.setValue("window_state_v2", self.saveState())
+        st.setValue("window_state_v3", self.saveState())
         st.sync()
 
     def _reset_layout(self):
-        """Default docks: Project left, Elements right, Details below. On a window narrower than WIDE_PX the Elements
-        panel shares the left side with Project (tabs) so the maps and spectra keep most of the width."""
+        """Default docks: Project left, Elements right, Details below but hidden (opt-in: View > Details panel). On a
+        window narrower than WIDE_PX the Elements panel shares the left side with Project (tabs) so the maps and
+        spectra keep most of the width."""
         wide = self.width() >= WIDE_PX
         for d, area in ((self.nav_dock, Qt.DockWidgetArea.LeftDockWidgetArea),
                         (self.el_dock, Qt.DockWidgetArea.RightDockWidgetArea if wide
@@ -408,6 +418,7 @@ class MainWindow(QMainWindow):
             self.nav_dock.raise_()
             self.resizeDocks([self.nav_dock], [self.el_dock.widget().minimumWidth() + 8], Qt.Orientation.Horizontal)
         self.resizeDocks([self.det_dock], [170], Qt.Orientation.Vertical)
+        self.det_dock.hide()  # opt-in: metadata, quant, checks and the log are one shortcut away (Ctrl+3)
 
     def set_scheme(self, scheme: str):
         self._settings.setValue("scheme", scheme)
@@ -832,11 +843,13 @@ class MainWindow(QMainWindow):
         QApplication.clipboard().setPixmap(pixmap)
         self.statusBar().showMessage("view copied to the clipboard (a screen copy; Export gives the figure files)", 6000)
 
-    def export_figure(self, view: DocumentView | None = None):
+    def export_figure(self, view: DocumentView | None = None, request=None):
+        """The export dialog for a view's figure, or for a given request (a part of a view: its spectrum, its
+        profile...)."""
         view = view or self.current_view()
-        if view is None:
+        if view is None and request is None:
             return
-        req = view.figure_request()
+        req = request if request is not None else view.figure_request()
         if req is None:
             self.statusBar().showMessage("nothing to export in this view yet", 6000)
             return
@@ -995,6 +1008,50 @@ class MainWindow(QMainWindow):
         dlg.resize(640, 520)
         self._tool_windows = [w for w in self._tool_windows if w.isVisible()] + [dlg]
         dlg.show()
+
+    def show_manual(self):
+        """The user manual (edspresso/data/USER_MANUAL.md) in a non-modal window with search and text size."""
+        from PySide6.QtWidgets import QLineEdit, QTextBrowser
+        from ..config import package_data
+        try:
+            text = package_data("USER_MANUAL.md").read_text(encoding="utf-8")
+        except OSError as exc:
+            QMessageBox.warning(self, APP_NAME, f"The manual could not be read: {exc}")
+            return
+        dlg = QDialog(self)
+        dlg.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        dlg.setModal(False)
+        dlg.setWindowTitle(f"{APP_NAME} user manual")
+        lay = QVBoxLayout(dlg)
+        top = QHBoxLayout()
+        find = QLineEdit()
+        find.setPlaceholderText("Find in the manual (Enter: next)")
+        find.setToolTip("Type a word and press Enter to jump to it; Enter again for the next one")
+        top.addWidget(find, 1)
+        browser = QTextBrowser()
+        browser.setOpenExternalLinks(True)
+        browser.setMarkdown(text)
+        for label, step, tip in (("A−", -1, "Smaller text"), ("A+", 1, "Larger text")):
+            b = QToolButton()
+            b.setText(label)
+            b.setToolTip(tip)
+            b.clicked.connect(lambda *_, s=step: browser.zoomIn(s) if s > 0 else browser.zoomOut(-s))
+            top.addWidget(b)
+        lay.addLayout(top)
+        lay.addWidget(browser, 1)
+
+        def find_next():
+            if find.text() and not browser.find(find.text()):
+                browser.moveCursor(browser.textCursor().MoveOperation.Start)
+                browser.find(find.text())
+        find.returnPressed.connect(find_next)
+        bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        bb.rejected.connect(dlg.reject)
+        lay.addWidget(bb)
+        dlg.resize(820, 760)
+        self._tool_windows = [w for w in self._tool_windows if w.isVisible()] + [dlg]
+        dlg.show()
+        self.manual_browser = browser
 
     def _open_config_dir(self):
         from ..config import user_dir

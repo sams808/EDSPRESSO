@@ -273,8 +273,11 @@ class SpectrumPlot(QWidget):
                     ty = min(top, y1 - 2 * y_per_px) - k * (fm.horizontalAdvance("Wm Lβ1") + 6) * y_per_px
                     if ty - (fm.horizontalAdvance(label) + 4) * y_per_px < y0:
                         break  # no room under the top: line only
-                    # vertical text hanging down from the top of its line (anchor = the text's top end)
-                    txt = pg.TextItem(label, color=QColor(color), anchor=(1.0, 0.5), angle=90)
+                    # vertical text hanging down from the top of its line, just right of it (never crossed by
+                    # its own line), on a half-opaque card so other markers do not run through it
+                    bg = QColor(theme.tokens().card)
+                    bg.setAlpha(215)
+                    txt = pg.TextItem(label, color=QColor(color), anchor=(1.0, 0.0), angle=90, fill=bg)
                     txt.setFont(font)
                     txt.setPos(e, ty)
                     txt.setZValue(6)

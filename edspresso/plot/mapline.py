@@ -341,7 +341,17 @@ def draw_line_view(fig: Figure, ln: LineData, image: FovImage | None, labels: li
     return rec
 
 
-# ------------------------------------------------------------------ profiles (line view export)
+# ------------------------------------------------------------------ profiles (line view and map line tool export)
+PROFILE_SYMBOLS = ("o", "s", "^", "D", "P", "X", "*", "p", "h", "v", "<", ">")  # the on-screen order
+
+
+def profile_symbol(i: int) -> tuple[str, bool]:
+    """Symbol and dashed line of profile i. The colours repeat after 12 elements: the 13th profile and later get
+    another symbol than the profile of the same colour, and a dashed line, so no two profiles look the same."""
+    n = len(PROFILE_SYMBOLS)
+    return PROFILE_SYMBOLS[(i + 5 * (i // n)) % n], i >= n
+
+
 @dataclass
 class ProfileSeries:
     label: str
@@ -351,33 +361,135 @@ class ProfileSeries:
     sigma: np.ndarray | None = None  # 1 sigma per point (drawn as a band), e.g. for ratios
 
 
+@dataclass
+class LineImage:
+    """The image beside the profiles: a field image or a map layer, with the line drawn on it (micrometres)."""
+    values: np.ndarray  # 2-D values, or (rows, cols, 3) RGB in 0..1
+    width_um: float
+    height_um: float
+    line_um: tuple[float, float, float, float]  # x0, y0, x1, y1 (start = x0, y0)
+    cmap: object = "gray"
+    levels: tuple[float, float] | None = None
+    title: str = ""
+    line_color: str = "orange"
+    point_um: tuple[float, float] | None = None  # the picked point
+    zoom: bool = True  # around the line (as on screen), else the whole image
+    scale_bar: bool = True
+    source: str = ""
+
+
+def _profile_axes(fig, area, n: int, stacked: bool):
+    if not stacked or n <= 1:
+        return [fig.add_subplot(area)]
+    sub = area.subgridspec(n, 1, hspace=0.08)
+    axes = []
+    for i in range(n):
+        axes.append(fig.add_subplot(sub[i], sharex=axes[0] if axes else None))
+    return axes
+
+
+def _draw_line_image(ax, im: LineImage, fs: float, record: dict):
+    from matplotlib.colors import Normalize
+
+    from .layers import _cmap
+    ext = (0.0, im.width_um, im.height_um, 0.0)
+    if im.values.ndim == 3:
+        ax.imshow(np.clip(im.values, 0, 1), extent=ext, interpolation="none", origin="upper")
+    else:
+        lo, hi = im.levels or (float(np.nanmin(im.values)), float(np.nanmax(im.values)))
+        ax.imshow(im.values, cmap=_cmap(im.cmap), norm=Normalize(lo, hi if hi > lo else lo + 1, clip=True),
+                  extent=ext, interpolation="none", origin="upper")
+    x0, y0, x1, y1 = im.line_um
+    ax.plot([x0, x1], [y0, y1], "-", color=im.line_color, lw=1.4, solid_capstyle="butt", zorder=3)
+    ax.plot([x0], [y0], "o", ms=3.5, color=im.line_color, zorder=3)
+    if im.point_um is not None:
+        ax.plot([im.point_um[0]], [im.point_um[1]], "+", ms=9, mew=1.4, color=im.line_color, zorder=4)
+    if im.zoom:
+        pad = max(abs(x1 - x0), abs(y1 - y0), 1e-6) * 0.6
+        xa, xb = max(0.0, min(x0, x1) - pad), min(im.width_um, max(x0, x1) + pad)
+        ya, yb = max(0.0, min(y0, y1) - pad), min(im.height_um, max(y0, y1) + pad)
+    else:
+        xa, xb, ya, yb = 0.0, im.width_um, 0.0, im.height_um
+    ax.set_xlim(xa, xb)
+    ax.set_ylim(yb, ya)
+    ax.set_aspect("equal")
+    ax.set_axis_off()
+    if im.title:
+        ax.set_title(im.title, fontsize=fs, loc="left")
+    record["image"] = {"title": im.title, "source": im.source, "shown_um": [xa, xb, ya, yb],
+                       "line_um": list(im.line_um), "start": "dot", "display_levels": im.levels}
+    if im.scale_bar:
+        from ..core.image import nice_scale_length_um, scale_label
+        import matplotlib.patheffects as pe
+        w = xb - xa
+        length = nice_scale_length_um(w)
+        if length < w:
+            m = 0.05 * w
+            bx, by = xb - m - length, yb - 0.05 * (yb - ya)
+            stroke = [pe.withStroke(linewidth=2.2, foreground="black")]
+            ax.plot([bx, bx + length], [by, by], color="white", lw=2.5, solid_capstyle="butt", zorder=5,
+                    path_effects=stroke)
+            ax.text(bx + length / 2, by - 0.02 * (yb - ya), scale_label(length), color="white", fontsize=fs - 1,
+                    ha="center", va="bottom", zorder=5, path_effects=stroke)
+            record["scale_bar"] = {"length_um": length, "label": scale_label(length)}
+
+
 def draw_profiles(fig: Figure, distance_um: np.ndarray, series: list[ProfileSeries], ylabel: str, stacked: bool,
-                  style: Style = DEFAULT, title: str = "", point: int | None = None) -> dict:
-    """Profiles along a line: overlaid on one axis, or stacked one per row sharing the distance axis."""
+                  style: Style = DEFAULT, title: str = "", point: int | None = None, image: LineImage | None = None,
+                  spectrum=None, legend: str = "outside right", symbols: bool = True) -> dict:
+    """Profiles along a line (overlaid on one axis, or stacked one per row sharing the distance axis), optionally
+    beside the image with the line drawn on it, and above a spectrum (spectrum = (spectra, SpectrumPlotOptions);
+    drawn last: its labels freeze the layout)."""
     x = np.asarray(distance_um, dtype=np.float64)
     record = {"figure": "profiles", "x": "distance along the line (µm)", "y": ylabel, "stacked": stacked,
-              "series": [{"label": s.label, "note": s.note} for s in series], "style_files": style.files}
+              "series": [{"label": s.label, "note": s.note, "color": s.color} for s in series],
+              "style_files": style.files, "parts": ["profiles"] + (["image"] if image is not None else [])
+              + (["spectrum"] if spectrum is not None else [])}
     with mpl.rc_context(style.rc):
+        fs = float(mpl.rcParams["font.size"])
+        rows = 2 if spectrum is not None else 1
+        cols = 2 if image is not None else 1
+        gs = fig.add_gridspec(rows, cols, width_ratios=[1.0, 2.2] if cols == 2 else None,
+                              height_ratios=[2.0, 1.2] if rows == 2 else None)
+        if image is not None:
+            _draw_line_image(fig.add_subplot(gs[0, 0]), image, fs, record)
         n = len(series) if stacked else 1
-        axes = fig.subplots(max(1, n), 1, sharex=True, squeeze=False)[:, 0]
+        axes = _profile_axes(fig, gs[0, cols - 1], max(1, n), stacked)
         for i, s in enumerate(series):
             ax = axes[i] if stacked else axes[0]
-            ax.plot(x, s.values, "-o", ms=2.0, lw=1.0, color=s.color, label=s.label)
+            mk, dashed = profile_symbol(i) if symbols else ("o", False)
+            # symbols on about 30 points of each profile (all of them on a short one): they name the profile,
+            # the line carries the data; staggered so profiles do not put their symbols on the same points
+            every = max(1, x.size // 30)
+            ax.plot(x, s.values, "--" if dashed else "-", marker=mk, ms=2.6 if mk in "o.sD" else 3.2, lw=1.0,
+                    color=s.color, label=s.label, markevery=(i % every, every))
             if s.sigma is not None:
                 ax.fill_between(x, s.values - s.sigma, s.values + s.sigma, color=s.color, alpha=0.2, lw=0)
             if stacked:
                 ax.set_ylabel(s.label, rotation=0, ha="right", va="center", color=s.color)
+                if ax is not axes[-1]:
+                    ax.tick_params(labelbottom=False)
             ax.margins(x=0.01)
             if point is not None and 0 <= point < x.size:
                 ax.axvline(x[point], color="0.5", lw=0.6, ls=":")
         if not stacked:
             axes[0].set_ylabel(ylabel)
-            if len(series) > 1:
-                axes[0].legend(loc="best")
+            if len(series) > 1 and legend != "none":
+                if legend == "outside right":
+                    axes[0].legend(loc="upper left", bbox_to_anchor=(1.01, 1.0), borderaxespad=0)
+                elif legend == "below":
+                    axes[0].legend(loc="upper center", bbox_to_anchor=(0.5, -0.22), ncol=min(len(series), 4),
+                                   frameon=False)
+                else:
+                    axes[0].legend(loc=legend)
         else:
-            fig.supylabel(ylabel)
+            axes[0].set_title(ylabel, fontsize=fs - 1, loc="left")
         axes[-1].set_xlabel("Distance along the line (µm)")
         if title:
             fig.suptitle(title)
         fig.set_layout_engine("constrained")
+        if spectrum is not None:
+            from .spectrum import draw_spectra
+            sps, sopts = spectrum
+            record["spectrum"] = draw_spectra(fig, sps, sopts, style, ax=fig.add_subplot(gs[1, :]))
     return record

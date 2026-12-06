@@ -255,13 +255,19 @@ class TileCanvas(QWidget):
         super().resizeEvent(ev)
         self._relayout.start()
 
+    def showEvent(self, ev):
+        super().showEvent(ev)
+        self._relayout.start()  # tiles built while hidden got their zoom from a zero-size geometry
+
     def _maybe_relayout(self):
-        if len(self._specs) <= 1 or self._columns_req:
-            return
-        s = self._specs[0]
-        grid = self._layout_for(len(self._specs), s.height_um / max(s.width_um, 1e-12), 0)
-        if grid[0] != self._grid[0] or abs(grid[1] - self._grid[1]) > 4:
-            self.set_tiles(self._specs, 0, self._colorbar_req, keep_view=True)
+        if len(self._specs) > 1 and not self._columns_req:
+            s = self._specs[0]
+            grid = self._layout_for(len(self._specs), s.height_um / max(s.width_um, 1e-12), 0)
+            if grid[0] != self._grid[0] or abs(grid[1] - self._grid[1]) > 4:
+                self.set_tiles(self._specs, 0, self._colorbar_req, keep_view=True)
+                return
+        if self._target_range() is None:  # not zoomed in: fit the image to the tile's new size
+            self.view_all()
 
     def set_tiles(self, specs: list[TileSpec], columns: int = 0, colorbar: bool = False, keep_view: bool = True):
         target = self._target_range() if keep_view else None
@@ -305,9 +311,10 @@ class TileCanvas(QWidget):
             self._fill(tile)
             if first is None:
                 first = box
-            else:
-                box.setXLink(first)
-                box.setYLink(first)
+            # every tile shows the same area: a zoom or pan by the user is copied to the others. No setXLink /
+            # setYLink: with the aspect locked, linked boxes of slightly different sizes correct each other's range
+            # in turn and the range grows without bound (tiles shrink to thumbnails)
+            box.sigRangeChangedManually.connect(lambda *_, b=box: self._sync_from(b))
         if colorbar and n == 1:
             t = self.tiles[self._order[0]]
             if t.spec.cmap is not None and t.spec.values is not None and t.spec.values.ndim == 2:
@@ -319,7 +326,7 @@ class TileCanvas(QWidget):
                 self._style_colorbar()
         s0 = self.tiles[self._order[0]].spec
         if target is not None and target[0] == (s0.width_um, s0.height_um):
-            first.setRange(xRange=target[1], yRange=target[2], padding=0)
+            self._set_all(target[1], target[2])
         else:
             self.view_all()
         self._draw_selection()
@@ -336,7 +343,12 @@ class TileCanvas(QWidget):
                                        anchor=(0.5, 0.5))
             tile.pending.setPos(s.width_um / 2, s.height_um / 2)
             tile.box.addItem(tile.pending, ignoreBounds=True)
-            tile.box.setRange(xRange=(0, s.width_um), yRange=(0, s.height_um), padding=0)
+            ref = self.tiles.get(self._order[0]) if self._order else None
+            if ref is not None and ref is not tile:  # the same area as the other tiles
+                xr, yr = ref.box.viewRange()
+                tile.box.setRange(xRange=xr, yRange=yr, padding=0)
+            else:
+                tile.box.setRange(xRange=(0, s.width_um), yRange=(0, s.height_um), padding=0)
             return
         if s.values.ndim == 3:
             tile.image.setImage(np.clip(s.values, 0, 1), levels=(0, 1))
@@ -377,7 +389,27 @@ class TileCanvas(QWidget):
         if not self._order:
             return
         s = self.tiles[self._order[0]].spec
-        self.tiles[self._order[0]].box.setRange(xRange=(0, s.width_um), yRange=(0, s.height_um), padding=0)
+        self._set_all((0, s.width_um), (0, s.height_um))
+
+    def _set_all(self, x_range, y_range):
+        self._syncing = True
+        try:
+            for t in self.tiles.values():
+                t.box.setRange(xRange=x_range, yRange=y_range, padding=0)
+        finally:
+            self._syncing = False
+
+    def _sync_from(self, src):
+        if getattr(self, "_syncing", False):
+            return
+        (x0, x1), (y0, y1) = src.viewRange()
+        self._syncing = True
+        try:
+            for t in self.tiles.values():
+                if t.box is not src:
+                    t.box.setRange(xRange=(x0, x1), yRange=(y0, y1), padding=0)
+        finally:
+            self._syncing = False
 
     def view_range(self):
         if not self._order:
@@ -444,7 +476,9 @@ class TileCanvas(QWidget):
                     sc = pg.ScatterPlotItem([x], [y], symbol="+", size=16 if hi else 12, pen=p, brush=None)
                     items.append(sc)
                 if label:
-                    txt = pg.TextItem(label, color=QColor(color), anchor=(0, 1))
+                    bg = QColor(theme.tokens().card)
+                    bg.setAlpha(190)  # a backing: readable on any part of the image
+                    txt = pg.TextItem(label, color=QColor(color), anchor=(0, 1), fill=bg)
                     f = QFont()
                     f.setPointSizeF(8)
                     f.setBold(hi)

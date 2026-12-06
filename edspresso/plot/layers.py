@@ -49,31 +49,35 @@ def _cmap(c) -> Colormap:
 
 
 def grid_height_mm(n: int, columns: int, width_mm: float, aspect: float, colorbar: bool = False,
-                   title: bool = False) -> float:
+                   title: bool = False, titles: bool = True) -> float:
     cols = max(1, min(columns or n, n))
     rows = int(np.ceil(n / cols))
     usable = width_mm - (COLORBAR_MM if colorbar else 0.0) - GAP_MM * (cols - 1)
     panel_w = usable / cols
-    return rows * (panel_w * aspect + TITLE_MM) + GAP_MM * (rows - 1) + (TITLE_MM if title else 0.0) + 1.0
+    t = TITLE_MM if titles else 0.0
+    return rows * (panel_w * aspect + t) + GAP_MM * (rows - 1) + (TITLE_MM if title else 0.0) + (1.0 if t or title
+                                                                                                  else 0.0)
 
 
-def draw_scale_bar(ax, width_um: float, height_um: float, fontsize: float, record: dict):
+def draw_scale_bar(ax, width_um: float, height_um: float, fontsize: float, record: dict, color: str = "white"):
     length = nice_scale_length_um(width_um)
     margin = 0.05 * width_um
     x0 = width_um - margin - length
     y = height_um - margin
-    stroke = [pe.withStroke(linewidth=2.2, foreground="black")]
-    ax.plot([x0, x0 + length], [y, y], color="white", linewidth=2.5, solid_capstyle="butt", zorder=5,
+    halo = "black" if color != "black" else "white"
+    stroke = [pe.withStroke(linewidth=2.2, foreground=halo)]
+    ax.plot([x0, x0 + length], [y, y], color=color, linewidth=2.5, solid_capstyle="butt", zorder=5,
             path_effects=stroke, gid="scale_bar")
-    ax.text(x0 + length / 2, y - 0.03 * height_um, scale_label(length), color="white", fontsize=fontsize,
+    ax.text(x0 + length / 2, y - 0.03 * height_um, scale_label(length), color=color, fontsize=fontsize,
             ha="center", va="bottom", zorder=5, path_effects=stroke)
     record["scale_bar"] = {"length_um": length, "label": scale_label(length), "on": "first panel; all panels share it"}
 
 
 def draw_panels(fig: Figure, panels: list[Panel], width_um: float, height_um: float, columns: int = 0,
                 scale_bar: bool = True, colorbar: bool = False, title: str = "", style: Style = DEFAULT,
-                source: str = "") -> dict:
-    """Draw panels in a grid (row-major). colorbar=True only for a single 2-D panel."""
+                source: str = "", titles: bool = True, scale_color: str = "white") -> dict:
+    """Draw panels in a grid (row-major). colorbar=True only for a single 2-D panel. titles=False: no panel titles
+    and no room kept for them (the bare image)."""
     n = len(panels)
     cols = max(1, min(columns or int(np.ceil(np.sqrt(n * 1.3))), n))
     rows = int(np.ceil(n / cols))
@@ -84,15 +88,17 @@ def draw_panels(fig: Figure, panels: list[Panel], width_um: float, height_um: fl
     cb = colorbar and n == 1 and panels[0].values.ndim == 2
     usable_w = w_mm - (COLORBAR_MM if cb else 0.0) - GAP_MM * (cols - 1)
     top_title = TITLE_MM if title else 0.0
+    t_mm = TITLE_MM if titles else 0.0
     panel_w = usable_w / cols
-    panel_h = min(panel_w * height_um / width_um, (h_mm - top_title - 1.0 - rows * TITLE_MM - GAP_MM * (rows - 1)) / rows)
+    panel_h = min(panel_w * height_um / width_um,
+                  (h_mm - top_title - (1.0 if (titles or title) else 0.0) - rows * t_mm - GAP_MM * (rows - 1)) / rows)
     panel_w = panel_h * width_um / height_um
     with mpl.rc_context(style.rc):
         fs = mpl.rcParams["font.size"]
         for i, p in enumerate(panels):
             r, c = divmod(i, cols)
             left = c * (panel_w + GAP_MM)
-            top = top_title + r * (panel_h + TITLE_MM + GAP_MM) + TITLE_MM
+            top = top_title + r * (panel_h + t_mm + GAP_MM) + t_mm
             ax = fig.add_axes((left / w_mm, 1 - (top + panel_h) / h_mm, panel_w / w_mm, panel_h / h_mm))
             extent = (0.0, width_um, height_um, 0.0)
             rec = {"title": p.title, "unit": p.unit, "note": p.note}
@@ -124,9 +130,10 @@ def draw_panels(fig: Figure, panels: list[Panel], width_um: float, height_um: fl
             ax.set_xlim(0, width_um)
             ax.set_ylim(height_um, 0)
             ax.set_axis_off()
-            ax.set_title(p.title, fontsize=fs, color=p.title_color, pad=2)
+            if titles:
+                ax.set_title(p.title, fontsize=fs, color=p.title_color, pad=2)
             if scale_bar and i == 0:
-                draw_scale_bar(ax, width_um, height_um, fs - 1, record)
+                draw_scale_bar(ax, width_um, height_um, fs - 1, record, scale_color)
             if cb:
                 cax = fig.add_axes(((left + panel_w + 2.0) / w_mm, 1 - (top + panel_h) / h_mm, 3.0 / w_mm,
                                     panel_h / h_mm))

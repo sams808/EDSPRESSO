@@ -15,8 +15,8 @@ from pathlib import Path
 import numpy as np
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QAction, QColor
-from PySide6.QtWidgets import (QAbstractItemView, QHeaderView, QMenu, QSplitter, QTableWidget, QTableWidgetItem,
-                               QTabWidget)
+from PySide6.QtWidgets import (QAbstractItemView, QColorDialog, QHeaderView, QMenu, QSplitter, QTableWidget,
+                               QTableWidgetItem, QTabWidget)
 
 from ...core import lines as xlines
 from ...core.spectrum import NORMALIZATIONS, channel_mask, default_roi, fwhm_ev, integrate_roi, normalize
@@ -45,6 +45,101 @@ class Entry:
     label: str
     visible: bool = True
     slot: int = 0  # colour / dash slot, kept for the life of the entry
+    color: str | None = None  # chosen by the user (screen and figures); None = the slot's colour
+
+    def shown_color(self, scheme: str | None = None) -> str:
+        return self.color or theme.series_color(self.slot, scheme)
+
+    def dash(self) -> str:
+        return SERIES_DASHES[(self.slot // 7) % len(SERIES_DASHES)]
+
+
+MPL_DASH = {"solid": "-", "dash": "--", "dashdot": "-.", "dot": ":"}
+GREYS = ("black", "0.45", "0.65", "0.3", "0.55", "0.75")
+LABEL_MODE = {"above the peaks": "above", "top of the plot": "top", "none (lines only)": "none"}
+LABEL_TEXT = {"line names (Si Kα)": "line", "element symbols (Si)": "element"}
+MARKER_STYLE = {"short leader from the peak": "leader", "full height": "full", "none": "none"}
+WHICH_LINES = {"α lines": "alpha", "α and β lines": "main", "all lines": "all"}
+LOG_FLOOR = {"automatic": None, "10⁻² × the highest": 1e-2, "10⁻³ × the highest": 1e-3, "10⁻⁴ × the highest": 1e-4,
+             "10⁻⁵ × the highest": 1e-5, "all data": 0.0}
+
+
+def spectrum_request(ws, project, spectra: list[Spectrum], labels: list[str], colors: list[str] | None,
+                     dashes: list[str] | None, *, norm: str = "none", window=None, log_y: bool = False,
+                     x_range: tuple[float, float] | None = None, offset: float = 0.0, what: str = "Spectra",
+                     stem: str = "spectra", data_export=None) -> FigureRequest:
+    """The figure request of one or more spectra, shared by the spectra, map and line views (the same options and
+    look everywhere). colors/dashes: the on-screen look of each series (light-scheme colours)."""
+    elements = ws.elements
+    lo, hi = x_range if x_range is not None else (0.0, None)
+    lo = max(lo, 0.0)
+    top = 0.0
+    if offset:
+        for sp in spectra:
+            y, _, _ = normalize(sp, norm, window)
+            top = max(top, float(np.nanmax(y)))
+
+    def draw(fig, s):
+        from ...plot.spectrum import SpectrumPlotOptions, draw_spectra
+        from ...plot.style import DEFAULT
+        look = s.get("colors", "as on screen")
+        cols, dsh = None, None
+        if look == "as on screen":
+            cols, dsh = colors, [MPL_DASH.get(d, "-") for d in dashes] if dashes else None
+        elif look == "black":
+            cols = ["black"] * len(spectra)
+        elif look == "greys":
+            cols = [GREYS[i % len(GREYS)] for i in range(len(spectra))]
+        mark_col = s.get("marker_colors", "element colours") == "element colours"
+        floor = LOG_FLOOR.get(s.get("log_floor", "automatic"))
+        yscale = "log" if log_y else "linear"
+        if floor is not None and log_y:
+            # relative to the highest value shown; 0 = every positive channel
+            tops = [float(np.nanmax(normalize(sp, norm, window)[0])) for sp in spectra]
+            floor = (floor * max(tops)) if floor > 0 else min(
+                float(np.nanmin(np.where(normalize(sp, norm, window)[0] > 0, normalize(sp, norm, window)[0], np.inf)))
+                for sp in spectra)
+        opts = SpectrumPlotOptions(
+            yscale=yscale, normalization=norm, norm_window_kev=window if norm == "window" else None,
+            stack_offset=offset * top, emin_kev=lo, emax_kev=hi, elements=list(elements.zs),
+            show_markers=bool(s.get("markers", True)), marker_lines=WHICH_LINES.get(s.get("which_lines"), "main"),
+            show_legend=s.get("legend", "auto") != "none", legend_loc=s.get("legend", "auto"), labels=labels,
+            title=s.get("title", ""), width_mm=s["width_mm"], height_mm=s["height_mm"], colors=cols, linestyles=dsh,
+            line_width_pt=float(s.get("line_width", 0.8)),
+            element_colors={z: elements.color(z, "light") for z in elements.zs} if mark_col else None,
+            label_mode=LABEL_MODE.get(s.get("label_mode"), "above"), label_text=LABEL_TEXT.get(s.get("label_text"), "line"),
+            marker_style=MARKER_STYLE.get(s.get("marker_style"), "leader"),
+            label_orientation=s.get("label_orientation", "vertical"), log_floor=floor)
+        return draw_spectra(fig, spectra, opts, s.get("style", DEFAULT))
+
+    lines_default = "all lines" if elements.all_lines else "α and β lines"
+    opts = [ExportOption("markers", "Element lines", True, "Lines of the marked elements", group="Element lines"),
+            ExportOption("which_lines", "Lines", [lines_default] + [k for k in WHICH_LINES if k != lines_default],
+                         "Which lines of each marked element are drawn"),
+            ExportOption("label_mode", "Labels", list(LABEL_MODE),
+                         "Above the peaks: each label above its peak, never over another one (the y axis grows to "
+                         "fit). Top: labels hang from the top in tiers. None: lines only"),
+            ExportOption("label_text", "Label text", list(LABEL_TEXT),
+                         "Line names on every line, or the element symbol once (fewer labels on crowded spectra)"),
+            ExportOption("marker_style", "Line style", list(MARKER_STYLE),
+                         "Short leader: a line from the peak to its label. Full height: from the axis up"),
+            ExportOption("label_orientation", "Orientation", ["vertical", "horizontal"], "Direction of the labels"),
+            ExportOption("marker_colors", "Colours", ["element colours", "grey"],
+                         "Element colours: the colour each element has on screen (right-click an element in the "
+                         "periodic table to change it)"),
+            ExportOption("colors", "Spectra colours", ["as on screen", "black", "greys", "journal palette"],
+                         "As on screen: the colours of the series table (right-click a series to change one). Journal "
+                         "palette: Okabe–Ito, colour-blind safe", group="Spectra"),
+            ExportOption("line_width", "Line width", 0.8, "Width of the spectrum lines", range=(0.2, 3.0, 0.1),
+                         suffix=" pt"),
+            ExportOption("legend", "Legend", ["auto", "upper right", "upper left", "outside right", "below", "none"],
+                         "Where the names of the spectra go")]
+    if log_y:
+        opts.append(ExportOption("log_floor", "Log axis from", list(LOG_FLOOR),
+                                 "Lower end of the log axis. Automatic: half the 2nd percentile of the values shown, "
+                                 "so single-count channels do not stretch the axis"))
+    return FigureRequest(what=what, suggested_name=stem, folder=ws.default_dir(project), draw=draw, width_mm=160,
+                         height_mm=90, options=opts, data_export=data_export, kind="spectra")
 
 
 class SpectraView(DocumentView):
@@ -199,8 +294,7 @@ class SpectraView(DocumentView):
         for i, (e, y) in enumerate(zip(self.entries, ys)):
             off = i * self.offset * top
             curves.append(Curve(str(id(e)), e.label + (f" (+{off:.3g})" if off else ""), edges_of(e.spectrum.energy_kev),
-                                y + off, theme.series_color(e.slot), SERIES_DASHES[(e.slot // 7) % len(SERIES_DASHES)],
-                                e.visible))
+                                y + off, e.shown_color(), e.dash(), e.visible))
         beam = self.beam_kev() or float(max(e.spectrum.energy_kev[-1] for e in self.entries))
         self.plot.set_curves(curves, x_max=beam, keep_view=keep_view)
         self.plot.set_y_label(Y_LABEL[self.norm])
@@ -241,7 +335,7 @@ class SpectraView(DocumentView):
             it = QTableWidgetItem(e.label)
             it.setFlags(it.flags() | Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsEditable)
             it.setCheckState(Qt.CheckState.Checked if e.visible else Qt.CheckState.Unchecked)
-            it.setForeground(QColor(theme.series_color(e.slot)))
+            it.setForeground(QColor(e.shown_color()))
             it.setToolTip(sp.source)
             t.setItem(r, 0, it)
             lt = f"{sp.live_time_s:.4g}" + (" (nominal)" if "derived" in sp.header and "nominal" in str(sp.header["derived"]) else "")
@@ -272,10 +366,26 @@ class SpectraView(DocumentView):
             menu.addAction("Move down", lambda: self._move(r, 1)).setEnabled(r < len(self.entries) - 1)
             menu.addAction("Remove", lambda: self.remove_entry(r))
             menu.addSeparator()
+            menu.addAction("Colour…", lambda: self._choose_color(r))
+            menu.addAction("Default colour", lambda: self._set_color(r, None)).setEnabled(
+                self.entries[r].color is not None)
+            menu.addSeparator()
         menu.addAction("Show all", self._show_all)
         from ..widgets import copy_menu
         copy_menu(self.series, menu)
         menu.exec(self.series.viewport().mapToGlobal(pos))
+
+    def _choose_color(self, r):
+        c = QColorDialog.getColor(QColor(self.entries[r].shown_color()), self, f"Colour of {self.entries[r].label}")
+        if c.isValid():
+            self._set_color(r, c.name())
+
+    def _set_color(self, r, color):
+        if 0 <= r < len(self.entries):
+            self.entries[r].color = color
+            self._fill_series()
+            self.redraw(keep_view=True)
+            self.touched.emit()
 
     def _only(self, r):
         for i, e in enumerate(self.entries):
@@ -333,7 +443,7 @@ class SpectraView(DocumentView):
         t.setHorizontalHeaderLabels(["Spectrum"] + [f"{symbol(z)} (cps)" for z in zs])
         for r, (e, cells) in enumerate(rows):
             it = QTableWidgetItem(e.label)
-            it.setForeground(QColor(theme.series_color(e.slot)))
+            it.setForeground(QColor(e.shown_color()))
             t.setItem(r, 0, it)
             for c, (ln, res, err) in enumerate(cells, 1):
                 if res is None:
@@ -477,32 +587,12 @@ class SpectraView(DocumentView):
         vis = self.visible()
         if not vis:
             return None
-        lo, hi = self.plot.x_range()
-        lo, hi = max(lo, 0.0), hi
-        spectra = [e.spectrum for e in vis]
-        labels = [e.label for e in vis]
-        win = self.plot.window()
-        elements = self.ws.elements
-
-        def draw(fig, s):
-            from ...plot.spectrum import SpectrumPlotOptions, draw_spectra
-            from ...plot.style import DEFAULT
-            opts = SpectrumPlotOptions(
-                yscale="log" if self.plot.log_y else "linear", normalization=self.norm,
-                norm_window_kev=win if self.norm == "window" else None, emin_kev=lo, emax_kev=hi,
-                elements=list(elements.zs), show_markers=bool(s.get("markers", True)),
-                marker_lines="all" if elements.all_lines else "main", show_legend=bool(s.get("legend", True)),
-                legend_loc="auto", labels=labels, title=s.get("title", ""), stack_offset=0.0,
-                width_mm=s["width_mm"], height_mm=s["height_mm"])
-            return draw_spectra(fig, spectra, opts, s.get("style", DEFAULT))
-
-        folder = self.ws.default_dir(self.project)
         stem = "spectra" if len(vis) > 1 else vis[0].label.replace(" / ", "__").replace(", ", "__")
-        return FigureRequest(
-            what=f"Spectra ({len(vis)})", suggested_name=stem, folder=folder, draw=draw, width_mm=160, height_mm=90,
-            options=[ExportOption("legend", "Legend", True, "Names of the spectra"),
-                     ExportOption("markers", "Line markers", True, "Lines of the marked elements")],
-            data_export=self.export_data)
+        return spectrum_request(
+            self.ws, self.project, [e.spectrum for e in vis], [e.label for e in vis],
+            [e.color or theme.series_color(e.slot, "light") for e in vis], [e.dash() for e in vis], norm=self.norm,
+            window=self.plot.window(), log_y=self.plot.log_y, x_range=self.plot.x_range(), offset=self.offset,
+            what=f"Spectra ({len(vis)})", stem=stem, data_export=self.export_data)
 
     def export_data(self, folder: Path) -> list[Path]:
         from ...export.paths import safe_name

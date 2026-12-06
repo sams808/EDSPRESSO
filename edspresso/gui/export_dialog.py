@@ -2,7 +2,7 @@
 
 The preview is the figure itself (matplotlib, the same draw function as the files), rendered at screen resolution on
 a white page: what you see is what the files hold. Settings kept between exports: size preset, font size, formats,
-resolution, and the data option.
+resolution, the data option, and every figure option (per kind of figure: spectra, map, field, line...).
 """
 
 from __future__ import annotations
@@ -16,10 +16,10 @@ import matplotlib as mpl
 from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.figure import Figure
 from PySide6.QtCore import QSize, Qt, QTimer
-from PySide6.QtGui import QImage, QPixmap
-from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFileDialog, QFormLayout,
-                               QFrame, QHBoxLayout, QLabel, QLineEdit, QPushButton, QScrollArea, QSizePolicy, QSpinBox, QToolButton,
-                               QVBoxLayout, QWidget)
+from PySide6.QtGui import QColor, QImage, QPixmap
+from PySide6.QtWidgets import (QApplication, QCheckBox, QColorDialog, QComboBox, QDialog, QDoubleSpinBox, QFileDialog,
+                               QFormLayout, QFrame, QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem,
+                               QPushButton, QScrollArea, QSizePolicy, QSpinBox, QToolButton, QVBoxLayout, QWidget)
 
 from ..export.figures import save_figure
 from ..export.paths import safe_name
@@ -35,6 +35,10 @@ PRESETS = [("1 column (85 mm)", 85.0, None), ("1.5 columns (120 mm)", 120.0, Non
            ("Slide 16:9 (250 × 140 mm)", 250.0, 140.0), ("Custom", None, None)]
 FORMATS = ("png", "pdf", "svg", "tif")
 DPIS = (300, 600, 1200)
+# colour choices offered by colour options (matplotlib colour names; "Custom…" opens a colour picker)
+NAMED_COLORS = ("orange", "gold", "yellow", "white", "black", "red", "deepskyblue", "cyan", "lime", "magenta",
+                "dimgray")
+CUSTOM = "Custom…"
 
 
 def styled(font_pt: float, dpi: int, base: Style = DEFAULT) -> Style:
@@ -105,18 +109,20 @@ class ExportDialog(QDialog):
         self.title.setToolTip("Optional title drawn on the figure")
         form.addRow("Title", self.title)
         self.opts: dict[str, QWidget] = {}
+        self._kinds: dict[str, str] = {}
+        group = None
         for o in request.options:
-            if isinstance(o.default, bool):
-                w = QCheckBox(o.label)
-                w.setChecked(o.default)
-                w.toggled.connect(self._schedule)
+            if o.group and o.group != group:
+                group = o.group
+                head = QLabel(o.group)
+                head.setObjectName("section")
+                form.addRow(head)
+            w = self._option_widget(o)
+            w.setToolTip(o.tip)
+            if self._kinds[o.key] == "bool":
                 form.addRow("", w)
             else:
-                w = QComboBox()
-                w.addItems([str(x) for x in o.default])
-                w.currentIndexChanged.connect(self._schedule)
                 form.addRow(o.label, w)
-            w.setToolTip(o.tip)
             self.opts[o.key] = w
         sep = QFrame()
         sep.setFrameShape(QFrame.Shape.HLine)
@@ -203,10 +209,96 @@ class ExportDialog(QDialog):
         self._sync_height()
         self.render_preview()
 
+    # ------------------------------------------------------------------ option widgets
+    def _option_widget(self, o) -> QWidget:
+        d = o.default
+        kind = o.kind or ("bool" if isinstance(d, bool) else "number" if isinstance(d, (int, float)) else "choice")
+        self._kinds[o.key] = kind
+        saved = self._st.value(f"export/{self.req.kind}/{o.key}")
+        if kind == "bool":
+            w = QCheckBox(o.label)
+            w.setChecked(str(saved).lower() == "true" if saved is not None else bool(d))
+            w.toggled.connect(self._schedule)
+        elif kind == "number":
+            w = QDoubleSpinBox()
+            lo, hi, step = o.range or (0.0, 100.0, 1.0)
+            w.setRange(lo, hi)
+            w.setSingleStep(step)
+            w.setDecimals(0 if float(step).is_integer() else 1)
+            w.setSuffix(o.suffix)
+            w.setKeyboardTracking(False)
+            try:
+                w.setValue(float(saved) if saved is not None else float(d))
+            except (TypeError, ValueError):
+                w.setValue(float(d))
+            w.valueChanged.connect(self._schedule)
+        elif kind == "text":
+            w = QLineEdit(str(saved) if saved is not None else str(d))
+            w.textChanged.connect(self._schedule)
+        elif kind == "multi":
+            w = QListWidget()
+            on = None if saved in (None, "") else ([saved] if isinstance(saved, str) else list(saved))
+            texts = {t for t, _ in d}
+            use_saved = on is not None and set(on) <= texts  # the same items as last time: keep the user's ticks
+            for text, checked in d:
+                it = QListWidgetItem(text)
+                it.setFlags(it.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+                state = (text in on) if use_saved else checked
+                it.setCheckState(Qt.CheckState.Checked if state else Qt.CheckState.Unchecked)
+                w.addItem(it)
+            w.setMaximumHeight(min(150, 22 * max(3, len(d)) + 6))
+            w.itemChanged.connect(self._schedule)
+        elif kind == "color":
+            w = QComboBox()
+            names = [str(d)] + [c for c in NAMED_COLORS if c != str(d)]
+            if saved and str(saved) not in names and QColor(str(saved)).isValid():
+                names.insert(0, str(saved))
+            w.addItems(names + [CUSTOM])
+            if saved and str(saved) in names:
+                w.setCurrentText(str(saved))
+            w.activated.connect(self._color_chosen(w))
+            w.currentIndexChanged.connect(self._schedule)
+        else:
+            w = QComboBox()
+            items = [str(x) for x in d]
+            w.addItems(items)
+            if saved is not None and str(saved) in items:
+                w.setCurrentText(str(saved))
+            w.currentIndexChanged.connect(self._schedule)
+        return w
+
+    def _color_chosen(self, w: QComboBox):
+        def slot(i):
+            if w.itemText(i) != CUSTOM:
+                return
+            prev = w.itemText(0)
+            c = QColorDialog.getColor(QColor(prev) if QColor(prev).isValid() else QColor("orange"), self, "Colour")
+            w.blockSignals(True)
+            if c.isValid():
+                w.insertItem(0, c.name())
+                w.setCurrentIndex(0)
+            else:
+                w.setCurrentIndex(0)
+            w.blockSignals(False)
+            self._schedule()
+        return slot
+
+    def _option_value(self, key: str):
+        w, kind = self.opts[key], self._kinds[key]
+        if kind == "bool":
+            return w.isChecked()
+        if kind == "number":
+            return float(w.value())
+        if kind == "text":
+            return w.text()
+        if kind == "multi":
+            return [w.item(i).text() for i in range(w.count()) if w.item(i).checkState() == Qt.CheckState.Checked]
+        return w.currentText()
+
     # ------------------------------------------------------------------ settings
     def _restore(self):
         st = self._st
-        pi = int(st.value(f"export/preset_{self.req.what.split(':')[0]}", -1))
+        pi = int(st.value(f"export/preset_{self.req.kind}", -1))
         if pi < 0:
             pi = min(range(len(PRESETS) - 1), key=lambda i: abs((PRESETS[i][1] or 0) - self.req.width_mm))
         self.preset.setCurrentIndex(pi)
@@ -224,7 +316,9 @@ class ExportDialog(QDialog):
 
     def _remember(self, *_):
         st = self._st
-        st.setValue(f"export/preset_{self.req.what.split(':')[0]}", self.preset.currentIndex())
+        st.setValue(f"export/preset_{self.req.kind}", self.preset.currentIndex())
+        for k in self.opts:
+            st.setValue(f"export/{self.req.kind}/{k}", self._option_value(k))
         if PRESETS[self.preset.currentIndex()][1] is None:
             st.setValue("export/custom_width", self.width.value())
         st.setValue("export/font_pt", self.font.value())
@@ -248,8 +342,8 @@ class ExportDialog(QDialog):
     def values(self) -> dict:
         s = {"width_mm": float(self.width.value()), "height_mm": float(self.height.value()),
              "font_pt": float(self.font.value()), "title": self.title.text().strip()}
-        for k, w in self.opts.items():
-            s[k] = w.isChecked() if isinstance(w, QCheckBox) else w.currentText()
+        for k in self.opts:
+            s[k] = self._option_value(k)
         s["style"] = styled(s["font_pt"], int(self.dpi.currentData()))
         return s
 

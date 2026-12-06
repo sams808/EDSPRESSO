@@ -18,7 +18,7 @@ from ..io.mapline import MapData
 from ..io.model import Analysis
 from . import lines as xlines
 from .mapline import _derived
-from .spectrum import ROI, channel_mask, default_roi
+from .spectrum import ROI, default_roi
 
 log = logging.getLogger("edspresso.core")
 
