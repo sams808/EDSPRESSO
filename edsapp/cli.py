@@ -26,7 +26,7 @@ def _setup_logging(verbose: bool) -> None:
 def cmd_info(args) -> int:
     with open_project(args.file) as p:
         print(f"file: {p.path}")
-        print(f"project: {p.name}  APEX {p.product_version}  created {p.timestamp} (instrument clock)")
+        print(f"project: {p.name}  APEX {p.product_version}  created {p.timestamp} (instrument clock, US Pacific, ±5 min)")
         for s in p.specimens:
             print(f"specimen: {s.name}  ({len(s.fields)} fields)")
             for f in s.fields:

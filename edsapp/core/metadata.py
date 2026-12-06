@@ -68,8 +68,7 @@ def project_entries(p: Project) -> list[Entry]:
     return [
         Entry("Project", "Name", a.get("Name"), source="@Name"),
         Entry("Project", "Software", f"EDAX APEX {a.get('PRODUCT_VERSION')}", source="@PRODUCT_VERSION"),
-        Entry("Project", "Created", p.timestamp, "instrument clock", "@TimeStamp (.NET ticks)", "V",
-              "time zone not stored in the file"),
+        Entry("Project", "Created", p.timestamp, units.CLOCK_UNIT, "@TimeStamp (.NET ticks)", "V", units.CLOCK_NOTE),
         Entry("Project", "User", f"{a.get('UserFirstName', '')} {a.get('UserLastName', '')} ({a.get('UserId', '')})".strip(),
               source="@UserFirstName/@UserLastName/@UserId"),
         Entry("Project", "File", str(p.path), source="filesystem"),
@@ -84,13 +83,13 @@ def specimen_entries(s: Specimen) -> list[Entry]:
         Entry("Specimen", "X tilt", a.get("XTilt"), "deg", "@XTilt", "H"),
         Entry("Specimen", "Y tilt", a.get("YTilt"), "deg", "@YTilt", "H"),
         Entry("Specimen", "Quant method code", a.get("QuantMethod"), "", "@QuantMethod", "raw", "meaning unknown"),
-        Entry("Specimen", "Created", s.timestamp, "instrument clock", "@TimeStamp", "V"),
+        Entry("Specimen", "Created", s.timestamp, units.CLOCK_UNIT, "@TimeStamp", "V", units.CLOCK_NOTE),
     ]
 
 
 def field_entries(f: Field) -> list[Entry]:
     out = [Entry("Field", "Name", f.name, source="@Name"),
-           Entry("Field", "Image time", f.timestamp, "instrument clock", "@TimeStamp", "V")]
+           Entry("Field", "Image time", f.timestamp, units.CLOCK_UNIT, "@TimeStamp", "V", units.CLOCK_NOTE)]
     ip, ipr, h = f.image_params or {}, f.ipr or {}, f.host or {}
     if f.image_shape is not None:
         det = ip.get("DetectorLabel", b"")
@@ -138,7 +137,7 @@ def analysis_entries(a: Analysis) -> list[Entry]:
         Entry("Analysis", "Type", a.kind, "", f"@SamplingRegionType = {a.sampling_region_type}",
               "V" if a.sampling_region_type == 4 else "raw"),
         Entry("Analysis", "Scan successful", a.attrs.get("IsScanSuccessful"), "", "@IsScanSuccessful"),
-        Entry("Analysis", "Scan end", a.scan_end, "instrument clock", "@ScanEndTime"),
+        Entry("Analysis", "Scan end", a.scan_end, units.CLOCK_UNIT, "@ScanEndTime", "V", units.CLOCK_NOTE),
     ]
     if a.region:
         r = a.region
@@ -148,7 +147,8 @@ def analysis_entries(a: Analysis) -> list[Entry]:
     if sp is not None:
         lt, rt = sp.live_time_s, sp.preset_value_s
         out += [
-            Entry("Spectrum", "Acquisition start", sp.collect_time, "instrument clock", "SPC.CollectDateTime"),
+            Entry("Spectrum", "Acquisition start", sp.collect_time, units.CLOCK_UNIT, "SPC.CollectDateTime", "V",
+                  units.CLOCK_NOTE),
             Entry("Spectrum", "Live time", lt, "s", "SPC.LiveTime"),
             Entry("Spectrum", "Preset (real time)", rt, "s", "SPC.PresetValue", "H",
                   "read as a real-time preset (FORMAT.md 5): compare with the scan duration"),

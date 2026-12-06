@@ -67,7 +67,7 @@ def write_msa(spec: Spectrum, path: Path, title: str | None = None, owner: str =
         _kw("BEAMKV", f"{spec.hv_kv:g}"),
         _kw("LIVETIME", f"{spec.live_time_s:g}"),
         _kw("ELEVANGLE", f"{spec.elevation_deg:g}"),
-        _kw("COMMENT", f"{APP_NAME} {__version__}; date/time = instrument clock"),
+        _kw("COMMENT", f"{APP_NAME} {__version__}; date/time = instrument clock (US Pacific wall time, unsynchronised, about ±5 min)"),
         _kw("COMMENT", f"take-off angle {spec.takeoff_deg:g} deg; WD {spec.wd_mm:g} mm"),
         _kw("COMMENT", f"preset {spec.preset_value_s:g} s (APEX PresetValue)"),
         _kw("COMMENT", f"source {spec.source[-60:]}"),
