@@ -1,5 +1,5 @@
-# edsapp default plot style. Override any key in <config dir>/user.mplstyle
-# (Windows: %APPDATA%\edsapp\user.mplstyle).
+# edspresso default plot style. Override any key in <config dir>/user.mplstyle
+# (Windows: %APPDATA%\edspresso\user.mplstyle).
 font.family: sans-serif
 font.sans-serif: Arial, DejaVu Sans
 font.size: 8

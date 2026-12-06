@@ -1,4 +1,4 @@
-"""Plot style. Defaults: edsapp/data/edsapp.mplstyle. User overrides: <config dir>/user.mplstyle."""
+"""Plot style. Defaults: edspresso/data/edspresso.mplstyle. User overrides: <config dir>/user.mplstyle."""
 
 from __future__ import annotations
 
@@ -31,7 +31,7 @@ def image_cmap(name: str) -> Colormap:
 
 
 def load_rc() -> tuple[dict, list[str]]:
-    files = [package_data("edsapp.mplstyle")]
+    files = [package_data("edspresso.mplstyle")]
     user = user_dir() / "user.mplstyle"
     if user.is_file():
         files.append(user)

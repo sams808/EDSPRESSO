@@ -7,12 +7,12 @@ from dataclasses import replace
 import numpy as np
 import pytest
 
-from edsapp.core import lines as xl
-from edsapp.core.quant import oxide_formula, quant_table
-from edsapp.core.spectrum import ROI, default_roi, fwhm_ev, integrate_roi, normalize, ratio
-from edsapp.export.spectrum import read_msa, write_msa, write_spectrum_csv
-from edsapp.io.model import QuantResult, Spectrum
-from edsapp.io.units import energy_axis_kev
+from edspresso.core import lines as xl
+from edspresso.core.quant import oxide_formula, quant_table
+from edspresso.core.spectrum import ROI, default_roi, fwhm_ev, integrate_roi, normalize, ratio
+from edspresso.export.spectrum import read_msa, write_msa, write_spectrum_csv
+from edspresso.io.model import QuantResult, Spectrum
+from edspresso.io.units import energy_axis_kev
 
 
 def make_spec(counts, lt=100.0, res=128.0, hv=15.0):

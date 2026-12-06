@@ -17,7 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from PySide6.QtCore import Qt  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
-from edsapp.gui.main_window import MainWindow  # noqa: E402
+from edspresso.gui.main_window import MainWindow  # noqa: E402
 
 
 def main(path: Path, out: Path) -> int:

@@ -13,7 +13,7 @@ from matplotlib.figure import Figure
 from ..core.metadata import jsonable, provenance
 from ..plot.style import DEFAULT, Style
 
-log = logging.getLogger("edsapp.export")
+log = logging.getLogger("edspresso.export")
 
 
 def save_figure(fig: Figure, base: Path, record: dict, style: Style = DEFAULT,

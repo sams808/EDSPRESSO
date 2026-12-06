@@ -9,7 +9,7 @@ from typing import Any
 import h5py
 import numpy as np
 
-log = logging.getLogger("edsapp.io")
+log = logging.getLogger("edspresso.io")
 
 
 def f32_to_float(v) -> float:

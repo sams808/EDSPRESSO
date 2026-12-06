@@ -13,7 +13,7 @@ from ..core.metadata import (analysis_entries, field_entries, jsonable, project_
 from ..io.model import Analysis, Field, Project, Specimen
 from .paths import ensure_not_raw, safe_name
 
-log = logging.getLogger("edsapp.export")
+log = logging.getLogger("edspresso.export")
 
 
 def analysis_metadata_dict(p: Project, s: Specimen, f: Field, a: Analysis) -> dict:

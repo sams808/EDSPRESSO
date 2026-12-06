@@ -1,4 +1,4 @@
-"""User configuration locations. Package defaults live in edsapp/data; user files override them."""
+"""User configuration locations. Package defaults live in edspresso/data; user files override them."""
 
 from __future__ import annotations
 
@@ -11,16 +11,16 @@ from . import APP_NAME
 
 
 def user_dir() -> Path:
-    base = os.environ.get("EDSAPP_CONFIG_DIR")
+    base = os.environ.get("EDSPRESSO_CONFIG_DIR")
     if base:
         return Path(base)
     if os.name == "nt":
-        return Path(os.environ.get("APPDATA", Path.home())) / APP_NAME
-    return Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / APP_NAME
+        return Path(os.environ.get("APPDATA", Path.home())) / APP_NAME.lower()
+    return Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / APP_NAME.lower()
 
 
 def package_data(name: str) -> Path:
-    return Path(str(resources.files("edsapp") / "data" / name))
+    return Path(str(resources.files("edspresso") / "data" / name))
 
 
 def load_json_with_override(name: str) -> tuple[dict, list[str]]:

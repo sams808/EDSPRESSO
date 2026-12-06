@@ -9,11 +9,11 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from edsapp.cli import main as cli_main
-from edsapp.core.checks import check_analysis, check_field
-from edsapp.core.metadata import methods_text, raw_metadata
-from edsapp.export.metadata import export_metadata
-from edsapp.io import open_project
+from edspresso.cli import main as cli_main
+from edspresso.core.checks import check_analysis, check_field
+from edspresso.core.metadata import methods_text, raw_metadata
+from edspresso.export.metadata import export_metadata
+from edspresso.io import open_project
 
 FIXTURE = Path(__file__).parent / "data" / "synthetic.edaxh5"
 
@@ -84,7 +84,7 @@ def test_gui_smoke(synth):
     pytest.importorskip("PySide6")
     from PySide6.QtWidgets import QApplication
 
-    from edsapp.gui.main_window import MainWindow
+    from edspresso.gui.main_window import MainWindow
 
     app = QApplication.instance() or QApplication([])
     win = MainWindow()
@@ -101,7 +101,7 @@ def test_gui_smoke(synth):
 
 
 def test_batch_exports(synth, tmp_path):
-    from edsapp import batch
+    from edspresso import batch
     files = batch.export_spectra(synth, tmp_path) + batch.export_quant(synth, tmp_path)
     names = {f.name for f in files}
     assert "FieldA__Full_Area_1.msa" in names and "overlay_all_cps.svg" in names and "Synth_quant.xlsx" in names
@@ -121,7 +121,7 @@ def test_gui_spectra_rois_quant(synth):
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     from PySide6.QtWidgets import QApplication
 
-    from edsapp.gui.main_window import MainWindow
+    from edspresso.gui.main_window import MainWindow
 
     app = QApplication.instance() or QApplication([])
     win = MainWindow()

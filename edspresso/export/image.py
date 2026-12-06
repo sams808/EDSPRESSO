@@ -15,7 +15,7 @@ from ..plot.image import MicrographOptions, draw_micrograph, new_micrograph_figu
 from ..plot.style import DEFAULT, Style
 from .figures import save_figure
 
-log = logging.getLogger("edsapp.export")
+log = logging.getLogger("edspresso.export")
 
 UM_PER_CM = 1e4
 

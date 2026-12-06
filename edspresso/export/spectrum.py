@@ -11,7 +11,7 @@ import numpy as np
 from .. import APP_NAME, __version__
 from ..io.model import Spectrum
 
-log = logging.getLogger("edsapp.export")
+log = logging.getLogger("edspresso.export")
 
 
 def write_spectrum_csv(spec: Spectrum, path: Path, y: np.ndarray | None = None, y_name: str = "counts",

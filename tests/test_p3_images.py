@@ -13,13 +13,13 @@ import numpy as np
 import pytest
 import tifffile
 
-from edsapp.core.image import (DisplayLevels, Geometry, analysis_regions, apply_geometry, auto_levels,
+from edspresso.core.image import (DisplayLevels, Geometry, analysis_regions, apply_geometry, auto_levels,
                                crop_from_view_rect, nice_scale_length_um, raw_to_view_xy, saturation, scale_label,
                                view_to_raw_xy)
-from edsapp.export.image import export_micrograph, read_tiff_pixel_um, write_raw_tiff
-from edsapp.io import open_project
-from edsapp.io.model import FovImage
-from edsapp.plot.image import MicrographOptions, draw_micrograph, new_micrograph_figure
+from edspresso.export.image import export_micrograph, read_tiff_pixel_um, write_raw_tiff
+from edspresso.io import open_project
+from edspresso.io.model import FovImage
+from edspresso.plot.image import MicrographOptions, draw_micrograph, new_micrograph_figure
 
 FIXTURE = Path(__file__).parent / "data" / "synthetic.edaxh5"
 
@@ -167,8 +167,8 @@ def test_region_outlines(synth):
 
 
 def test_batch_and_cli_images(synth, tmp_path):
-    from edsapp import batch
-    from edsapp.cli import main as cli_main
+    from edspresso import batch
+    from edspresso.cli import main as cli_main
     files = batch.export_images(synth, tmp_path / "b")
     names = {f.name for f in files}
     assert "FieldA_SE1_raw.tif" in names and "FieldB_SE1.pdf" in names
@@ -181,7 +181,7 @@ def test_gui_image_panel(synth):
     pytest.importorskip("PySide6")
     from PySide6.QtWidgets import QApplication
 
-    from edsapp.gui.main_window import MainWindow
+    from edspresso.gui.main_window import MainWindow
 
     app = QApplication.instance() or QApplication([])
     win = MainWindow()

@@ -40,7 +40,7 @@ from ..io import open_project
 from ..io.model import Analysis, Field, Project, Specimen
 from ..plot.style import DEFAULT
 
-log = logging.getLogger("edsapp.gui")
+log = logging.getLogger("edspresso.gui")
 ROLE_PATH = Qt.ItemDataRole.UserRole
 
 
@@ -148,8 +148,8 @@ class MainWindow(QMainWindow):
         self.log_view.setFont(QFont("Consolas", 9))
         self._log_handler = QtLogHandler()
         self._log_handler.bridge.message.connect(self.log_view.appendPlainText)
-        logging.getLogger("edsapp").addHandler(self._log_handler)
-        logging.getLogger("edsapp").setLevel(logging.INFO)
+        logging.getLogger("edspresso").addHandler(self._log_handler)
+        logging.getLogger("edspresso").setLevel(logging.INFO)
 
         h = QSplitter(Qt.Orientation.Horizontal)
         h.addWidget(self.tree)
@@ -215,7 +215,7 @@ class MainWindow(QMainWindow):
     def closeEvent(self, event):
         if self.project is not None:
             self.project.close()
-        logging.getLogger("edsapp").removeHandler(self._log_handler)
+        logging.getLogger("edspresso").removeHandler(self._log_handler)
         super().closeEvent(event)
 
     # ------------------------------------------------------------------ tree

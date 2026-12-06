@@ -13,7 +13,7 @@ from ..core.metadata import provenance
 from ..core.quant import QuantTable
 from ..core.spectrum import ROIResult
 
-log = logging.getLogger("edsapp.export")
+log = logging.getLogger("edspresso.export")
 
 
 def write_roi_csv(results: list[ROIResult], path: Path) -> Path:

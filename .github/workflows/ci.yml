@@ -34,4 +34,4 @@ jobs:
       - name: Tests (reference-file tests skip; fixture tests run)
         run: python -m pytest -q -rs
       - name: CLI on the fixture
-        run: python -m edsapp info tests/data/synthetic.edaxh5
+        run: python -m edspresso info tests/data/synthetic.edaxh5

@@ -1,7 +1,7 @@
 """EDAX quant table -> wt%, at%, oxide wt%, with sum checks.
 
 Atomic weights: xraylib (lines.SOURCE). Oxide formulas: from a valence table that is an explicit
-user assumption (edsapp/data/oxide_valences.json, overridable). EDAX's relative uncertainties apply
+user assumption (edspresso/data/oxide_valences.json, overridable). EDAX's relative uncertainties apply
 to wt fractions and are not propagated to at% or oxide wt% (shown blank there, not invented).
 """
 

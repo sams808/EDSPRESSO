@@ -10,7 +10,7 @@ import h5py
 from .h5util import read_attrs
 from .model import Analysis, Field, Project, Specimen
 
-log = logging.getLogger("edsapp.io")
+log = logging.getLogger("edspresso.io")
 
 GT_PROJECT, GT_SPECIMEN, GT_FIELD, GT_ANALYSIS = 0, 1, 2, 3
 

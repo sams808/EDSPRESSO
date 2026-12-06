@@ -20,7 +20,7 @@ from . import units
 from .elements import symbol
 from .h5util import RawNode, describe, read_record
 
-log = logging.getLogger("edsapp.io")
+log = logging.getLogger("edspresso.io")
 
 # SamplingRegionType codes verified so far (FORMAT.md 5). Others are shown as "type <n>".
 SAMPLING_REGION_TYPES = {4: "Full Area"}

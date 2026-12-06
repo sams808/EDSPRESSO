@@ -3,7 +3,7 @@ requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "edsapp"
+name = "edspresso"
 dynamic = ["version"]
 description = "Browse, process and export EDAX APEX .edaxh5 SEM-EDS projects"
 readme = "README.md"
@@ -26,16 +26,16 @@ fast = ["pyqtgraph>=0.13"]
 test = ["pytest>=7"]
 
 [project.scripts]
-edsapp = "edsapp.cli:main"
+edspresso = "edspresso.cli:main"
 
 [tool.setuptools.dynamic]
-version = { attr = "edsapp.__version__" }
+version = { attr = "edspresso.__version__" }
 
 [tool.setuptools.packages.find]
-include = ["edsapp*"]
+include = ["edspresso*"]
 
 [tool.setuptools.package-data]
-edsapp = ["data/*.json", "data/*.mplstyle"]
+edspresso = ["data/*.json", "data/*.mplstyle"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

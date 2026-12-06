@@ -14,7 +14,7 @@ from .export.metadata import export_metadata
 from .export.paths import default_output_dir
 from .io import open_project
 
-log = logging.getLogger("edsapp")
+log = logging.getLogger("edspresso")
 
 
 def _setup_logging(verbose: bool) -> None:
@@ -93,7 +93,7 @@ def cmd_gui(args) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(prog=APP_NAME, description="EDAX APEX .edaxh5 browser / exporter")
+    ap = argparse.ArgumentParser(prog=APP_NAME.lower(), description="EDAX APEX .edaxh5 browser / exporter")
     ap.add_argument("--version", action="version", version=f"{APP_NAME} {__version__}")
     ap.add_argument("-v", "--verbose", action="store_true", help="log every read and write")
     sub = ap.add_subparsers(dest="cmd", required=True)

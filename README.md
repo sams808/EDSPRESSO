@@ -1,4 +1,4 @@
-# edsapp
+# edspresso
 
 Offline desktop app and command line for EDAX APEX `.edaxh5` SEM-EDS projects: browse the project
 tree, read every metadata field with its unit, and export metadata, spectra, images and figures.
@@ -13,11 +13,11 @@ raw TIFF with pixel size in the resolution tags, annotated PDF / SVG / PNG). Map
 ## Use
 
 ```
-edsapp info PATH.edaxh5
-edsapp export PATH.edaxh5 --all [--out FOLDER]
-edsapp export PATH.edaxh5 --roi "Se:L,Si" --ratio Se/Si --nominal nominal.csv --groups ISG,LAW --xlabel "Se (mol%)"
-edsapp methods PATH.edaxh5
-edsapp gui [PATH.edaxh5]
+edspresso info PATH.edaxh5
+edspresso export PATH.edaxh5 --all [--out FOLDER]
+edspresso export PATH.edaxh5 --roi "Se:L,Si" --ratio Se/Si --nominal nominal.csv --groups ISG,LAW --xlabel "Se (mol%)"
+edspresso methods PATH.edaxh5
+edspresso gui [PATH.edaxh5]
 ```
 
 Default output folder: `processed/<file stem>/` next to the file, or next to its `raw/` folder

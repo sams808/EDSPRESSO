@@ -22,7 +22,7 @@ from .plot.image import MicrographOptions
 from .plot.ratio import RatioPoint, draw_ratio
 from .plot.spectrum import SpectrumPlotOptions, draw_spectra, new_figure
 
-log = logging.getLogger("edsapp.batch")
+log = logging.getLogger("edspresso.batch")
 
 
 def analyses(project: Project) -> list[Analysis]:
