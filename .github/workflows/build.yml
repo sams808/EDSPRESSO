@@ -1,6 +1,7 @@
 name: build
 
-# The expensive part, kept out of every push (private repository: macOS minutes are billed 10x, Windows 2x):
+# The long part (~15 min of runners; free on this public repository, billed 10x / 2x if it were private), kept out of
+# every push:
 # by hand (gh workflow run build.yml --ref <branch>) and for a v* tag only.
 #   tests-macos    the test suite and the self-test from source on macOS 15 (Apple silicon)
 #   build-windows  frozen EDSPRESSO.exe + edspresso-cli.exe: version resource, licences, self-tests (offscreen and

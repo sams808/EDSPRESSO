@@ -1,6 +1,6 @@
 #!/bin/bash
-# Install or update EDSPRESSO on a Mac from a disk image you already have (the GitHub repository is private, so
-# nothing is downloaded). In Terminal:
+# Install or update EDSPRESSO on a Mac from a disk image you already have (nothing is downloaded; a download-from-
+# GitHub mode is prepared at the end of this script, for when releases are published). In Terminal:
 #
 #     bash install_mac.sh                                   # the newest matching disk image next to this script,
 #                                                           # else in ~/Downloads, else the mounted image it sits in
@@ -65,7 +65,7 @@ DMG=""
 SRC_DIR=""                       # a folder holding EDSPRESSO.app (an image mounted already)
 if [ "$#" -gt 0 ] && [ -n "$1" ]; then
     case "$1" in
-        --from-github) fail "--from-github needs the repository to be public; see the commented section at the end of this script." ;;
+        --from-github) fail "--from-github needs a published GitHub release; see the commented section at the end of this script." ;;
     esac
     [ -e "$1" ] || fail "no such file: $1"
     if [ -d "$1" ] && [ -d "$1/$APP_NAME" ]; then SRC_DIR="$(cd "$1" && pwd)"

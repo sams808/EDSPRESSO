@@ -1,7 +1,6 @@
 name: CI
 
-# Cheap on purpose: the repository is private, so GitHub bills Windows minutes at 2x and macOS minutes at 10x against
-# the account's quota. Every push to main and every pull request runs the test suite and the self-test from source on
+# Quick on purpose (the repository is public, so minutes are free, but macOS and frozen builds take ~15 min). Every push to main and every pull request runs the test suite and the self-test from source on
 # Linux and Windows only. The frozen builds, the installers and every macOS job live in build.yml, which runs by hand
 # (gh workflow run build.yml --ref <branch>) and for a v* tag.
 
