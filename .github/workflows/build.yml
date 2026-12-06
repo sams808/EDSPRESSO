@@ -306,7 +306,8 @@ jobs:
         run: |
           F="$RUNNER_TEMP/sent from Finder é.edaxh5"
           cp dist/EDSPRESSO.app/Contents/Resources/edspresso/data/selftest.edaxh5 "$F"
-          open -W -n --env EDSPRESSO_OPEN_PROBE="$PWD/probe-${{ matrix.arch }}-apple-event.json" -a dist/EDSPRESSO.app "$F"
+          # open -a takes an application name or an absolute path (a relative path is looked up as a name)
+          open -W -n --env EDSPRESSO_OPEN_PROBE="$PWD/probe-${{ matrix.arch }}-apple-event.json" -a "$PWD/dist/EDSPRESSO.app" "$F"
           cat "probe-${{ matrix.arch }}-apple-event.json"
           python -c "import json,sys,os; d=json.load(open(sys.argv[1])); sys.exit(0 if d['via'] == 'QFileOpenEvent' and os.path.basename(d['opened']) == os.path.basename(sys.argv[2]) else 1)" "probe-${{ matrix.arch }}-apple-event.json" "$F"
       - name: Disk image

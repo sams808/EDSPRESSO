@@ -45,8 +45,11 @@ datas = [
 NUMPY_BUILD_ONLY = ("numpy._pyinstaller",)
 BUILD_TOOLS = ["PyInstaller", "setuptools", "pkg_resources", "_distutils_hack", "distutils", "altgraph", "pefile",
                "win32ctypes", "macholib", "pip", "wheel", *NUMPY_BUILD_ONLY]
-hiddenimports = ([m for m in collect_submodules("numpy")
-                  if not m.startswith(NUMPY_BUILD_ONLY) and "tests" not in m.split(".")]
+def _runtime_numpy(name):   # no build hook, no test package (a filtered package is not imported to list its children)
+    return not name.startswith(NUMPY_BUILD_ONLY) and "tests" not in name.split(".")
+
+
+hiddenimports = (collect_submodules("numpy", filter=_runtime_numpy)
                  + ["matplotlib.backends.backend_agg", "matplotlib.backends.backend_pdf",
                     "matplotlib.backends.backend_svg", "matplotlib.backends.backend_qtagg",
                     "PIL.PngImagePlugin", "PIL.TiffImagePlugin",
