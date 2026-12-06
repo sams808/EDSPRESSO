@@ -5,11 +5,16 @@ reader is exercised on the true layout, including both SPCXML field orders. Ever
 (spectrum counts, image pixels, quant results, identified elements, names, ids) is replaced by
 synthetic values, so no measurement data leaves the instrument file.
 
+The two source fields are found by layout, not by name: one whose SPCXML has the common field order and one with
+the alternative order (FORMAT.md 6). The result is copied object by object into a fresh file and its raw bytes
+are checked for every name of the source file (HDF5 keeps overwritten attribute bytes otherwise).
+
 Usage: py tools/make_fixture.py REAL.edaxh5 [OUT.edaxh5]
 """
 
 from __future__ import annotations
 
+import shutil
 import sys
 from pathlib import Path
 
@@ -88,19 +93,60 @@ def fill_xml(rec):
     rec[0] = r
 
 
+def _pick_fields(spec) -> tuple[str, str]:
+    """(a field with the common SPCXML order, a field with the alternative order)."""
+    common = alt = None
+    for name, g in spec.items():
+        if not isinstance(g, h5py.Group) or "Full Area 1" not in g or "SPCXML" not in g["Full Area 1"]:
+            continue
+        first = g["Full Area 1"]["SPCXML"].dtype.names[0]
+        if first == "SpectrumLabel" and common is None:
+            common = name
+        elif first != "SpectrumLabel" and alt is None:
+            alt = name
+    if common is None or alt is None:
+        raise SystemExit("the source file needs one field of each SPCXML field order (FORMAT.md 6)")
+    return common, alt
+
+
+def _source_names(src) -> set[bytes]:
+    names = set()
+    src.visit(lambda n: names.update(part.encode() for part in n.split("/") if len(part) > 3))
+    return names - {b"Full Area 1", b"FOVIMAGE", b"FOVIPR", b"HOSTPARAMS", b"REGION", b"SPCXML",
+                    b"FOVIMAGECOLLECTIONPARAMS"}
+
+
+def fresh_copy(path: Path, forbidden: set[bytes]) -> None:
+    """Rewrite the file object by object (no stale bytes) and fail if any forbidden name is still in its bytes."""
+    tmp = path.with_suffix(".fresh.h5")
+    with h5py.File(path, "r") as a, h5py.File(tmp, "w") as b:
+        for k, v in a.attrs.items():
+            b.attrs[k] = v
+        for k in a:
+            a.copy(a[k], b, name=k)
+    raw = tmp.read_bytes()
+    left = sorted(n.decode("latin-1") for n in forbidden if n in raw)
+    if left:
+        tmp.unlink()
+        raise SystemExit(f"names of the source file still in the fixture bytes: {left}")
+    shutil.move(tmp, path)
+
+
 def main(real: Path, out: Path) -> int:
     real = real.resolve()
     print(f"input: {real}")
     with h5py.File(real, "r") as src, h5py.File(out, "w") as dst:
-        sp = src["Project"]
+        forbidden = _source_names(src)
+        sp = src[next(iter(src))]
         p = dst.create_group("Synth")
         copy_attrs(sp, p, {"Name": np.array(["Synth"], dtype=object), "UserFirstName": np.array(["Test"], dtype=object),
                            "UserLastName": np.array(["Fixture"], dtype=object), "TimeStamp": np.array([TICKS0], dtype=np.int64)})
-        ss = sp["specimen1"]
+        ss = sp[next(k for k in sp if isinstance(sp[k], h5py.Group))]
         s = p.create_group("spec")
         copy_attrs(ss, s, {"Name": np.array(["spec"], dtype=object)})
-        # FieldA uses the common SPCXML order, FieldB the alternative order (as in Field7)
-        for i, (fname, real_field) in enumerate([("FieldA", "Field1"), ("FieldB", "Field7")]):
+        # FieldA uses the common SPCXML order, FieldB the alternative order
+        common, alt = _pick_fields(ss)
+        for i, (fname, real_field) in enumerate([("FieldA", common), ("FieldB", alt)]):
             rf = ss[real_field]
             g = s.create_group(fname)
             copy_attrs(rf, g, {"Name": np.array([fname], dtype=object),
@@ -125,7 +171,8 @@ def main(real: Path, out: Path) -> int:
         # an object the reader does not know, to exercise the raw escape hatch
         unk = s["FieldA"].create_dataset("UNKNOWN_THING", data=np.arange(5, dtype=np.int16))
         unk.attrs["Note"] = np.array(["synthetic unknown dataset"], dtype=object)
-    print(f"wrote {out} ({out.stat().st_size} bytes)")
+    fresh_copy(out, forbidden)
+    print(f"wrote {out} ({out.stat().st_size} bytes); raw bytes checked for {len(forbidden)} source names")
     return 0
 
 

@@ -25,7 +25,7 @@ def make_spec(counts, lt=100.0, res=128.0, hv=15.0):
 
 
 def test_line_energies_come_from_xraylib_and_match_edax_peak_ids():
-    # EDAX's own peak-ID energies in reference.edaxh5 (independent table) agree with xraylib within 5 eV
+    # EDAX's own peak-ID energies in the reference file (independent table) agree with xraylib within 5 eV
     for z, label, edax in [(8, "Kα", 0.525), (11, "Kα", 1.041), (34, "Lα", 1.379), (16, "Kα", 2.308), (20, "Kα", 3.692)]:
         assert xl.line_by_label(z, label).energy_kev == pytest.approx(edax, abs=0.005)
     assert "xraylib" in xl.SOURCE
