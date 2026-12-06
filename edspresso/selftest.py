@@ -448,64 +448,79 @@ def _gui_checks(r: _Runner, ctx: dict) -> None:
         return
     app, win = state["app"], state["win"]
 
+    def settle():
+        from PySide6.QtCore import QCoreApplication, QEvent
+        for _ in range(3):
+            app.processEvents()
+            QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+
     def open_in_window():
         win.open_file(ctx["sample"])
-        assert win.project is not None and win.tree.topLevelItemCount() == 1
-        return f"tree: {win.tree.topLevelItem(0).text(0)}, title '{win.windowTitle()}'"
+        settle()
+        assert win.project is not None and win.navigator.tree.topLevelItemCount() == 1
+        view = win.current_view()
+        return (f"project list: {win.navigator.tree.topLevelItem(0).text(0)}, first tab "
+                f"'{view.title() if view else 'none'}'")
     r.check("open the sample in the window", guarded(open_in_window))
 
     def image_view():
-        fld = win.tree.topLevelItem(0).child(0).child(0)
-        win.tree.clearSelection()
-        win.tree.setCurrentItem(fld)
-        app.processEvents()
-        assert win._field is not None and win.figure.axes, "no image drawn"
-        win.canvas.draw()
-        img = win.canvas.grab().toImage()
+        from .gui.views.field import FieldView
+        p = win.projects[0]
+        fld = next(f for _, f in p.iter_fields() if f.image_shape is not None)
+        view = win.open_node(p, fld, pin=True)
+        settle()
+        assert isinstance(view, FieldView), type(view).__name__
+        img = view.canvas.grab().toImage()
         colours = {img.pixel(x, y) for x in range(0, img.width(), max(1, img.width() // 40))
                    for y in range(0, img.height(), max(1, img.height() // 40))}
         assert len(colours) > 3, f"the image view looks blank ({len(colours)} colours)"
-        return f"field {fld.text(0)}: {len(colours)} colours sampled in the view"
+        return f"field {fld.name}: {len(colours)} colours sampled in the view"
     r.check("image view drawn", guarded(image_view))
 
     def spectrum_view():
-        an = win.tree.topLevelItem(0).child(0).child(0).child(0)
-        win.tree.clearSelection()
-        win.tree.setCurrentItem(an)
-        app.processEvents()
-        assert len(win._spectra) == 1 and win.figure.axes and win.figure.axes[0].lines, "no spectrum drawn"
-        return f"{an.text(0)}: {len(win.figure.axes[0].lines)} lines drawn"
+        import numpy as np
+        p = win.projects[0]
+        ans = [a for _, _, a in p.iter_analyses() if a.spectrum is not None]
+        view = win.open_node(p, ans[:2], pin=True)
+        settle()
+        drawn = view.plot.curves()
+        assert len(drawn) == min(2, len(ans)), f"{len(drawn)} curves drawn"
+        if view.norm == "none":
+            assert np.array_equal(drawn[0].y, ans[0].spectrum.counts), "drawn counts differ from the stored spectrum"
+        win.elements.set([14])
+        settle()
+        assert view.net.rowCount() >= 1, "no net-intensity row for a marked element"
+        return f"{len(drawn)} spectra drawn, net intensity of Si listed"
     r.check("spectrum view drawn", guarded(spectrum_view))
 
     def map_and_line_views():
+        import numpy as np
         win.open_file(ctx["sample_maps"])
-        app.processEvents()
-        items, stack = {}, [win.tree.topLevelItem(0)]
-        while stack:
-            it = stack.pop()
-            node = win.project.find(it.data(0, 256))
-            if node is not None and getattr(node, "spectrum", None) is not None:
-                items["map" if node.is_map else "line" if node.is_line else "other"] = it
-            stack += [it.child(i) for i in range(it.childCount())]
-        win.tree.clearSelection()
-        win.tree.setCurrentItem(items["map"])
-        app.processEvents()
-        assert win._map_an is not None and set(win._view_axes) == {"map", "spectrum"}, "no map view"
-        n_layers = win.map_panel.layer.count()
-        for i in range(n_layers):
-            win.map_panel.layer.setCurrentIndex(i)
-            app.processEvents()
-        win.map_select(0, 3, 0, 4)
-        assert win._map_region == (0, 3, 0, 4) and int(win._map_spec.counts.sum()) > 0
-        win.tree.clearSelection()
-        win.tree.setCurrentItem(items["line"])
-        app.processEvents()
-        assert win._line_an is not None and win._view_axes.get("profiles"), "no line view"
-        win.line_panel.set_point(5)
-        app.processEvents()
-        assert win._line_spec is not None and "point 5" in win._line_spec.label
-        return (f"map view: {n_layers} layers drawn, a 3 × 4 px box summed; line view: "
-                f"{len(win._view_axes['profiles'])} profiles, point 5 spectrum")
+        settle()
+        p = win.projects[-1]
+        man = next(a for _, _, a in p.iter_analyses() if a.is_map)
+        lan = next(a for _, _, a in p.iter_analyses() if a.is_line)
+        mv = win.open_node(p, man, pin=True)
+        win.jobs.wait(30)
+        settle()
+        m = man.map_data
+        for e in m.element_maps:
+            ly = next(ly for ly in mv.layers if ly.key == f"stored:{e.label}")
+            assert np.array_equal(ly.values, e.counts), f"layer {e.label} differs from the stored map"
+        for mode in ("single", "rgb", "grid"):
+            mv.set_mode(mode)
+            settle()
+        mv.select_box(0, 3, 0, 4, wait=True)
+        settle()
+        assert np.array_equal(mv.sel_spec.counts, m.region_spectrum(0, 3, 0, 4)), "box spectrum"
+        lv = win.open_node(p, lan, pin=True)
+        settle()
+        lv.set_point(5)
+        settle()
+        assert "point 5" in lv.spec_point.label
+        assert np.array_equal(lv.spec_point.counts, lan.line_data.spectra[5]), "point spectrum"
+        return (f"map view: {len(mv.layers)} layers, stored maps drawn unchanged, a 3 × 4 px box summed; "
+                f"line view: {len(lv.profiles)} profiles, point 5 spectrum")
     r.check("map and line views drawn", guarded(map_and_line_views))
 
     def file_open_event():

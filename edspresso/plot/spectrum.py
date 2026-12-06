@@ -27,7 +27,7 @@ class SpectrumPlotOptions:
     emax_kev: float | None = None  # None: highest beam energy among the spectra
     elements: list[int] = field(default_factory=list)  # line markers
     show_markers: bool = True
-    marker_lines: str = "alpha"  # "alpha": Kα/Lα/Mα only; "all": every tabulated line, all labelled
+    marker_lines: str = "alpha"  # "alpha": Kα/Lα/Mα only; "main": alpha + beta lines; "all": every tabulated line
     legend_loc: str = "auto"  # "auto": outside right when > 3 series; or any matplotlib loc, or "outside"
     show_legend: bool = True
     rois: list[ROI] = field(default_factory=list)
@@ -122,7 +122,7 @@ def _draw_markers(ax, elements, beam_kev, emin, emax, style, which="alpha"):
     trans = blended_transform_factory(ax.transData, ax.transAxes)
     placed: list[float] = []
     todo = [ln for z in elements for ln in xlines.excited_lines(z, beam_kev, emin, emax)
-            if which == "all" or ln.rank == 1]
+            if which == "all" or ln.rank == 1 or (which == "main" and ln.rank <= 2)]
     for ln in sorted(todo, key=lambda l: (l.rank, l.energy_kev)):
         h = _RANK_HEIGHT.get(ln.rank, 0.4)
         ax.plot([ln.energy_kev, ln.energy_kev], [0, h], transform=trans, color=style.marker_color,

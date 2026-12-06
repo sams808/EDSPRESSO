@@ -1,0 +1,529 @@
+"""Spectra view: overlay and compare any number of spectra (analyses, map regions, line points).
+
+Top: the interactive plot (plotkit.SpectrumPlot). Bottom: two small tables, Series (show/hide, rename, remove,
+counts, live time) and Net intensities (net counts per second of the marked elements' main lines in every spectrum,
+core.spectrum.integrate_roi with automatic background windows, Poisson 1 sigma). Nothing modifies a spectrum: the
+normalization is a display choice, recorded in every export.
+"""
+
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass
+from pathlib import Path
+
+import numpy as np
+from PySide6.QtCore import Qt
+from PySide6.QtGui import QAction, QColor
+from PySide6.QtWidgets import (QAbstractItemView, QHeaderView, QMenu, QSplitter, QTableWidget, QTableWidgetItem,
+                               QTabWidget)
+
+from ...core import lines as xlines
+from ...core.spectrum import NORMALIZATIONS, channel_mask, default_roi, fwhm_ev, integrate_roi, normalize
+from ...io.elements import symbol
+from ...io.model import Spectrum
+from .. import theme
+from ..plotkit import SERIES_DASHES, Curve, SpectrumPlot, edges_of, element_markers
+from ..widgets import enable_copy_menu
+from .base import DocumentView, ExportOption, FigureRequest
+
+log = logging.getLogger("edspresso.gui")
+
+NORM_TEXT = {"none": "Counts", "live_time": "Counts / s", "live_time_per_kev": "Counts / s / keV",
+             "total": "Fraction of total", "window": "÷ window"}
+NORM_TIP = {"none": "Counts as stored", "live_time": "Counts divided by the live time of each spectrum",
+            "live_time_per_kev": "Counts per second per keV (live time and channel width)",
+            "total": "Each spectrum divided by its total counts",
+            "window": "Each spectrum divided by its counts in the energy window (Shift + drag to set it)"}
+Y_LABEL = {"none": "Counts", "live_time": "Counts s⁻¹", "live_time_per_kev": "Counts s⁻¹ keV⁻¹",
+           "total": "Fraction of total counts", "window": "Counts / counts in window"}
+
+
+@dataclass
+class Entry:
+    spectrum: Spectrum
+    label: str
+    visible: bool = True
+    slot: int = 0  # colour / dash slot, kept for the life of the entry
+
+
+class SpectraView(DocumentView):
+    kind = "spectra"
+
+    def __init__(self, workspace, project, spectra: list[Spectrum], key: str, title: str | None = None):
+        super().__init__(workspace, project)
+        self._key = key
+        self._title = title
+        self.entries: list[Entry] = []
+        self.norm = "none"
+        self.offset = 0.0  # stack offset per series, display only (fraction of the highest visible value)
+        self.plot = SpectrumPlot()
+        self.plot.hovered.connect(self._hover)
+        self.plot.clicked.connect(self._clicked)
+        self.plot.window_selected.connect(self._window_selected)
+        self.plot.window_changed.connect(self._window_selected)
+        self.plot.context_requested.connect(self._context_menu)
+
+        self._build_toolbar()
+        self.series = QTableWidget(0, 5)
+        self.series.setHorizontalHeaderLabels(["Spectrum", "kV", "Live time (s)", "Counts", "Source"])
+        self.series.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        for c in range(1, 5):
+            self.series.horizontalHeader().setSectionResizeMode(c, QHeaderView.ResizeMode.ResizeToContents)
+        self.series.verticalHeader().setVisible(False)
+        self.series.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.series.setEditTriggers(QAbstractItemView.EditTrigger.DoubleClicked | QAbstractItemView.EditTrigger.EditKeyPressed)
+        self.series.setToolTip("Tick to show, double-click a name to rename it; right-click to remove or reorder")
+        self.series.itemChanged.connect(self._series_edited)
+        self.series.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.series.customContextMenuRequested.connect(self._series_menu)
+        self.net = QTableWidget(0, 0)
+        self.net.verticalHeader().setVisible(False)
+        self.net.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.net.setToolTip("Net counts per second (± 1 sigma, Poisson) of each marked element's main line: ROI = line "
+                            "± 1 FWHM, background from line-free side windows (integrate_roi). Right-click to copy")
+        enable_copy_menu(self.net)
+        self.tables = QTabWidget()
+        self.tables.addTab(self.series, "Series")
+        self.tables.addTab(self.net, "Net intensities")
+        split = QSplitter(Qt.Orientation.Vertical)
+        split.setChildrenCollapsible(True)
+        split.addWidget(self.plot)
+        split.addWidget(self.tables)
+        split.setStretchFactor(0, 4)
+        split.setStretchFactor(1, 1)
+        split.setSizes([520, 150])
+        self.split = split
+        self.body.addWidget(split)
+        self.add_spectra(spectra, fit=True)
+
+    # ------------------------------------------------------------------ toolbar
+    def _build_toolbar(self):
+        self.scale_group = self.tb_choice([("lin", "Linear", "Linear counts axis"),
+                                           ("log", "Log", "Logarithmic counts axis (channels with 0 counts not drawn)")],
+                                          "lin", self._set_scale)
+        self.toolbar.addSeparator()
+        self.tb_label("Y")
+        menu = QMenu(self)
+        self.norm_actions = {}
+        for k in NORMALIZATIONS:
+            a = QAction(NORM_TEXT[k], menu)
+            a.setCheckable(True)
+            a.setChecked(k == self.norm)
+            a.setToolTip(NORM_TIP[k])
+            a.triggered.connect(self._norm_setter(k))
+            menu.addAction(a)
+            self.norm_actions[k] = a
+        menu.setToolTipsVisible(True)
+        self.norm_button = self.tb_menu_button(NORM_TEXT[self.norm] + " ▾", "What the y axis shows (display only; "
+                                               "recorded in every export)", menu)
+        self.toolbar.addSeparator()
+        self.tb_action("View all", "Whole energy range, y fitted to the data (double-click the plot)", self.plot.view_all)
+        self.tb_spacer()
+        self.tb_action("Export…", "Figure for a paper or a slide, with a live preview (Ctrl+E)", self._export)
+
+    def _norm_setter(self, k):
+        def slot(*_):
+            self.set_norm(k)
+        return slot
+
+    def set_norm(self, k: str):
+        if k == "window" and self.plot.window() is None:
+            self.message.emit("Set an energy window first: Shift + drag on the spectrum")
+            k = self.norm
+        self.norm = k
+        for key, a in self.norm_actions.items():
+            a.setChecked(key == k)
+        self.norm_button.setText(NORM_TEXT[k] + " ▾")
+        self.redraw(keep_view=True)
+        self.touched.emit()
+
+    def _set_scale(self, key):
+        self.plot.set_log(key == "log")
+        self.touched.emit()
+
+    # ------------------------------------------------------------------ data
+    def add_spectra(self, spectra: list[Spectrum], fit: bool = False) -> int:
+        """Add spectra not already shown (same object, or same source and label); returns how many were added."""
+        used = {e.slot for e in self.entries}
+        shown = {(e.spectrum.source, e.spectrum.label) for e in self.entries}
+        added = 0
+        for sp in spectra:
+            if any(sp is e.spectrum for e in self.entries) or (sp.source, sp.label) in shown:
+                continue
+            slot = next(i for i in range(len(used) + 1) if i not in used)
+            used.add(slot)
+            shown.add((sp.source, sp.label))
+            self.entries.append(Entry(sp, sp.label, True, slot))
+            added += 1
+        if not added and spectra:
+            return 0
+        self._fill_series()
+        self.redraw(keep_view=not fit)
+        self.context_changed.emit()
+        self.title_changed.emit()
+        return added
+
+    def remove_entry(self, i: int):
+        if 0 <= i < len(self.entries):
+            del self.entries[i]
+            self._fill_series()
+            self.redraw(keep_view=True)
+            self.context_changed.emit()
+            self.title_changed.emit()
+
+    def visible(self) -> list[Entry]:
+        return [e for e in self.entries if e.visible]
+
+    def _y(self, sp: Spectrum):
+        win = self.plot.window() if self.norm == "window" else None
+        return normalize(sp, self.norm, win)
+
+    def redraw(self, keep_view: bool = True):
+        if not self.entries:
+            self.plot.show_empty("No spectrum: select analyses in the project list, or send a map region here")
+            self.note.setText("")
+            self._fill_net()
+            return
+        curves, problems, top = [], [], 0.0
+        ys = []
+        for e in self.entries:
+            try:
+                y, _, _ = self._y(e.spectrum)
+            except ValueError as exc:
+                problems.append(f"{e.label}: {exc}")
+                y = np.full(e.spectrum.n_channels, np.nan)
+            ys.append(y)
+            if e.visible and np.isfinite(y).any():
+                top = max(top, float(np.nanmax(y)))
+        for i, (e, y) in enumerate(zip(self.entries, ys)):
+            off = i * self.offset * top
+            curves.append(Curve(str(id(e)), e.label + (f" (+{off:.3g})" if off else ""), edges_of(e.spectrum.energy_kev),
+                                y + off, theme.series_color(e.slot), SERIES_DASHES[(e.slot // 7) % len(SERIES_DASHES)],
+                                e.visible))
+        beam = self.beam_kev() or float(max(e.spectrum.energy_kev[-1] for e in self.entries))
+        self.plot.set_curves(curves, x_max=beam, keep_view=keep_view)
+        self.plot.set_y_label(Y_LABEL[self.norm])
+        self._update_markers()
+        n = len(self.entries)
+        notes = [f"{n} spectr{'a' if n != 1 else 'um'}", f"y: {NORM_TEXT[self.norm].lower()}"]
+        if self.offset:
+            notes.append(f"stacked: +{self.offset:g} × the highest value per series (display only)")
+        if problems:
+            notes.append("not drawn: " + "; ".join(problems))
+        derived = [e.label for e in self.entries if "derived" in e.spectrum.header]
+        if derived:
+            notes.append(f"{len(derived)} summed from pixels or points (nominal live time)")
+        self.note.setText(". ".join(notes) + ". Data are never modified.")
+        self._fill_net()
+
+    def _update_markers(self):
+        beam = self.beam_kev()
+        if not beam:
+            self.plot.set_markers([])
+            return
+        self.plot.set_markers(element_markers(self.ws.elements, beam, 0.0, beam))
+
+    def on_elements_changed(self):
+        self._update_markers()
+        self._fill_net()
+
+    def on_preview_changed(self):
+        self._update_markers()
+
+    # ------------------------------------------------------------------ tables
+    def _fill_series(self):
+        t = self.series
+        t.blockSignals(True)
+        t.setRowCount(len(self.entries))
+        for r, e in enumerate(self.entries):
+            sp = e.spectrum
+            it = QTableWidgetItem(e.label)
+            it.setFlags(it.flags() | Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsEditable)
+            it.setCheckState(Qt.CheckState.Checked if e.visible else Qt.CheckState.Unchecked)
+            it.setForeground(QColor(theme.series_color(e.slot)))
+            it.setToolTip(sp.source)
+            t.setItem(r, 0, it)
+            lt = f"{sp.live_time_s:.4g}" + (" (nominal)" if "derived" in sp.header and "nominal" in str(sp.header["derived"]) else "")
+            for c, text in enumerate([f"{sp.hv_kv:g}", lt, f"{int(sp.counts.sum()):,}", sp.source.split("::")[-1]], 1):
+                cell = QTableWidgetItem(text)
+                cell.setFlags(cell.flags() & ~Qt.ItemFlag.ItemIsEditable)
+                if c == 4:
+                    cell.setToolTip(sp.source + (f"\n{sp.header['derived']}" if "derived" in sp.header else ""))
+                t.setItem(r, c, cell)
+        t.blockSignals(False)
+
+    def _series_edited(self, it: QTableWidgetItem):
+        r = it.row()
+        if it.column() != 0 or not 0 <= r < len(self.entries):
+            return
+        e = self.entries[r]
+        e.visible = it.checkState() == Qt.CheckState.Checked
+        e.label = it.text().strip() or e.spectrum.label
+        self.redraw(keep_view=True)
+        self.touched.emit()
+
+    def _series_menu(self, pos):
+        r = self.series.rowAt(pos.y())
+        menu = QMenu(self)
+        if 0 <= r < len(self.entries):
+            menu.addAction("Show only this", lambda: self._only(r))
+            menu.addAction("Move up", lambda: self._move(r, -1)).setEnabled(r > 0)
+            menu.addAction("Move down", lambda: self._move(r, 1)).setEnabled(r < len(self.entries) - 1)
+            menu.addAction("Remove", lambda: self.remove_entry(r))
+            menu.addSeparator()
+        menu.addAction("Show all", self._show_all)
+        from ..widgets import copy_menu
+        copy_menu(self.series, menu)
+        menu.exec(self.series.viewport().mapToGlobal(pos))
+
+    def _only(self, r):
+        for i, e in enumerate(self.entries):
+            e.visible = i == r
+        self._fill_series()
+        self.redraw()
+
+    def _show_all(self):
+        for e in self.entries:
+            e.visible = True
+        self._fill_series()
+        self.redraw()
+
+    def _move(self, r, d):
+        j = r + d
+        self.entries[r], self.entries[j] = self.entries[j], self.entries[r]
+        self._fill_series()
+        self.redraw()
+
+    def net_rows(self):
+        """[(entry, [(line, ROIResult | None, error text)])] for the marked elements' main lines."""
+        zs = self.ws.elements.zs
+        out = []
+        for e in self.entries:
+            sp = e.spectrum
+            cells = []
+            for z in zs:
+                ln = xlines.main_line(z, sp.hv_kv)
+                if ln is None:
+                    cells.append((None, None, f"no line excited at {sp.hv_kv:g} kV"))
+                    continue
+                try:
+                    roi = default_roi(sp, ln, avoid_z=zs)
+                    cells.append((ln, integrate_roi(sp, roi, check_z=zs, own_z=z), ""))
+                except ValueError as exc:
+                    cells.append((ln, None, str(exc)))
+            out.append((e, cells))
+        return out
+
+    def _fill_net(self):
+        zs = self.ws.elements.zs
+        t = self.net
+        t.clear()
+        if not zs or not self.entries:
+            t.setRowCount(1)
+            t.setColumnCount(1)
+            t.setHorizontalHeaderLabels([""])
+            t.setItem(0, 0, QTableWidgetItem("Mark elements (Elements panel, or click a peak) to see their net "
+                                             "intensities in every spectrum"))
+            t.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+            return
+        rows = self.net_rows()
+        t.setColumnCount(1 + len(zs))
+        t.setRowCount(len(rows))
+        t.setHorizontalHeaderLabels(["Spectrum"] + [f"{symbol(z)} (cps)" for z in zs])
+        for r, (e, cells) in enumerate(rows):
+            it = QTableWidgetItem(e.label)
+            it.setForeground(QColor(theme.series_color(e.slot)))
+            t.setItem(r, 0, it)
+            for c, (ln, res, err) in enumerate(cells, 1):
+                if res is None:
+                    cell = QTableWidgetItem("—")
+                    cell.setToolTip(err)
+                else:
+                    bad = [f for f in res.flags if f.level == "error"]
+                    warn = [f for f in res.flags if f.level == "warning"]
+                    glyph = "✗ " if bad else "! " if warn else ""
+                    cell = QTableWidgetItem(f"{glyph}{res.net_cps:.4g} ± {res.net_cps_sigma:.2g}")
+                    if bad or warn:
+                        cell.setForeground(QColor(theme.tone_color("error" if bad else "warning")))
+                    bg = "; ".join(f"{s} {w[0]:.3f}–{w[1]:.3f}" for s, w in (("left", res.roi.bg_left_kev),
+                                                                             ("right", res.roi.bg_right_kev)) if w)
+                    cell.setToolTip(f"{ln.name}: ROI {res.roi.lo_kev:.3f}–{res.roi.hi_kev:.3f} keV, background "
+                                    f"{res.background_model}{' (' + bg + ')' if bg else ''}\nnet {res.net:.1f} ± "
+                                    f"{res.net_sigma:.1f} counts in {res.live_time_s:g} s"
+                                    + ("".join(f"\n{f.level}: {f.message}" for f in res.flags)))
+                cell.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+                t.setItem(r, c, cell)
+        t.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        for c in range(1, t.columnCount()):
+            t.horizontalHeader().setSectionResizeMode(c, QHeaderView.ResizeMode.ResizeToContents)
+        self.tables.setTabText(1, f"Net intensities ({len(zs)})")
+
+    # ------------------------------------------------------------------ mouse
+    def _hover(self, e: float):
+        if not np.isfinite(e) or not self.entries:
+            self.readout.emit("")
+            return
+        parts = [f"E {e:.3f} keV"]
+        for en in self.visible()[:4]:
+            sp = en.spectrum
+            i = int(round((e * 1000 - sp.offset_ev) / sp.ev_per_channel))
+            if 0 <= i < sp.n_channels:
+                parts.append(f"{en.label[-28:]}: {int(sp.counts[i])}")
+        sp = self.entries[0].spectrum
+        tol = fwhm_ev(sp, max(e, 0.1)) / 2000
+        near = xlines.nearest_lines(e, sp.hv_kv, tol, limit=3)
+        parts.append(("near " + ", ".join(f"{ln.name} {1000 * d:+.0f} eV" for ln, d in near)) if near
+                     else "no line within FWHM/2")
+        self.readout.emit("   |   ".join(parts))
+
+    def _clicked(self, e: float):
+        if self.entries:
+            self.peak_clicked.emit(e)
+
+    def _window_selected(self, lo: float, hi: float):
+        self.plot.set_window(lo, hi)
+        self.touched.emit()
+        parts = []
+        for en in self.visible()[:6]:
+            sp = en.spectrum
+            m = channel_mask(sp, lo, hi)
+            parts.append(f"{en.label[-24:]}: {int(sp.counts[m].sum()):,} counts")
+        self.message.emit(f"window {lo:.3f}–{hi:.3f} keV: " + "; ".join(parts))
+        if self.norm == "window":
+            self.redraw(keep_view=True)
+
+    def _context_menu(self, gpos, e: float):
+        menu = QMenu(self)
+        menu.setToolTipsVisible(True)
+        menu.addAction("Identify peak here", lambda: self.peak_clicked.emit(e))
+        menu.addAction("View all", self.plot.view_all)
+        win = self.plot.window()
+        if win is not None:
+            wm = menu.addMenu(f"Window {win[0]:.3f}–{win[1]:.3f} keV")
+            wm.addAction("Zoom to the window", lambda: self.plot.set_x_range(*win))
+            wm.addAction("Normalize to the window", lambda: self.set_norm("window"))
+            wm.addAction("Remove the window", self._remove_window)
+        else:
+            a = menu.addAction("Energy window: Shift + drag")
+            a.setEnabled(False)
+        st = menu.addMenu("Stack spectra")
+        for v, text in ((0.0, "Overlaid"), (0.1, "Offset 10 %"), (0.25, "Offset 25 %"), (0.5, "Offset 50 %")):
+            a = st.addAction(text, self._offset_setter(v))
+            a.setCheckable(True)
+            a.setChecked(self.offset == v)
+        menu.addSeparator()
+        menu.addAction("Export figure…", self._export)
+        menu.addAction("Export data (CSV + MSA)…", self.export_data_dialog)
+        menu.addAction("Copy view as image", lambda: self.ws.copy_image(self.plot.grab_image()))
+        menu.exec(gpos)
+
+    def _offset_setter(self, v):
+        def slot(*_):
+            self.offset = v
+            self.redraw(keep_view=True)
+        return slot
+
+    def _remove_window(self):
+        self.plot.set_window(None)
+        if self.norm == "window":
+            self.set_norm("none")
+
+    # ------------------------------------------------------------------ contract
+    def key(self) -> str:
+        return self._key
+
+    def title(self) -> str:
+        if self._title:
+            return self._title
+        if len(self.entries) == 1:
+            return self.entries[0].label.split(" / ", 1)[-1]
+        return f"{len(self.entries)} spectra"
+
+    def tooltip(self) -> str:
+        return "\n".join(e.label for e in self.entries) or self.title()
+
+    def beam_kev(self):
+        return max((e.spectrum.hv_kv for e in self.entries), default=None)
+
+    def edax_zs(self):
+        return sorted({z for e in self.entries for z in e.spectrum.z_identified})
+
+    def fwhm_at(self):
+        if not self.entries:
+            return None
+        sp = self.entries[0].spectrum
+        return lambda ekev: fwhm_ev(sp, ekev)
+
+    def details_nodes(self):
+        """The analyses whose spectra are shown (stored spectra only; derived ones have no analysis of their own)."""
+        shown = [e.spectrum for e in self.entries]
+        out = []
+        for p in self.ws.projects:
+            for _, _, a in p.iter_analyses():
+                if "spectrum" in a.__dict__ and any(a.spectrum is sp for sp in shown):  # cached: no file read
+                    out.append(a)
+        return out
+
+    def restyle(self):
+        self.plot.restyle()
+        self._fill_series()
+        self.redraw(keep_view=True)
+
+    def _export(self):
+        self.ws.export_figure(self)
+
+    def figure_request(self) -> FigureRequest | None:
+        vis = self.visible()
+        if not vis:
+            return None
+        lo, hi = self.plot.x_range()
+        lo, hi = max(lo, 0.0), hi
+        spectra = [e.spectrum for e in vis]
+        labels = [e.label for e in vis]
+        win = self.plot.window()
+        elements = self.ws.elements
+
+        def draw(fig, s):
+            from ...plot.spectrum import SpectrumPlotOptions, draw_spectra
+            from ...plot.style import DEFAULT
+            opts = SpectrumPlotOptions(
+                yscale="log" if self.plot.log_y else "linear", normalization=self.norm,
+                norm_window_kev=win if self.norm == "window" else None, emin_kev=lo, emax_kev=hi,
+                elements=list(elements.zs), show_markers=bool(s.get("markers", True)),
+                marker_lines="all" if elements.all_lines else "main", show_legend=bool(s.get("legend", True)),
+                legend_loc="auto", labels=labels, title=s.get("title", ""), stack_offset=0.0,
+                width_mm=s["width_mm"], height_mm=s["height_mm"])
+            return draw_spectra(fig, spectra, opts, s.get("style", DEFAULT))
+
+        folder = self.ws.default_dir(self.project)
+        stem = "spectra" if len(vis) > 1 else vis[0].label.replace(" / ", "__").replace(", ", "__")
+        return FigureRequest(
+            what=f"Spectra ({len(vis)})", suggested_name=stem, folder=folder, draw=draw, width_mm=160, height_mm=90,
+            options=[ExportOption("legend", "Legend", True, "Names of the spectra"),
+                     ExportOption("markers", "Line markers", True, "Lines of the marked elements")],
+            data_export=self.export_data)
+
+    def export_data(self, folder: Path) -> list[Path]:
+        from ...export.paths import safe_name
+        from ...export.spectrum import write_msa, write_spectrum_csv
+        from ...export.tables import write_roi_csv
+        folder.mkdir(parents=True, exist_ok=True)
+        files = []
+        for e in self.entries:
+            stem = safe_name(e.label.replace(" / ", "__").replace(", ", "__"))
+            proc = [e.spectrum.header["derived"]] if "derived" in e.spectrum.header else None
+            files.append(write_spectrum_csv(e.spectrum, folder / f"{stem}.csv", processing=proc))
+            files.append(write_msa(e.spectrum, folder / f"{stem}.msa"))
+        res = [r for _, cells in self.net_rows() for _, r, _ in cells if r is not None]
+        if res:
+            files.append(write_roi_csv(res, folder / "net_intensities.csv"))
+        return files
+
+    def export_data_dialog(self):
+        folder = self.ws.ask_dir(self.project)
+        if folder is None:
+            return
+        files = self.ws.guarded_write(lambda: self.export_data(folder), folder)
+        if files:
+            self.message.emit(f"wrote {len(files)} files → {folder}")

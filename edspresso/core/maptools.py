@@ -1,0 +1,215 @@
+"""Map exploration tools (GUI-independent): cube passes with progress and cancel, element windows from line energies,
+background-subtracted (net) maps, masked region spectra and line profiles across a map.
+
+Every product is defined by what it sums, and the definition travels with it (`Layer.note`, spectrum header
+"derived"). Raw counts are never smoothed, clipped or resampled; a net map can be negative where the background
+estimate exceeds the counts, and is shown as such.
+"""
+
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass, field
+from typing import Callable
+
+import numpy as np
+
+from ..io.mapline import MapData
+from ..io.model import Analysis
+from . import lines as xlines
+from .mapline import _derived
+from .spectrum import ROI, channel_mask, default_roi
+
+log = logging.getLogger("edspresso.core")
+
+Progress = Callable[[float], None] | None
+Cancel = Callable[[], bool] | None
+
+
+class Cancelled(Exception):
+    """A cube pass stopped because the user cancelled it."""
+
+
+def _blocks(m: MapData, r0: int = 0, r1: int | None = None, progress: Progress = None, cancelled: Cancel = None):
+    blocks = list(m.row_blocks(r0, r1))
+    for i, (a, b) in enumerate(blocks):
+        if cancelled is not None and cancelled():
+            raise Cancelled()
+        yield a, b
+        if progress is not None:
+            progress((i + 1) / len(blocks))
+
+
+def window_maps(m: MapData, windows: list[tuple[int, int]], progress: Progress = None,
+                cancelled: Cancel = None) -> list[np.ndarray]:
+    """Counts per pixel in inclusive channel windows, one pass over the cube (same sums as MapData.window_maps)."""
+    for s, e in windows:
+        if not (0 <= s <= e < m.n_channels):
+            raise ValueError(f"channel window {s}..{e} outside 0..{m.n_channels - 1}")
+    outs = [np.empty((m.n_lines, m.n_points), dtype=np.int64) for _ in windows]
+    for a, b in _blocks(m, progress=progress, cancelled=cancelled):
+        block = m.read_block(a, b)
+        for out, (s, e) in zip(outs, windows):
+            out[a:b] = block[:, :, s:e + 1].sum(axis=2, dtype=np.int64)
+    return outs
+
+
+def mask_sum(m: MapData, mask: np.ndarray, progress: Progress = None, cancelled: Cancel = None) -> np.ndarray:
+    """Summed pixel spectra of the pixels where mask is True (int64, n_channels); reads only the rows it needs."""
+    if mask.shape != (m.n_lines, m.n_points):
+        raise ValueError(f"mask {mask.shape} does not match the {m.n_lines} x {m.n_points} map")
+    rows = np.nonzero(mask.any(axis=1))[0]
+    total = np.zeros(m.n_channels, dtype=np.int64)
+    if rows.size == 0:
+        return total
+    cols = np.nonzero(mask.any(axis=0))[0]
+    r0, r1, c0, c1 = int(rows[0]), int(rows[-1]) + 1, int(cols[0]), int(cols[-1]) + 1
+    for a, b in _blocks(m, r0, r1, progress, cancelled):
+        block = m.read_block(a, b, c0, c1)
+        total += block[mask[a:b, c0:c1]].sum(axis=0, dtype=np.int64)
+    return total
+
+
+def mask_spectrum(an: Analysis, mask: np.ndarray, what: str, counts: np.ndarray | None = None):
+    """Spectrum of a masked part of a map (a lasso, a polygon, a phase). Live time nominal: pixels x dwell x frames."""
+    m = an.map_data
+    n_px = int(mask.sum())
+    if counts is None:
+        counts = mask_sum(m, mask)
+    lt = n_px * m.dwell_us * 1e-6 * m.n_frames
+    label = f"{an.label}, {what} ({n_px} px)"
+    log.info("map spectrum %s: %s, %d px, %d counts, nominal live time %.6g s", an.h5path, what, n_px,
+             int(counts.sum()), lt)
+    return _derived(an, counts, m.energy_kev, lt, label, f"{m.source} summed over a {n_px}-pixel mask ({what})",
+                    f"sum of SPD pixel spectra over a {n_px}-pixel mask ({what}); live time nominal = {n_px} px x "
+                    f"{m.dwell_us:g} us x {m.n_frames} frames")
+
+
+# ------------------------------------------------------------------------------------------------ element windows
+@dataclass
+class Layer:
+    """One map layer the explorer can show. `values` stays None until computed (cube pass)."""
+
+    key: str  # unique: 'stored:Si K', 'win:Fe Kα', 'net:Fe Kα', 'band:4.510-4.620', 'total', 'electron', 'phases'
+    title: str  # short, shown on the tile
+    kind: str  # stored | window | net | band | total | electron | phases
+    unit: str
+    note: str  # what was summed, in words: the record
+    z: int | None = None
+    windows: list[tuple[int, int]] = field(default_factory=list)  # channel windows read from the cube
+    values: np.ndarray | None = None
+
+
+def channels_of(spec_energy_kev: np.ndarray, lo_kev: float, hi_kev: float, n_cube: int) -> tuple[int, int] | None:
+    """Inclusive cube channels whose energies lie in [lo, hi]; None if none of them is inside the cube."""
+    idx = np.nonzero((spec_energy_kev >= lo_kev - 1e-9) & (spec_energy_kev <= hi_kev + 1e-9))[0]
+    idx = idx[idx < n_cube]
+    return (int(idx[0]), int(idx[-1])) if idx.size else None
+
+
+def element_roi(an: Analysis, line: xlines.Line, avoid_z) -> ROI:
+    """ROI of a line for a map: line ± 1 FWHM with automatic background windows (core.spectrum.default_roi) on the
+    map's own sum spectrum, restricted to the channels the pixel spectra hold."""
+    return default_roi(an.spectrum, line, avoid_z=avoid_z)
+
+
+def window_layer(an: Analysis, line: xlines.Line, avoid_z) -> Layer:
+    m = an.map_data
+    roi = element_roi(an, line, avoid_z)
+    ch = channels_of(m.energy_kev, roi.lo_kev, roi.hi_kev, m.n_channels)
+    if ch is None:
+        raise ValueError(f"{line.name} ({line.energy_kev:.3f} keV) lies above the per-pixel spectra "
+                         f"(they stop at {m.energy_kev[-1]:.2f} keV)")
+    return Layer(f"win:{line.name}", line.name, "window", "counts",
+                 f"counts per pixel in channels {ch[0]}–{ch[1]} ({m.energy_kev[ch[0]]:.3f}–{m.energy_kev[ch[1]]:.3f} "
+                 f"keV): {line.name} ± 1 FWHM, recomputed from the spectrum cube; background included",
+                 z=line.z, windows=[ch])
+
+
+def band_layer(m: MapData, lo_kev: float, hi_kev: float) -> Layer:
+    ch = channels_of(m.energy_kev, lo_kev, hi_kev, m.n_channels)
+    if ch is None:
+        raise ValueError(f"{lo_kev:.3f}–{hi_kev:.3f} keV holds no channel of the per-pixel spectra "
+                         f"(0–{m.energy_kev[-1]:.2f} keV)")
+    e0, e1 = m.energy_kev[ch[0]], m.energy_kev[ch[1]]
+    return Layer(f"band:{e0:.3f}-{e1:.3f}", f"{e0:.2f}–{e1:.2f} keV", "band", "counts",
+                 f"counts per pixel in channels {ch[0]}–{ch[1]} ({e0:.3f}–{e1:.3f} keV), recomputed from the cube; "
+                 f"background included", windows=[ch])
+
+
+def net_layer(an: Analysis, line: xlines.Line, avoid_z) -> Layer:
+    """Background-subtracted map of a line: per pixel, the same model as core.spectrum.integrate_roi (straight line
+    through the per-channel means of two side windows, or a constant from one). Windows: ROI first, then sides."""
+    m = an.map_data
+    roi = element_roi(an, line, avoid_z)
+    ch = channels_of(m.energy_kev, roi.lo_kev, roi.hi_kev, m.n_channels)
+    if ch is None:
+        raise ValueError(f"{line.name} lies above the per-pixel spectra (they stop at {m.energy_kev[-1]:.2f} keV)")
+    sides = [channels_of(m.energy_kev, *w, m.n_channels) if w is not None else None
+             for w in (roi.bg_left_kev, roi.bg_right_kev)]
+    windows = [ch] + [s for s in sides if s is not None]
+    bg = " and ".join(f"{side} channels {s[0]}–{s[1]}" for side, s in zip(("left", "right"), sides) if s is not None)
+    model = {3: "linear between two side windows", 2: "constant from one side window", 1: "none (no line-free window)"}
+    return Layer(f"net:{line.name}", f"{line.name} net", "net", "net counts",
+                 f"{line.name}: counts in channels {ch[0]}–{ch[1]} minus a background per pixel ({model[len(windows)]}"
+                 f"{': ' + bg if bg else ''}; integrate_roi model). Single pixels hold few counts: values scatter "
+                 f"around zero off the phase and can be negative; nothing is clipped", z=line.z, windows=windows)
+
+
+def net_from_windows(energy_kev: np.ndarray, windows: list[tuple[int, int]], sums: list[np.ndarray]) -> np.ndarray:
+    """Per-pixel net = gross - background from the window sums of `net_layer` (float64, may be negative)."""
+    gross = sums[0].astype(np.float64)
+    (s, e) = windows[0]
+    if len(windows) == 1:
+        return gross
+    e_roi = energy_kev[s:e + 1]
+    if len(windows) == 2:
+        (a, b) = windows[1]
+        return gross - (e - s + 1) * sums[1] / (b - a + 1)
+    (la, lb), (ra, rb) = windows[1], windows[2]
+    nl, nr = lb - la + 1, rb - ra + 1
+    el, er = float(energy_kev[la:lb + 1].mean()), float(energy_kev[ra:rb + 1].mean())
+    t = (e_roi - el) / (er - el)
+    return gross - float(np.sum(1 - t)) / nl * sums[1] - float(np.sum(t)) / nr * sums[2]
+
+
+def compute_layers(m: MapData, layers: list[Layer], progress: Progress = None, cancelled: Cancel = None) -> None:
+    """Fill `values` of window, band and net layers in ONE pass over the cube."""
+    todo = [ly for ly in layers if ly.values is None and ly.windows]
+    if not todo:
+        return
+    wins = sorted({w for ly in todo for w in ly.windows})
+    sums = dict(zip(wins, window_maps(m, wins, progress, cancelled)))
+    for ly in todo:
+        if ly.kind == "net":
+            ly.values = net_from_windows(m.energy_kev, ly.windows, [sums[w] for w in ly.windows])
+        else:
+            ly.values = sums[ly.windows[0]]
+    log.info("computed %d map layer(s) from the cube in one pass: %s", len(todo), ", ".join(ly.title for ly in todo))
+
+
+# ------------------------------------------------------------------------------------------------ line profiles
+def line_profile(values: np.ndarray, p0: tuple[float, float], p1: tuple[float, float], width_px: int = 1):
+    """Profile of a 2-D array along p0 -> p1 (x = column, y = row, in pixel units, pixel centres at integers + 0.5).
+
+    One sample per pixel step along the line; each sample SUMS the nearest pixels at perpendicular offsets
+    -(w-1)/2 .. (w-1)/2 (no interpolation, nothing resampled). Returns (distance_px, sums, n_pixels per sample).
+    """
+    (x0, y0), (x1, y1) = p0, p1
+    length = float(np.hypot(x1 - x0, y1 - y0))
+    n = max(2, int(np.floor(length)) + 1)
+    t = np.linspace(0.0, 1.0, n)
+    xs, ys = x0 + t * (x1 - x0), y0 + t * (y1 - y0)
+    ux, uy = ((x1 - x0) / length, (y1 - y0) / length) if length > 0 else (1.0, 0.0)
+    nx, ny = -uy, ux
+    offs = np.arange(width_px) - (width_px - 1) / 2.0
+    rows, cols = values.shape
+    sums = np.zeros(n, dtype=np.float64)
+    count = np.zeros(n, dtype=np.int64)
+    for k in offs:
+        c = np.floor(xs + k * nx).astype(int)
+        r = np.floor(ys + k * ny).astype(int)
+        ok = (r >= 0) & (r < rows) & (c >= 0) & (c < cols)
+        sums[ok] += values[r[ok], c[ok]]
+        count[ok] += 1
+    return t * length, sums, count

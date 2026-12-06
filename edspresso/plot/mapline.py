@@ -339,3 +339,45 @@ def draw_line_view(fig: Figure, ln: LineData, image: FovImage | None, labels: li
         axes[-1].set_xlabel(f"distance along the line (µm); profiles in {unit}", fontsize="small")
     rec["axes"] = {"image": ax_img, "spectrum": ax_sp, "profiles": axes}
     return rec
+
+
+# ------------------------------------------------------------------ profiles (line view export)
+@dataclass
+class ProfileSeries:
+    label: str
+    values: np.ndarray  # one value per point
+    color: str = "black"
+    note: str = ""  # what was summed: the record
+    sigma: np.ndarray | None = None  # 1 sigma per point (drawn as a band), e.g. for ratios
+
+
+def draw_profiles(fig: Figure, distance_um: np.ndarray, series: list[ProfileSeries], ylabel: str, stacked: bool,
+                  style: Style = DEFAULT, title: str = "", point: int | None = None) -> dict:
+    """Profiles along a line: overlaid on one axis, or stacked one per row sharing the distance axis."""
+    x = np.asarray(distance_um, dtype=np.float64)
+    record = {"figure": "profiles", "x": "distance along the line (µm)", "y": ylabel, "stacked": stacked,
+              "series": [{"label": s.label, "note": s.note} for s in series], "style_files": style.files}
+    with mpl.rc_context(style.rc):
+        n = len(series) if stacked else 1
+        axes = fig.subplots(max(1, n), 1, sharex=True, squeeze=False)[:, 0]
+        for i, s in enumerate(series):
+            ax = axes[i] if stacked else axes[0]
+            ax.plot(x, s.values, "-o", ms=2.0, lw=1.0, color=s.color, label=s.label)
+            if s.sigma is not None:
+                ax.fill_between(x, s.values - s.sigma, s.values + s.sigma, color=s.color, alpha=0.2, lw=0)
+            if stacked:
+                ax.set_ylabel(s.label, rotation=0, ha="right", va="center", color=s.color)
+            ax.margins(x=0.01)
+            if point is not None and 0 <= point < x.size:
+                ax.axvline(x[point], color="0.5", lw=0.6, ls=":")
+        if not stacked:
+            axes[0].set_ylabel(ylabel)
+            if len(series) > 1:
+                axes[0].legend(loc="best")
+        else:
+            fig.supylabel(ylabel)
+        axes[-1].set_xlabel("Distance along the line (µm)")
+        if title:
+            fig.suptitle(title)
+        fig.set_layout_engine("constrained")
+    return record

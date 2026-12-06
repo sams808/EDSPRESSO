@@ -19,10 +19,10 @@ dependencies = [
     "tifffile>=2023.7",
     "openpyxl>=3.1",
     "xraylib>=4.1",
+    "pyqtgraph>=0.13.7",  # interactive views (spectra, maps, images); exports stay matplotlib
 ]
 
 [project.optional-dependencies]
-fast = ["pyqtgraph>=0.13"]
 test = ["pytest>=7"]
 build = ["pyinstaller>=6.11"]  # frozen apps: packaging/ (pins in packaging/constraints.txt)
 

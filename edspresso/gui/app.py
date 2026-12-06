@@ -103,8 +103,9 @@ def create_app(argv: list[str] | None = None) -> QApplication:
 
 def shutdown_app(app: QApplication, *windows) -> None:
     """Close the windows and destroy the QApplication in a fixed order. Left to interpreter teardown, PySide6 >= 6.12
-    can segfault at exit (module globals and the application die in an arbitrary order). EDSPRESSO runs no worker
-    threads, so nothing has to be waited for."""
+    can segfault at exit (module globals and the application die in an arbitrary order). Background computations
+    (gui/jobs.py) are plain Python threads with no Qt objects; the main window cancels and joins them in closeEvent,
+    before anything here runs."""
     import shiboken6
     for w in windows:
         if w is not None and shiboken6.isValid(w):

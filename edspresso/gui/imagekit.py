@@ -1,0 +1,508 @@
+"""Image tiles for the field and map views (pyqtgraph, on screen only).
+
+TileCanvas shows one or more images side by side in micrometres (non-square pixels at their true aspect, nothing
+resampled), all tiles zooming and panning together. Mouse, by tool:
+    pick   click = pick a pixel; drag = pan
+    box    drag = rectangle selection
+    lasso  drag = free-hand selection
+    line   drag = a line (profile)
+    any    wheel = zoom (Ctrl+wheel when the grid scrolls), Ctrl/middle drag = pan, double-click = whole image,
+           right-click = menu
+Tiles never shrink below MIN_TILE_PX: with many layers the grid scrolls instead.
+Display levels and colour maps are display-only; the values under the cursor are always the stored ones.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+import numpy as np
+import pyqtgraph as pg
+from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QFont, QPainter, QPainterPath
+from PySide6.QtWidgets import QFrame, QGraphicsPathItem, QGraphicsRectItem, QScrollArea, QVBoxLayout, QWidget
+
+from . import theme
+from .plotkit import pen
+
+AUTO_PCT = (0.5, 99.5)  # automatic display levels: percentiles of the finite values (display only)
+MIN_TILE_PX = 150  # smallest tile width on screen; below it the grid scrolls
+TITLE_PX = 22  # tile title row
+GAP_PX = 6
+MARGIN_PX = 4
+
+
+def choose_columns(n: int, aspect: float, width_px: float, height_px: float) -> tuple[int, int]:
+    """Columns that make the tiles largest in the space; (columns, minimum canvas height px, 0 = fit)."""
+    if n <= 1:
+        return 1, 0
+    best_c, best = 1, -1.0
+    for c in range(1, n + 1):
+        rows = -(-n // c)
+        w = (width_px - 2 * MARGIN_PX - GAP_PX * (c - 1)) / c
+        h = (height_px - 2 * MARGIN_PX - rows * (TITLE_PX + GAP_PX)) / rows
+        size = min(w, h / max(aspect, 1e-6))
+        if size > best:
+            best_c, best = c, size
+    if best >= MIN_TILE_PX:
+        return best_c, 0
+    c = max(1, int((width_px - 2 * MARGIN_PX + GAP_PX) // (MIN_TILE_PX + GAP_PX)))
+    rows = -(-n // c)
+    w = (width_px - 2 * MARGIN_PX - GAP_PX * (c - 1)) / c
+    return c, int(rows * (w * aspect + TITLE_PX + GAP_PX) + 2 * MARGIN_PX)
+
+
+def auto_levels(values: np.ndarray, pct=AUTO_PCT) -> tuple[float, float]:
+    v = np.asarray(values, dtype=np.float64)
+    v = v[np.isfinite(v)]
+    if v.size == 0:
+        return 0.0, 1.0
+    lo, hi = (float(x) for x in np.percentile(v, pct))
+    if hi <= lo:
+        lo, hi = float(v.min()), float(v.max())
+    if hi <= lo:
+        hi = lo + 1.0
+    return lo, hi
+
+
+def minmax_levels(values: np.ndarray) -> tuple[float, float]:
+    v = np.asarray(values, dtype=np.float64)
+    v = v[np.isfinite(v)]
+    if v.size == 0:
+        return 0.0, 1.0
+    lo, hi = float(v.min()), float(v.max())
+    return (lo, hi) if hi > lo else (lo, lo + 1.0)
+
+
+def colormap(name: str, color: str | None = None) -> pg.ColorMap:
+    """'element' = black to the element's colour; 'gray'; or a matplotlib colour map name."""
+    if name == "element" and color:
+        return pg.ColorMap([0.0, 1.0], [QColor(theme.IMAGE_BG), QColor(color)])
+    if name in ("gray", "grey"):
+        return pg.ColorMap([0.0, 1.0], [QColor(theme.IMAGE_BG), QColor(theme.IMAGE_INK)])
+    return pg.colormap.getFromMatplotlib(name)
+
+
+@dataclass
+class TileSpec:
+    key: str
+    title: str
+    width_um: float
+    height_um: float
+    values: np.ndarray | None = None  # 2-D (stored values) or (rows, cols, 3) RGB 0..1; None = still computing
+    cmap: pg.ColorMap | None = None
+    levels: tuple[float, float] | None = None
+    title_color: str | None = None
+    tooltip: str = ""
+    underlay: np.ndarray | None = None  # grey image drawn beneath (overlay mode)
+    underlay_levels: tuple[float, float] | None = None
+    opacity: float = 1.0
+    pending_text: str = ""
+
+
+@dataclass
+class _Tile:
+    spec: TileSpec
+    label: pg.LabelItem
+    box: "ImageBox"
+    image: pg.ImageItem
+    under: pg.ImageItem | None = None
+    overlays: list = field(default_factory=list)
+    cursor: pg.ScatterPlotItem | None = None
+    pending: pg.TextItem | None = None
+
+
+class ImageBox(pg.ViewBox):
+    def __init__(self, canvas: "TileCanvas", key: str):
+        super().__init__(enableMenu=False, lockAspect=True, invertY=True)
+        self.canvas = canvas
+        self.key = key
+        self._rubber = None
+        self._path: list[QPointF] = []
+
+    def mouseClickEvent(self, ev):
+        p = self.mapSceneToView(ev.scenePos())
+        if ev.button() == Qt.MouseButton.LeftButton:
+            ev.accept()
+            if ev.double():
+                self.canvas.view_all()
+            else:
+                self.canvas.clicked.emit(self.key, float(p.x()), float(p.y()),
+                                         bool(ev.modifiers() & Qt.KeyboardModifier.ControlModifier))
+        elif ev.button() == Qt.MouseButton.RightButton:
+            ev.accept()
+            self.canvas.context_requested.emit(self.key, ev.screenPos().toPoint(), float(p.x()), float(p.y()))
+        else:
+            super().mouseClickEvent(ev)
+
+    def wheelEvent(self, ev, axis=None):
+        if self.canvas.scrolling and not (ev.modifiers() & Qt.KeyboardModifier.ControlModifier):
+            ev.ignore()  # the grid scrolls; Ctrl+wheel zooms
+            return
+        super().wheelEvent(ev, axis)
+
+    def mouseDragEvent(self, ev, axis=None):
+        tool = self.canvas.tool
+        if (ev.button() != Qt.MouseButton.LeftButton or (ev.modifiers() & Qt.KeyboardModifier.ControlModifier)
+                or tool == "pick"):
+            super().mouseDragEvent(ev, axis)
+            return
+        ev.accept()
+        p0 = self.mapSceneToView(ev.buttonDownScenePos())
+        p1 = self.mapSceneToView(ev.scenePos())
+        t = theme.tokens()
+        if ev.isStart():
+            self._path = [p0]
+            if tool == "box":
+                self._rubber = QGraphicsRectItem()
+            else:
+                self._rubber = QGraphicsPathItem()
+            self._rubber.setPen(pen(t.action, 1.5, "dash"))
+            self._rubber.setZValue(50)
+            self.addItem(self._rubber, ignoreBounds=True)
+        if self._rubber is not None:
+            if tool == "box":
+                self._rubber.setRect(QRectF(p0, p1).normalized())
+            elif tool == "line":
+                path = QPainterPath(p0)
+                path.lineTo(p1)
+                self._rubber.setPath(path)
+            else:
+                self._path.append(p1)
+                path = QPainterPath(self._path[0])
+                for q in self._path[1:]:
+                    path.lineTo(q)
+                self._rubber.setPath(path)
+        if ev.isFinish():
+            if self._rubber is not None:
+                self.removeItem(self._rubber)
+                self._rubber = None
+            if tool == "box":
+                self.canvas.box_selected.emit(self.key, float(p0.x()), float(p0.y()), float(p1.x()), float(p1.y()))
+            elif tool == "line":
+                self.canvas.line_drawn.emit(self.key, float(p0.x()), float(p0.y()), float(p1.x()), float(p1.y()))
+            elif len(self._path) >= 3:
+                pts = np.array([(q.x(), q.y()) for q in self._path], dtype=np.float64)
+                self.canvas.lasso_drawn.emit(self.key, pts)
+            self._path = []
+
+
+class TileCanvas(QWidget):
+    hovered = Signal(str, float, float)  # tile key, x um, y um ('' when outside)
+    clicked = Signal(str, float, float, bool)  # tile, x, y, ctrl
+    context_requested = Signal(str, object, float, float)
+    box_selected = Signal(str, float, float, float, float)
+    lasso_drawn = Signal(str, object)
+    line_drawn = Signal(str, float, float, float, float)
+    levels_changed = Signal(str, float, float)  # the colour bar of a single tile was dragged
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.tool = "pick"
+        self.gw = pg.GraphicsLayoutWidget()
+        self.gw.ci.setContentsMargins(MARGIN_PX, MARGIN_PX, MARGIN_PX, MARGIN_PX)
+        self.gw.ci.setSpacing(GAP_PX)
+        self.scroll = QScrollArea()
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.scroll.setWidget(self.gw)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.addWidget(self.scroll)
+        self.scrolling = False
+        self._specs: list[TileSpec] = []
+        self._columns_req = 0
+        self._colorbar_req = False
+        self._grid = (1, 0)
+        self._relayout = QTimer(self)
+        self._relayout.setSingleShot(True)
+        self._relayout.setInterval(120)
+        self._relayout.timeout.connect(self._maybe_relayout)
+        self.tiles: dict[str, _Tile] = {}
+        self._order: list[str] = []
+        self.colorbar: pg.ColorBarItem | None = None
+        self._selection: tuple | None = None  # ("box", x0, y0, x1, y1) | ("poly", pts) | ("line", x0, y0, x1, y1)
+        self._extra: list[tuple] = []  # overlay shapes of the field view: (kind, coords, color, label)
+        self.gw.scene().sigMouseMoved.connect(self._moved)
+        self.restyle()
+
+    # ------------------------------------------------------------------ building
+    def _target_range(self):
+        """The zoomed part of the data, or None when the whole image is in view (then a rebuild shows it all)."""
+        if not self._order or self._order[0] not in self.tiles:
+            return None
+        s = self.tiles[self._order[0]].spec
+        (x0, x1), (y0, y1) = self.tiles[self._order[0]].box.viewRange()
+        if x0 <= 0 and y0 <= 0 and x1 >= s.width_um and y1 >= s.height_um:
+            return None
+        cx = (max(0.0, x0), min(s.width_um, x1))
+        cy = (max(0.0, y0), min(s.height_um, y1))
+        if cx[1] <= cx[0] or cy[1] <= cy[0]:
+            return None
+        return (s.width_um, s.height_um), cx, cy
+
+    def _layout_for(self, n: int, aspect: float, columns: int) -> tuple[int, int]:
+        if columns:
+            return columns, 0
+        vp = self.scroll.viewport()
+        w, h = vp.width(), vp.height()
+        if w < 50 or h < 50:  # not laid out yet: a sensible guess, fixed on the first resize
+            w, h = 900, 600
+        return choose_columns(n, aspect, w, h)
+
+    def resizeEvent(self, ev):
+        super().resizeEvent(ev)
+        self._relayout.start()
+
+    def _maybe_relayout(self):
+        if len(self._specs) <= 1 or self._columns_req:
+            return
+        s = self._specs[0]
+        grid = self._layout_for(len(self._specs), s.height_um / max(s.width_um, 1e-12), 0)
+        if grid[0] != self._grid[0] or abs(grid[1] - self._grid[1]) > 4:
+            self.set_tiles(self._specs, 0, self._colorbar_req, keep_view=True)
+
+    def set_tiles(self, specs: list[TileSpec], columns: int = 0, colorbar: bool = False, keep_view: bool = True):
+        target = self._target_range() if keep_view else None
+        self._specs, self._columns_req, self._colorbar_req = list(specs), columns, colorbar
+        self.gw.ci.clear()
+        self.tiles = {}
+        self._order = []
+        self.colorbar = None
+        n = len(specs)
+        if n == 0:
+            self.gw.setMinimumHeight(0)
+            self.scrolling = False
+            return
+        aspect = specs[0].height_um / max(specs[0].width_um, 1e-12)
+        self._grid = self._layout_for(n, aspect, columns)
+        cols, min_h = self._grid
+        self.scrolling = min_h > 0
+        self.gw.setMinimumHeight(min_h)
+        first = None
+        font = QFont()
+        font.setBold(True)
+        for i, s in enumerate(specs):
+            r, c = divmod(i, cols)
+            label = self.gw.addLabel(s.title, row=2 * r, col=c, size="9pt", bold=True,
+                                     color=QColor(s.title_color or theme.tokens().ink))
+            box = ImageBox(self, s.key)
+            self.gw.addItem(box, row=2 * r + 1, col=c)
+            img = pg.ImageItem(axisOrder="row-major")
+            under = None
+            if s.underlay is not None:
+                under = pg.ImageItem(axisOrder="row-major")
+                under.setImage(s.underlay, levels=s.underlay_levels or auto_levels(s.underlay),
+                               lut=colormap("gray").getLookupTable(nPts=256))
+                under.setRect(QRectF(0, 0, s.width_um, s.height_um))
+                box.addItem(under)
+                img.setCompositionMode(QPainter.CompositionMode.CompositionMode_Plus)
+            box.addItem(img)
+            tile = _Tile(s, label, box, img, under)
+            self.tiles[s.key] = tile
+            self._order.append(s.key)
+            self._fill(tile)
+            if first is None:
+                first = box
+            else:
+                box.setXLink(first)
+                box.setYLink(first)
+        if colorbar and n == 1:
+            t = self.tiles[self._order[0]]
+            if t.spec.cmap is not None and t.spec.values is not None and t.spec.values.ndim == 2:
+                self.colorbar = pg.ColorBarItem(values=t.spec.levels or auto_levels(t.spec.values),
+                                                colorMap=t.spec.cmap, interactive=True, width=14)
+                self.colorbar.setImageItem(t.image)
+                self.gw.addItem(self.colorbar, row=1, col=1)
+                self.colorbar.sigLevelsChangeFinished.connect(self._bar_moved)
+                self._style_colorbar()
+        s0 = self.tiles[self._order[0]].spec
+        if target is not None and target[0] == (s0.width_um, s0.height_um):
+            first.setRange(xRange=target[1], yRange=target[2], padding=0)
+        else:
+            self.view_all()
+        self._draw_selection()
+        self._draw_extra()
+
+    def _fill(self, tile: _Tile):
+        s = tile.spec
+        if tile.pending is not None:
+            tile.box.removeItem(tile.pending)
+            tile.pending = None
+        if s.values is None:
+            tile.image.clear()
+            tile.pending = pg.TextItem(s.pending_text or "computing…", color=QColor(theme.tokens().muted),
+                                       anchor=(0.5, 0.5))
+            tile.pending.setPos(s.width_um / 2, s.height_um / 2)
+            tile.box.addItem(tile.pending, ignoreBounds=True)
+            tile.box.setRange(xRange=(0, s.width_um), yRange=(0, s.height_um), padding=0)
+            return
+        if s.values.ndim == 3:
+            tile.image.setImage(np.clip(s.values, 0, 1), levels=(0, 1))
+        else:
+            lv = s.levels or auto_levels(s.values)
+            lut = s.cmap.getLookupTable(nPts=256) if s.cmap is not None else None
+            tile.image.setImage(np.asarray(s.values, dtype=np.float64), levels=lv, lut=lut)
+        tile.image.setRect(QRectF(0, 0, s.width_um, s.height_um))
+        tile.image.setOpacity(s.opacity)
+        tile.label.setToolTip(s.tooltip) if hasattr(tile.label, "setToolTip") else None
+
+    def update_tile(self, spec: TileSpec):
+        """Replace one tile's image (e.g. when its computation finished) without rebuilding the grid."""
+        tile = self.tiles.get(spec.key)
+        if tile is None:
+            return
+        tile.spec = spec
+        tile.label.setText(spec.title, color=QColor(spec.title_color or theme.tokens().ink), size="9pt", bold=True)
+        self._fill(tile)
+        if self.colorbar is not None and spec.values is not None and spec.values.ndim == 2:
+            self.colorbar.setLevels(spec.levels or auto_levels(spec.values))
+
+    def set_levels(self, key: str, lo: float, hi: float):
+        tile = self.tiles.get(key)
+        if tile is not None and tile.spec.values is not None and tile.spec.values.ndim == 2:
+            tile.spec.levels = (lo, hi)
+            tile.image.setLevels((lo, hi))
+            if self.colorbar is not None:
+                self.colorbar.setLevels((lo, hi))
+
+    def _bar_moved(self, bar):
+        lo, hi = bar.levels()
+        key = self._order[0]
+        self.tiles[key].spec.levels = (float(lo), float(hi))
+        self.levels_changed.emit(key, float(lo), float(hi))
+
+    def view_all(self):
+        if not self._order:
+            return
+        s = self.tiles[self._order[0]].spec
+        self.tiles[self._order[0]].box.setRange(xRange=(0, s.width_um), yRange=(0, s.height_um), padding=0)
+
+    def view_range(self):
+        if not self._order:
+            return None
+        return self.tiles[self._order[0]].box.viewRange()
+
+    # ------------------------------------------------------------------ overlays
+    def set_selection(self, sel: tuple | None):
+        self._selection = sel
+        self._draw_selection()
+
+    def _draw_selection(self):
+        t = theme.tokens()
+        for tile in self.tiles.values():
+            for it in tile.overlays:
+                if getattr(it, "_selection", False):
+                    tile.box.removeItem(it)
+            tile.overlays = [it for it in tile.overlays if not getattr(it, "_selection", False)]
+            if self._selection is None:
+                continue
+            kind = self._selection[0]
+            if kind == "box":
+                x0, y0, x1, y1 = self._selection[1:]
+                it = QGraphicsRectItem(QRectF(QPointF(x0, y0), QPointF(x1, y1)).normalized())
+            else:
+                pts = self._selection[1] if kind == "poly" else np.array([self._selection[1:3], self._selection[3:5]])
+                path = QPainterPath(QPointF(*pts[0]))
+                for x, y in pts[1:]:
+                    path.lineTo(QPointF(x, y))
+                if kind == "poly":
+                    path.closeSubpath()
+                it = QGraphicsPathItem(path)
+            it.setPen(pen(t.action, 1.6))
+            it._selection = True
+            it.setZValue(40)
+            tile.box.addItem(it, ignoreBounds=True)
+            tile.overlays.append(it)
+
+    def set_shapes(self, shapes: list[tuple]):
+        """Field-view outlines: (kind 'area'|'spot'|'line', (x, y, w, h) um, colour, label, highlighted)."""
+        self._extra = list(shapes)
+        self._draw_extra()
+
+    def _draw_extra(self):
+        for tile in self.tiles.values():
+            for it in tile.overlays:
+                if getattr(it, "_extra", False):
+                    tile.box.removeItem(it)
+            tile.overlays = [it for it in tile.overlays if not getattr(it, "_extra", False)]
+            for kind, (x, y, w, h), color, label, hi in self._extra:
+                p = pen(color, 2.4 if hi else 1.4)
+                items = []
+                if kind == "area":
+                    it = QGraphicsRectItem(QRectF(x, y, w, h))
+                    it.setPen(p)
+                    items.append(it)
+                elif kind == "line":
+                    path = QPainterPath(QPointF(x, y))
+                    path.lineTo(QPointF(x + w, y + h))
+                    it = QGraphicsPathItem(path)
+                    it.setPen(p)
+                    items.append(it)
+                else:
+                    sc = pg.ScatterPlotItem([x], [y], symbol="+", size=16 if hi else 12, pen=p, brush=None)
+                    items.append(sc)
+                if label:
+                    txt = pg.TextItem(label, color=QColor(color), anchor=(0, 1))
+                    f = QFont()
+                    f.setPointSizeF(8)
+                    f.setBold(hi)
+                    txt.setFont(f)
+                    txt.setPos(x, y)
+                    items.append(txt)
+                for it in items:
+                    it._extra = True
+                    it.setZValue(30)
+                    tile.box.addItem(it, ignoreBounds=True)
+                    tile.overlays.append(it)
+
+    def set_cursor(self, x: float | None, y: float | None):
+        """A small cross at the same place on every tile (compare layers pixel by pixel)."""
+        t = theme.tokens()
+        for tile in self.tiles.values():
+            if x is None:
+                if tile.cursor is not None:
+                    tile.cursor.hide()
+                continue
+            if tile.cursor is None:
+                tile.cursor = pg.ScatterPlotItem(size=11, symbol="+", pen=pen(t.action, 1.4), brush=None)
+                tile.cursor.setZValue(60)
+                tile.box.addItem(tile.cursor, ignoreBounds=True)
+            tile.cursor.setData([x], [y])
+            tile.cursor.show()
+
+    # ------------------------------------------------------------------ mouse
+    def _moved(self, pos):
+        for key, tile in self.tiles.items():
+            if tile.box.sceneBoundingRect().contains(pos):
+                p = tile.box.mapSceneToView(pos)
+                self.hovered.emit(key, float(p.x()), float(p.y()))
+                return
+        self.hovered.emit("", float("nan"), float("nan"))
+
+    def leaveEvent(self, ev):
+        self.hovered.emit("", float("nan"), float("nan"))
+        super().leaveEvent(ev)
+
+    # ------------------------------------------------------------------ theme
+    def restyle(self):
+        t = theme.tokens()
+        self.gw.setBackground(t.paper)
+        for tile in self.tiles.values():
+            tile.label.setText(tile.spec.title, color=QColor(tile.spec.title_color or t.ink), size="9pt", bold=True)
+        self._style_colorbar()
+        self._draw_selection()
+        self._draw_extra()
+
+    def _style_colorbar(self):
+        if self.colorbar is None:
+            return
+        t = theme.tokens()
+        ax = self.colorbar.getAxis("right") if hasattr(self.colorbar, "getAxis") else None
+        if ax is not None:
+            ax.setPen(pen(t.edge))
+            ax.setTextPen(pen(t.ink))
+
+    def grab_image(self):
+        return self.gw.grab()

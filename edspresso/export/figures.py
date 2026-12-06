@@ -1,4 +1,4 @@
-"""Figure files: PDF + SVG (text kept as text) + PNG at the style's savefig.dpi (600), plus a JSON sidecar."""
+"""Figure files: PDF + SVG (text kept as text) + PNG / TIFF at the style's savefig.dpi (600), plus a JSON sidecar."""
 
 from __future__ import annotations
 
@@ -25,7 +25,9 @@ def save_figure(fig: Figure, base: Path, record: dict, style: Style = DEFAULT,
     with mpl.rc_context(style.rc):
         for ext in formats:
             p = base.with_suffix(f".{ext}")
-            fig.savefig(p, dpi=style.rc.get("savefig.dpi", 600) if ext == "png" else None)
+            raster = ext in ("png", "tif", "tiff")
+            kw = {"pil_kwargs": {"compression": "tiff_lzw"}} if ext in ("tif", "tiff") else {}
+            fig.savefig(p, dpi=style.rc.get("savefig.dpi", 600) if raster else None, facecolor="white", **kw)
             out.append(p)
     side = base.with_suffix(".json")
     side.write_text(json.dumps(jsonable({**provenance(), **record,
