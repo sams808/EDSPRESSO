@@ -37,7 +37,6 @@ def main(path: Path, out: Path, scheme: str = "light") -> int:
     out.mkdir(parents=True, exist_ok=True)
     app = QApplication.instance() or QApplication(sys.argv)
     theme.apply(app, scheme)
-    app._edspresso_themed = True
     win = MainWindow()
     win.resize(1500, 940)
     win.show()

@@ -50,6 +50,11 @@ DARK = Tokens("dark", paper="#0F1626", card="#172033", alt="#1F2A42", ink="#E7ED
 TONE_GLYPH = {"error": "✗", "warning": "!", "info": "·"}
 
 _current: Tokens = LIGHT
+_applied = False  # module state, never a Python attribute on the QApplication wrapper (see apply)
+
+
+def applied() -> bool:
+    return _applied
 
 
 def tokens() -> Tokens:
@@ -124,9 +129,10 @@ QToolBar#main_toolbar {{ spacing: 6px; border: 0; }}
 
 def apply(app: QApplication, scheme: str = "system", text_size: str = "normal") -> Tokens:
     """Style the whole application. Returns the tokens in use."""
-    global _current
+    global _current, _applied
     t = resolve(scheme)
     _current = t
+    _applied = True
     app.setStyle("Fusion")
     try:  # title bars and native dialogs follow (Qt >= 6.8)
         app.styleHints().setColorScheme(

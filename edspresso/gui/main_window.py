@@ -94,9 +94,8 @@ class MainWindow(QMainWindow):
         self.setAcceptDrops(True)
         app = QApplication.instance()
         self._settings = settings()
-        if not getattr(app, "_edspresso_themed", False):
+        if not theme.applied():
             theme.apply(app, self._settings.value("scheme", "system"), self._settings.value("text_size", "normal"))
-            app._edspresso_themed = True
         install_no_wheel(app)
 
         self.tree = QTreeWidget()
@@ -227,6 +226,24 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(EMPTY_HINT, 8000)
 
     # ---------------------------------------------------------------- actions
+    # Small slot factories: a closure per action, accepting and ignoring whatever the signal sends.
+    @staticmethod
+    def _call(fn, *args):
+        def slot(*_):
+            fn(*args)
+        return slot
+
+    @staticmethod
+    def _mirror_enabled(src, dst):
+        def slot(*_):
+            dst.setEnabled(src.isEnabled())
+        return slot
+
+    def _column_toggler(self, col):
+        def slot(on):
+            self._toggle_tree_column(col, bool(on))
+        return slot
+
     def _act(self, menu, text, slot, tip, shortcut=None):
         a = QAction(text, self)
         a.triggered.connect(slot)
@@ -263,14 +280,14 @@ class MainWindow(QMainWindow):
         ap = v.addMenu("Appearance")
         self._scheme_group = QActionGroup(self)
         for key, label in (("system", "Follow Windows"), ("light", "Light"), ("dark", "Dark")):
-            a = self._act(ap, label, lambda _=False, k=key: self.set_scheme(k), f"{label} colours")
+            a = self._act(ap, label, self._call(self.set_scheme, key), f"{label} colours")
             a.setCheckable(True)
             a.setData(key)
             self._scheme_group.addAction(a)
         ts = v.addMenu("Text size")
         self._size_group = QActionGroup(self)
         for key in theme.TEXT_SIZES_PT:
-            a = self._act(ts, key.capitalize(), lambda _=False, k=key: self.set_text_size(k),
+            a = self._act(ts, key.capitalize(), self._call(self.set_text_size, key),
                           f"{theme.TEXT_SIZES_PT[key]} pt interface text")
             a.setCheckable(True)
             a.setData(key)
@@ -308,7 +325,7 @@ class MainWindow(QMainWindow):
             m_ = QAction(short, self)
             m_.setToolTip(f"{a.toolTip()} ({a.shortcut().toString()})" if not a.shortcut().isEmpty() else a.toolTip())
             m_.triggered.connect(a.trigger)
-            a.changed.connect(lambda src=a, dst=m_: dst.setEnabled(src.isEnabled()))
+            a.changed.connect(self._mirror_enabled(a, m_))
             m_.setEnabled(a.isEnabled())
             tb.addAction(m_)
             self._toolbar_mirrors.append(m_)
@@ -411,7 +428,7 @@ class MainWindow(QMainWindow):
             a.setToolTip(p)
             a.setStatusTip(p)
             a.setEnabled(Path(p).is_file())
-            a.triggered.connect(lambda _=False, q=p: self.open_file(Path(q)))
+            a.triggered.connect(self._call(self.open_file, Path(p)))
         if items:
             self.recent_menu.addSeparator()
             self.recent_menu.addAction("Clear list", lambda: (self._settings.setValue("recent", []), self._refresh_recent()))
@@ -959,7 +976,7 @@ class MainWindow(QMainWindow):
             a = menu.addAction(self.tree.headerItem().text(c))
             a.setCheckable(True)
             a.setChecked(c not in hidden)
-            a.toggled.connect(lambda on, col=c: self._toggle_tree_column(col, on))
+            a.toggled.connect(self._column_toggler(c))
         return menu
 
     def _toggle_tree_column(self, col: int, on: bool):

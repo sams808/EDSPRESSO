@@ -30,13 +30,15 @@ class NoWheelOnFields(QObject):
         return False
 
 
+_no_wheel: NoWheelOnFields | None = None  # module state: no Python attributes on Qt wrappers
+
+
 def install_no_wheel(app: QApplication) -> NoWheelOnFields:
-    f = getattr(app, "_edspresso_no_wheel", None)
-    if f is None:
-        f = NoWheelOnFields(app)
-        app.installEventFilter(f)
-        app._edspresso_no_wheel = f
-    return f
+    global _no_wheel
+    if _no_wheel is None:
+        _no_wheel = NoWheelOnFields(app)  # parented to the app: destroyed with it
+        app.installEventFilter(_no_wheel)
+    return _no_wheel
 
 
 # --------------------------------------------------------------- settings
@@ -91,9 +93,14 @@ def copy_menu(widget: QWidget, menu: QMenu | None = None) -> QMenu:
             return "\n".join(i.text() for i in items)
         return ""
 
+    def copier(sel: bool):
+        def slot(*_):
+            QApplication.clipboard().setText(text(sel))
+        return slot
+
     for label, sel in (("Copy selection", True), ("Copy all (tab-separated)", False)):
         a = QAction(label, menu)
-        a.triggered.connect(lambda _=False, s=sel: QApplication.clipboard().setText(text(s)))
+        a.triggered.connect(copier(sel))
         menu.addAction(a)
     return menu
 
