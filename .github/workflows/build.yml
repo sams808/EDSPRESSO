@@ -309,7 +309,8 @@ jobs:
           # open -a takes an application name or an absolute path (a relative path is looked up as a name)
           open -W -n --env EDSPRESSO_OPEN_PROBE="$PWD/probe-${{ matrix.arch }}-apple-event.json" -a "$PWD/dist/EDSPRESSO.app" "$F"
           cat "probe-${{ matrix.arch }}-apple-event.json"
-          python -c "import json,sys,os; d=json.load(open(sys.argv[1])); sys.exit(0 if d['via'] == 'QFileOpenEvent' and os.path.basename(d['opened']) == os.path.basename(sys.argv[2]) else 1)" "probe-${{ matrix.arch }}-apple-event.json" "$F"
+          # macOS hands the path over in decomposed Unicode (e + combining accent): names are compared NFC
+          python -c "import json,sys,os,unicodedata as u; n=lambda p: u.normalize('NFC', os.path.basename(p)); d=json.load(open(sys.argv[1])); sys.exit(0 if d['via'] == 'QFileOpenEvent' and n(d['opened']) == n(sys.argv[2]) else 1)" "probe-${{ matrix.arch }}-apple-event.json" "$F"
       - name: Disk image
         timeout-minutes: 8
         run: |
@@ -396,7 +397,7 @@ jobs:
           cp "$APP/Contents/Resources/edspresso/data/selftest.edaxh5" "$F"
           open -W --env EDSPRESSO_OPEN_PROBE="$PWD/probe-${{ matrix.runner }}-double-click.json" "$F"
           cat "probe-${{ matrix.runner }}-double-click.json"
-          python3 -c "import json,sys,os; d=json.load(open(sys.argv[1])); sys.exit(0 if d['via'] == 'QFileOpenEvent' and os.path.basename(d['opened']) == os.path.basename(sys.argv[2]) else 1)" "probe-${{ matrix.runner }}-double-click.json" "$F"
+          python3 -c "import json,sys,os,unicodedata as u; n=lambda p: u.normalize('NFC', os.path.basename(p)); d=json.load(open(sys.argv[1])); sys.exit(0 if d['via'] == 'QFileOpenEvent' and n(d['opened']) == n(sys.argv[2]) else 1)" "probe-${{ matrix.runner }}-double-click.json" "$F"
           # a downloaded copy carries the quarantine flag; the first-launch note's command removes it
           xattr -w com.apple.quarantine "0083;$(printf %x $(date +%s));Safari;" "$APP"
           xattr -dr com.apple.quarantine "$APP"
