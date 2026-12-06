@@ -1,4 +1,7 @@
-"""Main window: project tree (left), viewer (centre), metadata / raw / flags (right), log (bottom)."""
+"""Main window: project tree (left), viewer (centre), tool tabs (right), log dock (bottom).
+
+House style: sami-desktop-gui skill (Fusion + full palette, scannable menus, right-click menus, wheel-safe fields,
+non-modal read-only windows, remembered window state, drag-and-drop)."""
 
 from __future__ import annotations
 
@@ -8,12 +11,12 @@ from pathlib import Path
 import numpy as np
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg, NavigationToolbar2QT
 from matplotlib.figure import Figure
-from PySide6.QtCore import QObject, Qt, Signal
-from PySide6.QtGui import QAction, QFont, QKeySequence
-from PySide6.QtWidgets import (QAbstractItemView, QApplication, QDialog, QScrollArea, QDialogButtonBox, QFileDialog, QHeaderView, QLabel,
-                               QListWidget, QListWidgetItem, QMainWindow, QMessageBox, QPlainTextEdit,
-                               QSplitter, QTableWidget, QTableWidgetItem, QTabWidget, QTreeWidget,
-                               QTreeWidgetItem, QVBoxLayout, QWidget)
+from PySide6.QtCore import QObject, QSize, Qt, Signal
+from PySide6.QtGui import QAction, QActionGroup, QColor, QGuiApplication, QKeySequence
+from PySide6.QtWidgets import (QAbstractItemView, QApplication, QDialog, QDialogButtonBox, QDockWidget, QFileDialog,
+                               QHeaderView, QLabel, QListWidget, QListWidgetItem, QMainWindow, QMenu, QMessageBox,
+                               QPlainTextEdit, QScrollArea, QSizePolicy, QSplitter, QTableWidget, QTableWidgetItem, QTabWidget,
+                               QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
 
 from .. import APP_NAME, __version__, batch
 from ..core import lines as xlines
@@ -39,20 +42,31 @@ from ..export.paths import default_output_dir, safe_name
 from ..io import open_project
 from ..io.model import Analysis, Field, Project, Specimen
 from ..plot.style import DEFAULT
+from . import theme
+from .widgets import copy_menu, enable_copy_menu, install_no_wheel, settings, wrapping_label
 
 log = logging.getLogger("edspresso.gui")
 ROLE_PATH = Qt.ItemDataRole.UserRole
+MAX_RECENT = 10
+MIN_SIZE = (1200, 760)
+EMPTY_HINT = "Open an .edaxh5 file: File > Open (Ctrl+O), or drop it on this window"
 
 
 class _LogBridge(QObject):
     message = Signal(str)
 
 
+class _LogFormatter(logging.Formatter):
+    def format(self, record):
+        level = "" if record.levelno == logging.INFO else f"{record.levelname.lower()}: "
+        return f"{self.formatTime(record, '%H:%M:%S')}  {level}{record.getMessage()}"
+
+
 class QtLogHandler(logging.Handler):
     def __init__(self):
         super().__init__(level=logging.INFO)
         self.bridge = _LogBridge()
-        self.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s", "%H:%M:%S"))
+        self.setFormatter(_LogFormatter())
 
     def emit(self, record):
         self.bridge.message.emit(self.format(record))
@@ -75,12 +89,32 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.project: Project | None = None
         self.setWindowTitle(f"{APP_NAME} {__version__}")
-        self.resize(1500, 900)
+        self.setMinimumSize(*MIN_SIZE)
+        self.resize(1500, 940)
+        self.setAcceptDrops(True)
+        app = QApplication.instance()
+        self._settings = settings()
+        if not getattr(app, "_edspresso_themed", False):
+            theme.apply(app, self._settings.value("scheme", "system"), self._settings.value("text_size", "normal"))
+            app._edspresso_themed = True
+        install_no_wheel(app)
 
         self.tree = QTreeWidget()
         self.tree.setHeaderLabels(["Name", "Type", "Acquired", "kV", "Mag", "LT (s)"])
+        for c, tip in enumerate(["Project > specimen > field > analysis", "Kind of node (image detector in brackets)",
+                                 "Acquisition time (instrument clock, US Pacific, ±5 min)", "Accelerating voltage (kV)",
+                                 "Magnification as stored by APEX", "Live time of the spectrum (s)"]):
+            self.tree.headerItem().setToolTip(c, tip)
         self.tree.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.tree.setToolTip("Click a field for its image, an analysis for its spectrum; "
+                             "Ctrl/Shift-click to overlay several spectra; right-click for more")
         self.tree.itemSelectionChanged.connect(self._on_select)
+        self.tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.tree.customContextMenuRequested.connect(self._tree_menu_at)
+        hdr = self.tree.header()
+        hdr.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        hdr.customContextMenuRequested.connect(lambda pos: self.tree_columns_menu().exec(hdr.mapToGlobal(pos)))
+        hdr.setToolTip("Right-click to show or hide columns")
         self._spectra = []  # spectra currently drawn
         self._field: Field | None = None  # field whose image is drawn
         self._view = None  # ImageView currently drawn
@@ -88,27 +122,43 @@ class MainWindow(QMainWindow):
 
         self.figure = Figure(figsize=(6, 5), layout="constrained")
         self.canvas = FigureCanvasQTAgg(self.figure)
-        viewer = QWidget()
+        self.canvas.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.canvas.customContextMenuRequested.connect(self._canvas_menu_at)
+        self.viewer = viewer = QWidget()
         vl = QVBoxLayout(viewer)
-        vl.setContentsMargins(0, 0, 0, 0)
-        vl.addWidget(NavigationToolbar2QT(self.canvas, viewer))
-        vl.addWidget(self.canvas)
-        self.viewer_note = QLabel("")
-        self.viewer_note.setWordWrap(True)
+        vl.setContentsMargins(4, 0, 4, 4)
+        self._viewer_layout = vl
+        self.mpl_toolbar = self._make_mpl_toolbar()
+        vl.addWidget(self.mpl_toolbar)
+        vl.addWidget(self.canvas, 1)
+        self.viewer_note = wrapping_label("", "viewer_note")
+        self.viewer_note.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         vl.addWidget(self.viewer_note)
         self.cursor_label = QLabel("")
-        self.cursor_label.setFont(QFont("Consolas", 9))
+        self.cursor_label.setObjectName("cursor_readout")
+        self.cursor_label.setFont(theme.mono_font())
+        self.cursor_label.setToolTip("Value under the mouse: stored counts or stored pixel value, never a display value")
+        self.cursor_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         vl.addWidget(self.cursor_label)
         self.canvas.mpl_connect("motion_notify_event", self._on_motion)
 
         self.table = QTableWidget(0, 6)
         self.table.setHorizontalHeaderLabels(["Section", "Quantity", "Value", "Unit", "Status", "Source"])
+        self.table.horizontalHeaderItem(4).setToolTip("V = verified in docs/FORMAT.md, H = hypothesis, raw = shown as stored")
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
         self.table.verticalHeader().setVisible(False)
         self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.table.setAlternatingRowColors(True)
+        enable_copy_menu(self.table)
         self.raw_tree = QTreeWidget()
         self.raw_tree.setHeaderLabels(["Key", "Value", "Type"])
+        self.raw_tree.setToolTip("Every stored attribute and record of the selected node, as read from the file")
+        enable_copy_menu(self.raw_tree)
         self.flags = QListWidget()
+        self.flags.setWordWrap(True)
+        self.flags.setSpacing(2)
+        self.flags.setToolTip("Checks on the selection: ✗ impossible value, ! worth a look, · note")
+        enable_copy_menu(self.flags)
         self.tabs = QTabWidget()
         self.tabs.addTab(self.table, "Metadata")
         self.tabs.addTab(self.raw_tree, "Raw")
@@ -145,54 +195,244 @@ class MainWindow(QMainWindow):
 
         self.log_view = QPlainTextEdit()
         self.log_view.setReadOnly(True)
-        self.log_view.setFont(QFont("Consolas", 9))
+        self.log_view.setFont(theme.mono_font())
+        self.log_view.setMaximumBlockCount(20000)
         self._log_handler = QtLogHandler()
         self._log_handler.bridge.message.connect(self.log_view.appendPlainText)
         logging.getLogger("edspresso").addHandler(self._log_handler)
         logging.getLogger("edspresso").setLevel(logging.INFO)
+        self.log_dock = QDockWidget("Log: every file read and written", self)
+        self.log_dock.setObjectName("log_dock")
+        self.log_dock.setWidget(self.log_view)
+        self.log_dock.setFeatures(QDockWidget.DockWidgetFeature.DockWidgetClosable
+                                  | QDockWidget.DockWidgetFeature.DockWidgetMovable)
+        self.addDockWidget(Qt.DockWidgetArea.BottomDockWidgetArea, self.log_dock)
+        self.resizeDocks([self.log_dock], [110], Qt.Orientation.Vertical)
 
-        h = QSplitter(Qt.Orientation.Horizontal)
+        # side panels must never be squeezed until their controls clip
+        panel_w = max(w.minimumSizeHint().width() for w in (self.spec_panel, self.image_panel)) + 24
+        self.tabs.setMinimumWidth(panel_w)
+        self.tree.setMinimumWidth(260)
+        self.hsplit = h = QSplitter(Qt.Orientation.Horizontal)
+        h.setChildrenCollapsible(False)
         h.addWidget(self.tree)
         h.addWidget(viewer)
         h.addWidget(self.tabs)
-        h.setSizes([380, 620, 500])
-        v = QSplitter(Qt.Orientation.Vertical)
-        v.addWidget(h)
-        v.addWidget(self.log_view)
-        v.setSizes([720, 160])
-        self.setCentralWidget(v)
+        h.setStretchFactor(1, 1)
+        h.setSizes([340, 640, max(panel_w, 500)])
+        self.setCentralWidget(h)
         self._build_actions()
-        self.statusBar().showMessage("Open an .edaxh5 file (File > Open)")
+        self._restore_state()
+        self._show_empty()
+        self.statusBar().showMessage(EMPTY_HINT, 8000)
 
     # ---------------------------------------------------------------- actions
+    def _act(self, menu, text, slot, tip, shortcut=None):
+        a = QAction(text, self)
+        a.triggered.connect(slot)
+        a.setToolTip(tip)
+        a.setStatusTip(tip)
+        if shortcut:
+            a.setShortcut(QKeySequence(shortcut))
+        menu.addAction(a)
+        return a
+
     def _build_actions(self):
-        m = self.menuBar().addMenu("&File")
+        mb = self.menuBar()
+        # File
+        m = mb.addMenu("&File")
+        m.setToolTipsVisible(True)
+        self.act_open = self._act(m, "Open…", self._open_dialog, "Open an EDAX APEX project (.edaxh5), read-only", "Ctrl+O")
+        self.recent_menu = m.addMenu("Open recent")
+        m.addSeparator()
+        ex = m.addMenu("Export")
+        ex.setToolTipsVisible(True)
+        self.act_export_everything = self._act(
+            ex, "Everything…", self._export_everything,
+            "Metadata, spectra (CSV + MSA), quant tables and images of the whole project, into one folder", "Ctrl+E")
+        ex.addSeparator()
+        self.act_export_sel = self._act(ex, "Metadata of the selection…", self._export_selection,
+                                        "One JSON file per analysis under the selected node")
+        self.act_export_all = self._act(ex, "Metadata of the project…", self._export_project,
+                                        "Summary CSV + one JSON file per analysis")
+        m.addSeparator()
+        self._act(m, "Quit", self.close, "Close EDSPRESSO", "Ctrl+Q")
+        # View
+        v = mb.addMenu("&View")
+        v.setToolTipsVisible(True)
+        ap = v.addMenu("Appearance")
+        self._scheme_group = QActionGroup(self)
+        for key, label in (("system", "Follow Windows"), ("light", "Light"), ("dark", "Dark")):
+            a = self._act(ap, label, lambda _=False, k=key: self.set_scheme(k), f"{label} colours")
+            a.setCheckable(True)
+            a.setData(key)
+            self._scheme_group.addAction(a)
+        ts = v.addMenu("Text size")
+        self._size_group = QActionGroup(self)
+        for key in theme.TEXT_SIZES_PT:
+            a = self._act(ts, key.capitalize(), lambda _=False, k=key: self.set_text_size(k),
+                          f"{theme.TEXT_SIZES_PT[key]} pt interface text")
+            a.setCheckable(True)
+            a.setData(key)
+            self._size_group.addAction(a)
+        v.addSeparator()
+        self.act_log = self.log_dock.toggleViewAction()
+        self.act_log.setText("Log panel")
+        self.act_log.setShortcut(QKeySequence("Ctrl+L"))
+        v.addAction(self.act_log)
+        self._act(v, "Reset layout", self._reset_layout, "Default panel sizes and positions")
+        # Tools
+        t = mb.addMenu("&Tools")
+        t.setToolTipsVisible(True)
+        self.act_methods = self._act(t, "Methods text…", self._show_methods,
+                                     "A methods paragraph written from the file's values only", "Ctrl+M")
+        self.act_elements = self._act(t, "Mark elements…", self._pick_elements,
+                                      "Periodic table: elements whose lines are drawn on the spectra")
+        self._act(t, "Oxide valences…", self._edit_valences, "Valences used to write elements as oxides")
+        t.addSeparator()
+        self._act(t, "Open settings folder", self._open_config_dir,
+                  "Folder holding your style, valence and window settings")
+        # Help
+        hm = mb.addMenu("&Help")
+        hm.setToolTipsVisible(True)
+        self._act(hm, "Keyboard shortcuts", self._show_shortcuts, "List of keyboard shortcuts", "F1")
+        self._act(hm, f"About {APP_NAME}", self._show_about, "Version, author, licence and libraries")
+
         tb = self.addToolBar("Main")
         tb.setObjectName("main_toolbar")
-
-        def act(text, slot, shortcut=None, toolbar=True):
-            a = QAction(text, self)
-            a.triggered.connect(slot)
-            if shortcut:
-                a.setShortcut(QKeySequence(shortcut))
-            m.addAction(a)
-            if toolbar:
-                tb.addAction(a)
-            return a
-
-        act("Open…", self._open_dialog, "Ctrl+O")
-        m.addSeparator()
-        self.act_export_sel = act("Export metadata (selection)…", self._export_selection)
-        self.act_export_all = act("Export metadata (project)…", self._export_project)
-        self.act_export_everything = act("Export all (project)…", self._export_everything)
-        self.act_methods = act("Methods text…", self._show_methods, "Ctrl+M")
-        m.addSeparator()
-        act("Quit", self.close, "Ctrl+Q", toolbar=False)
-        for a in (self.act_export_sel, self.act_export_all, self.act_export_everything, self.act_methods):
+        tb.setMovable(False)
+        tb.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
+        self._toolbar_mirrors = []
+        for a, short in ((self.act_open, "Open"), (self.act_export_everything, "Export all"),
+                         (self.act_methods, "Methods text")):
+            m_ = QAction(short, self)
+            m_.setToolTip(f"{a.toolTip()} ({a.shortcut().toString()})" if not a.shortcut().isEmpty() else a.toolTip())
+            m_.triggered.connect(a.trigger)
+            a.changed.connect(lambda src=a, dst=m_: dst.setEnabled(src.isEnabled()))
+            m_.setEnabled(a.isEnabled())
+            tb.addAction(m_)
+            self._toolbar_mirrors.append(m_)
+        self._project_actions = (self.act_export_sel, self.act_export_all, self.act_export_everything, self.act_methods,
+                                 self.act_elements)
+        for a in self._project_actions:
             a.setEnabled(False)
+        self._refresh_recent()
+
+    # ------------------------------------------------------- window state
+    def _restore_state(self):
+        st = self._settings
+        geo = st.value("geometry")
+        if geo is not None:
+            self.restoreGeometry(geo)
+        else:
+            self._fit_to_screen()
+        state = st.value("window_state")
+        if state is not None:
+            self.restoreState(state)
+        split = st.value("splitter")
+        if split is not None:
+            self.hsplit.restoreState(split)
+        for g, key, default in ((self._scheme_group, "scheme", "system"), (self._size_group, "text_size", "normal")):
+            val = st.value(key, default)
+            for a in g.actions():
+                a.setChecked(a.data() == val)
+        self._apply_tree_columns()
+
+    def _fit_to_screen(self):
+        scr = QGuiApplication.primaryScreen()
+        if scr is None:
+            return
+        av = scr.availableGeometry()
+        w, h = min(1500, av.width() - 40), min(940, av.height() - 40)
+        self.resize(max(w, MIN_SIZE[0]), max(h, MIN_SIZE[1]))
+        self.move(av.x() + (av.width() - self.width()) // 2, av.y() + (av.height() - self.height()) // 2)
+
+    def _save_state(self):
+        st = self._settings
+        st.setValue("geometry", self.saveGeometry())
+        st.setValue("window_state", self.saveState())
+        st.setValue("splitter", self.hsplit.saveState())
+        st.sync()
+
+    def _reset_layout(self):
+        self.log_dock.show()
+        self.addDockWidget(Qt.DockWidgetArea.BottomDockWidgetArea, self.log_dock)
+        self.resizeDocks([self.log_dock], [110], Qt.Orientation.Vertical)
+        self.hsplit.setSizes([340, 640, max(self.tabs.minimumWidth(), 500)])
+
+    def set_scheme(self, scheme: str):
+        self._settings.setValue("scheme", scheme)
+        self._restyle()
+
+    def set_text_size(self, size: str):
+        self._settings.setValue("text_size", size)
+        self._restyle()
+
+    def _restyle(self):
+        theme.apply(QApplication.instance(), self._settings.value("scheme", "system"),
+                    self._settings.value("text_size", "normal"))
+        # matplotlib's toolbar picks dark or light icons when it is built
+        old = self.mpl_toolbar
+        self.mpl_toolbar = self._make_mpl_toolbar()
+        self._viewer_layout.replaceWidget(old, self.mpl_toolbar)
+        old.deleteLater()
+        self.cursor_label.setFont(theme.mono_font())
+        self.log_view.setFont(theme.mono_font())
+        node = self._selected_node()
+        if node is not None:
+            self._show_flags(node)
+            self._on_select()
+        else:
+            self._show_empty()
+        log.info("appearance: %s, text %s", theme.tokens().name, self._settings.value("text_size", "normal"))
+
+    def _make_mpl_toolbar(self):
+        tb = NavigationToolbar2QT(self.canvas, None)
+        tb.setIconSize(QSize(20, 20))
+        tb.setToolTip("Zoom and pan the view; Home resets it to the whole data")
+        return tb
+
+    # ------------------------------------------------------- recent files
+    def _recent(self) -> list[str]:
+        v = self._settings.value("recent", [])
+        return [v] if isinstance(v, str) else list(v or [])
+
+    def _add_recent(self, path: Path):
+        lst = [str(path)] + [p for p in self._recent() if Path(p) != Path(path)]
+        self._settings.setValue("recent", lst[:MAX_RECENT])
+        self._settings.setValue("last_dir", str(Path(path).parent))
+        self._refresh_recent()
+
+    def _refresh_recent(self):
+        self.recent_menu.clear()
+        items = self._recent()
+        for p in items:
+            a = self.recent_menu.addAction(Path(p).name)
+            a.setToolTip(p)
+            a.setStatusTip(p)
+            a.setEnabled(Path(p).is_file())
+            a.triggered.connect(lambda _=False, q=p: self.open_file(Path(q)))
+        if items:
+            self.recent_menu.addSeparator()
+            self.recent_menu.addAction("Clear list", lambda: (self._settings.setValue("recent", []), self._refresh_recent()))
+        self.recent_menu.setEnabled(bool(items))
+
+    # -------------------------------------------------------- drag & drop
+    def dragEnterEvent(self, event):
+        urls = event.mimeData().urls() if event.mimeData().hasUrls() else []
+        if any(u.toLocalFile().lower().endswith(".edaxh5") for u in urls):
+            event.acceptProposedAction()
+
+    def dropEvent(self, event):
+        for u in event.mimeData().urls():
+            if u.toLocalFile().lower().endswith(".edaxh5"):
+                self.open_file(Path(u.toLocalFile()))
+                event.acceptProposedAction()
+                return
 
     def _open_dialog(self):
-        path, _ = QFileDialog.getOpenFileName(self, "Open EDAX APEX project", "", "EDAX APEX (*.edaxh5);;All files (*)")
+        path, _ = QFileDialog.getOpenFileName(self, "Open EDAX APEX project", self._settings.value("last_dir", ""),
+                                              "EDAX APEX (*.edaxh5);;All files (*)")
         if path:
             self.open_file(Path(path))
 
@@ -201,18 +441,23 @@ class MainWindow(QMainWindow):
             project = open_project(path)
         except Exception as exc:
             log.error("could not open %s: %s", path, exc)
-            QMessageBox.critical(self, APP_NAME, f"Could not open\n{path}\n\n{exc}")
+            QMessageBox.warning(self, APP_NAME, f"Could not open {Path(path).name}.\n\n{exc}\n\n{path}")
             return
         if self.project is not None:
             self.project.close()
         self.project = project
         self.setWindowTitle(f"{APP_NAME} {__version__} — {project.path.name}")
+        self._field = None
+        self._view = None
+        self._spectra = []
         self._populate_tree()
-        for a in (self.act_export_sel, self.act_export_all, self.act_export_everything, self.act_methods):
+        for a in self._project_actions:
             a.setEnabled(True)
-        self.statusBar().showMessage(str(project.path))
+        self._add_recent(project.path)
+        self.statusBar().showMessage(f"opened {project.path} (read-only)", 8000)
 
     def closeEvent(self, event):
+        self._save_state()
         if self.project is not None:
             self.project.close()
         logging.getLogger("edspresso").removeHandler(self._log_handler)
@@ -248,6 +493,7 @@ class MainWindow(QMainWindow):
         self.tree.expandAll()
         for c in range(self.tree.columnCount()):
             self.tree.resizeColumnToContents(c)
+        self._apply_tree_columns()
         self.tree.setCurrentItem(root)
 
     def _selected_nodes(self):
@@ -330,13 +576,17 @@ class MainWindow(QMainWindow):
             for _, f in self.project.iter_fields():
                 if isinstance(node, Project) or f in node.fields:
                     flags += check_field(f) + [fl for a in f.analyses for fl in check_analysis(a)]
+        word = {"error": "impossible", "warning": "check", "info": "note"}
+        order = {"error": 0, "warning": 1}
+        flags = sorted(flags, key=lambda fl: order.get(fl.level, 2))
         for fl in flags:
-            it = QListWidgetItem(f"{fl.level.upper()}  {fl.where}: {fl.message}")
-            if fl.level == "error":
-                it.setForeground(Qt.GlobalColor.red)
-            elif fl.level == "warning":
-                it.setForeground(Qt.GlobalColor.darkYellow)
+            it = QListWidgetItem(f"{theme.TONE_GLYPH.get(fl.level, '·')} {word.get(fl.level, fl.level)}   "
+                                 f"{fl.where}: {fl.message}")
+            it.setForeground(QColor(theme.tone_color(fl.level)))
+            it.setToolTip(f"{fl.where}: {fl.message}")
             self.flags.addItem(it)
+        if not flags:
+            self.flags.addItem(QListWidgetItem("✓ nothing to check"))
         n_bad = sum(fl.level != "info" for fl in flags)
         self.tabs.setTabText(self.tabs.indexOf(self.flags), f"Flags ({n_bad})" if n_bad else "Flags")
 
@@ -367,6 +617,8 @@ class MainWindow(QMainWindow):
         try:
             opts = self.image_panel.options()
             rec = draw_micrograph(self.figure, fld, opts, DEFAULT)
+            # margins around the micrograph take the window colour; the image itself is untouched
+            self.figure.set_facecolor(theme.tokens().paper)
             self._view = apply_geometry(fld.image, opts.geometry)
         except ValueError as exc:
             self.figure.clear()
@@ -410,14 +662,25 @@ class MainWindow(QMainWindow):
             self.viewer_note.setText(f"ROI table: {exc}")
             return []
 
+    def _show_empty(self, text: str | None = None):
+        """Empty view: a muted hint on the window colour, never bare axes."""
+        t = theme.tokens()
+        self.figure.clear()
+        self.figure.set_layout_engine("none")
+        self.figure.set_facecolor(t.paper)
+        self.figure.text(0.5, 0.5, text or (EMPTY_HINT if self.project is None else
+                                            "Select a field for its image, or one or more analyses for their spectra"),
+                         ha="center", va="center", color=t.muted, fontsize=11, wrap=True)
+        self.viewer_note.setText("")
+        self.canvas.draw_idle()
+
     def _redraw(self):
         if not self._spectra:
             if not any(isinstance(n, Field) for n in self._selected_nodes()):
-                self.figure.clear()
-                self.figure.text(0.5, 0.5, "Select a field (image) or analyses (spectra)", ha="center", va="center")
-                self.canvas.draw_idle()
+                self._show_empty()
             return
         self.figure.clear()
+        self.figure.set_facecolor("white")  # the spectrum view is a WYSIWYG page of the exported figure
         self.figure.set_layout_engine("constrained")
         opts = self.spec_panel.options(self._current_rois())
         try:
@@ -431,7 +694,7 @@ class MainWindow(QMainWindow):
             return
         procs = {p["mode"] for sr in rec["series"] for p in sr["processing"] if p.get("step") == "normalize"}
         n = len(self._spectra)
-        self.viewer_note.setText(f"{n} spectrum{'s' if n > 1 else ''}; normalization: {', '.join(sorted(procs))}"
+        self.viewer_note.setText(f"{n} spectr{'a' if n > 1 else 'um'}; normalization: {', '.join(sorted(procs))}"
                                  f"{'; offset ' + format(opts.stack_offset, 'g') + ' per series (display)' if opts.stack_offset else ''}"
                                  f"{'; ' + '; '.join(rec['display_notes']) if rec['display_notes'] else ''}. Data are not modified.")
         self.canvas.draw_idle()
@@ -488,8 +751,11 @@ class MainWindow(QMainWindow):
         for f in flags:
             log.warning("%s: %s", f.where, f.message)
         self.spec_panel.set_rois(rois)
-        log.info("default ROIs for %s (line ±1 FWHM, background windows clear of lines): %s",
-                 " ".join(specs), [r.to_dict() for r in rois])
+        log.info("ROIs for %s (main line ± 1 FWHM, background windows clear of other lines):", " ".join(specs))
+        for r in rois:
+            bg = "; ".join(f"{side} {w[0]:.3f}–{w[1]:.3f}" for side, w in (("bg L", r.bg_left_kev), ("bg R", r.bg_right_kev)) if w)
+            log.info("  %-8s %.3f–%.3f keV%s%s", r.name, r.lo_kev, r.hi_kev, f"; {bg}" if bg else "",
+                     f" ({r.note})" if r.note else "")
 
     def _integrate(self):
         ans = self._selected_analyses()
@@ -634,6 +900,8 @@ class MainWindow(QMainWindow):
         text = methods_text(self.project)
         log.info("methods text generated from %s", self.project.path)
         dlg = QDialog(self)
+        dlg.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        dlg.setModal(False)
         dlg.setWindowTitle("Methods text (values from the file only)")
         lay = QVBoxLayout(dlg)
         ed = QPlainTextEdit(text)
@@ -645,4 +913,124 @@ class MainWindow(QMainWindow):
         bb.rejected.connect(dlg.reject)
         lay.addWidget(bb)
         dlg.resize(700, 320)
-        dlg.exec()
+        self._tool_windows = [w for w in getattr(self, "_tool_windows", []) if w.isVisible()] + [dlg]
+        dlg.show()  # non-modal: work continues while the text is open
+
+    # ------------------------------------------------------------- context menus
+    def tree_menu(self, item) -> QMenu:
+        """Right-click menu of a tree item (built separately so tests can inspect it)."""
+        menu = QMenu(self)
+        menu.setToolTipsVisible(True)
+        node = self.project.find(item.data(0, ROLE_PATH)) if (self.project and item) else None
+        if isinstance(node, Field) and node.image is not None:
+            menu.addAction("Show image", lambda: self.tree.setCurrentItem(item))
+            menu.addAction("Export raw TIFF…", lambda: (self.tree.setCurrentItem(item), self._export_tiff()))
+            menu.addAction("Export annotated figure…", lambda: (self.tree.setCurrentItem(item), self._export_micrograph()))
+        if self._selected_analyses():
+            menu.addAction("Show spectra of the selection", lambda: self._show_viewer(self._selected_node()))
+            menu.addAction("Export spectra CSV + MSA…", self._export_spectrum_data)
+        if node is not None:
+            menu.addAction("Export metadata…", self._export_selection)
+            menu.addSeparator()
+            menu.addAction("Copy name", lambda: QApplication.clipboard().setText(item.text(0)))
+            menu.addAction("Copy HDF5 path", lambda: QApplication.clipboard().setText(str(item.data(0, ROLE_PATH))))
+        menu.addSeparator()
+        copy_menu(self.tree, menu)
+        return menu
+
+    TREE_OPTIONAL = {1: "Type", 4: "Mag"}  # hidden by default; the rest always shown
+
+    def _tree_hidden(self) -> set[int]:
+        v = self._settings.value("tree_hidden_columns", None)
+        if v is None:
+            return set(self.TREE_OPTIONAL)
+        v = [v] if isinstance(v, str) else list(v)
+        return {int(x) for x in v if str(x).strip().lstrip("-").isdigit()}
+
+    def _apply_tree_columns(self):
+        hidden = self._tree_hidden()
+        for c in range(self.tree.columnCount()):
+            self.tree.setColumnHidden(c, c in hidden)
+
+    def tree_columns_menu(self) -> QMenu:
+        menu = QMenu(self)
+        hidden = self._tree_hidden()
+        for c in range(1, self.tree.columnCount()):
+            a = menu.addAction(self.tree.headerItem().text(c))
+            a.setCheckable(True)
+            a.setChecked(c not in hidden)
+            a.toggled.connect(lambda on, col=c: self._toggle_tree_column(col, on))
+        return menu
+
+    def _toggle_tree_column(self, col: int, on: bool):
+        hidden = self._tree_hidden()
+        hidden.discard(col) if on else hidden.add(col)
+        self._settings.setValue("tree_hidden_columns", [str(c) for c in sorted(hidden)] or ["-1"])
+        self._apply_tree_columns()
+        self.tree.resizeColumnToContents(col)
+
+    def _tree_menu_at(self, pos):
+        item = self.tree.itemAt(pos)
+        if item is not None and not item.isSelected():
+            self.tree.setCurrentItem(item)
+        self.tree_menu(item).exec(self.tree.viewport().mapToGlobal(pos))
+
+    def canvas_menu(self) -> QMenu:
+        menu = QMenu(self)
+        menu.setToolTipsVisible(True)
+        if self._field is not None:
+            menu.addAction("Export figure…", self._export_micrograph)
+            menu.addAction("Export raw TIFF…", self._export_tiff)
+            menu.addAction("Crop to zoom", self._crop_to_view)
+        elif self._spectra:
+            menu.addAction("Export figure…", self._export_spectrum_figure)
+            menu.addAction("Export spectra CSV + MSA…", self._export_spectrum_data)
+        menu.addAction("Copy view as image", self._copy_view)
+        menu.addAction("Reset zoom", lambda: self.mpl_toolbar.home())
+        return menu
+
+    def _canvas_menu_at(self, pos):
+        self.canvas_menu().exec(self.canvas.mapToGlobal(pos))
+
+    def _copy_view(self):
+        QApplication.clipboard().setPixmap(self.canvas.grab())
+        self.statusBar().showMessage("view copied to the clipboard (screen copy; use Export for the figure files)", 6000)
+
+    # ------------------------------------------------------------------- help
+    def _open_config_dir(self):
+        from PySide6.QtCore import QUrl
+        from PySide6.QtGui import QDesktopServices
+
+        from ..config import user_dir
+        d = user_dir()
+        d.mkdir(parents=True, exist_ok=True)
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(d)))
+
+    def _show_shortcuts(self):
+        rows = [(a.text().replace("&", ""), a.shortcut().toString()) for a in self.findChildren(QAction)
+                if not a.shortcut().isEmpty()]
+        rows.sort(key=lambda r: r[1])
+        text = "\n".join(f"{k:<14}{t}" for t, k in rows)
+        box = QMessageBox(self)
+        box.setWindowTitle("Keyboard shortcuts")
+        box.setText(f"<pre>{text}</pre>The mouse wheel scrolls the side panels and never changes a value: "
+                    f"type it, use the arrows, or the Up/Down keys.")
+        box.setModal(False)
+        box.show()
+
+    def _show_about(self):
+        import h5py
+        import matplotlib
+        import PySide6
+        try:
+            import xraylib
+            xl = xraylib.__version__
+        except Exception:  # noqa: BLE001
+            xl = "?"
+        QMessageBox.about(self, f"About {APP_NAME}",
+                          f"<h3>{APP_NAME} {__version__}</h3>"
+                          f"<p>Browse, process and export EDAX APEX <code>.edaxh5</code> SEM-EDS projects. "
+                          f"Raw files are opened read-only.</p>"
+                          f"<p>Sami Soudani, MIT licence.</p>"
+                          f"<p>Line energies and atomic weights: xraylib {xl}. "
+                          f"h5py {h5py.__version__}, matplotlib {matplotlib.__version__}, PySide6 {PySide6.__version__}.</p>")

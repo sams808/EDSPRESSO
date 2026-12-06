@@ -7,8 +7,14 @@ from PySide6.QtWidgets import (QHBoxLayout, QHeaderView, QLabel, QPushButton, QT
                                QVBoxLayout, QWidget)
 
 from ..core.quant import QuantTable
+from . import theme
+from .widgets import enable_copy_menu, wrapping_label
 
 COLS = ["Analysis", "Element", "Shell", "wt%", "± wt% (1σ)", "at%", "Oxide", "Oxide wt%", "Net cps", "Net rel. err"]
+TIPS = ["Analysis (field / analysis name)", "Element quantified by EDAX", "Line family used (K, L, M)",
+        "Weight percent (EDAX result, normalized)", "1σ from EDAX's relative weight uncertainty",
+        "Atomic percent, from wt% and xraylib atomic weights", "Oxide formula from the valence table (an assumption)",
+        "Oxide weight percent (normalized)", "Net count rate of the peak (EDAX)", "Relative error of the net counts (EDAX)"]
 
 
 class QuantPanel(QWidget):
@@ -20,18 +26,23 @@ class QuantPanel(QWidget):
         lay = QVBoxLayout(self)
         self.table = QTableWidget(0, len(COLS))
         self.table.setHorizontalHeaderLabels(COLS)
+        for c, tip in enumerate(TIPS):
+            self.table.horizontalHeaderItem(c).setToolTip(tip)
+        self.table.setAlternatingRowColors(True)
+        enable_copy_menu(self.table)
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
         self.table.verticalHeader().setVisible(False)
         self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         lay.addWidget(self.table)
-        self.summary = QLabel("")
-        self.summary.setWordWrap(True)
+        self.summary = wrapping_label("")
         self.summary.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         lay.addWidget(self.summary)
         row = QHBoxLayout()
         b_val = QPushButton("Oxide valences…")
+        b_val.setToolTip("Edit the valence used to write each element as an oxide (saved in your config folder)")
         b_val.clicked.connect(self.valences_requested)
         b_exp = QPushButton("Export XLSX + CSV…")
+        b_exp.setToolTip("Save the table as an Excel workbook and a long-format CSV")
         b_exp.clicked.connect(self.export_requested)
         row.addWidget(b_val)
         row.addStretch()
@@ -58,7 +69,8 @@ class QuantPanel(QWidget):
             if t.excluded:
                 s += f"; not converted: {' '.join(t.excluded)}"
             for f in t.flags:
-                s += f"<br><span style='color:#b06000'>{f.level}: {f.message}</span>"
+                s += (f"<br><span style='color:{theme.tone_color(f.level)}'>{theme.TONE_GLYPH.get(f.level, '')} "
+                      f"{'check' if f.level == 'warning' else f.level}: {f.message}</span>")
             lines.append(s)
         if tables:
             lines.append("<i>Uncertainty: EDAX relative wt uncertainty, not propagated to at% / oxide wt%. "

@@ -1,0 +1,163 @@
+"""Colours, palette and style sheet. The only GUI module allowed to hold colour literals (tests enforce it).
+
+Fusion + a complete QPalette (Active / Inactive / Disabled) + a short QSS keyed by object names. A partial
+palette lets Windows dark mode bleed through (white-on-white text), and the native Windows 11 style elides
+table cells, so the app always runs Fusion. Tokens follow AURORA (sami-desktop-gui skill, section 2).
+
+Figures are not themed: the spectrum view is a WYSIWYG preview of the exported figure, drawn as a white
+page; only the margins around a micrograph take the window colour.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from PySide6.QtCore import Qt
+from PySide6.QtGui import QColor, QFont, QGuiApplication, QPalette
+from PySide6.QtWidgets import QApplication
+
+SCHEMES = ("system", "light", "dark")
+TEXT_SIZES_PT = {"small": 8, "normal": 9, "large": 11, "larger": 13}
+
+
+@dataclass(frozen=True)
+class Tokens:
+    name: str
+    paper: str  # window background
+    card: str  # fields, tables, panels
+    alt: str  # alternate rows, buttons
+    ink: str  # text
+    muted: str  # secondary text
+    line: str  # separators, frames
+    edge: str  # control borders
+    action: str  # accent
+    action_ink: str  # text on the accent
+    select: str  # selected rows
+    select_ink: str
+    ok: str
+    warn: str
+    bad: str
+
+
+LIGHT = Tokens("light", paper="#F3F5F9", card="#FFFFFF", alt="#EEF1F6", ink="#15213B", muted="#4E5D7A",
+               line="#DDE3EE", edge="#7D89A1", action="#0E7C6B", action_ink="#FFFFFF", select="#C9ECE4",
+               select_ink="#15213B", ok="#0A5F52", warn="#8A4B00", bad="#9B1C1C")
+DARK = Tokens("dark", paper="#0F1626", card="#172033", alt="#1F2A42", ink="#E7EDF8", muted="#A3AFC6",
+              line="#2C3956", edge="#6E7C98", action="#2EC4A6", action_ink="#06201B", select="#1E5A50",
+              select_ink="#E7EDF8", ok="#5FD6BE", warn="#F2B45A", bad="#F59A9A")
+
+# glyph + word: a tone is never carried by colour alone
+TONE_GLYPH = {"error": "✗", "warning": "!", "info": "·"}
+
+_current: Tokens = LIGHT
+
+
+def tokens() -> Tokens:
+    return _current
+
+
+def tone_color(level: str) -> str:
+    t = _current
+    return {"error": t.bad, "warning": t.warn}.get(level, t.muted)
+
+
+def system_is_dark() -> bool:
+    try:
+        return QGuiApplication.styleHints().colorScheme() == Qt.ColorScheme.Dark
+    except (AttributeError, RuntimeError):
+        return False
+
+
+def resolve(scheme: str) -> Tokens:
+    if scheme == "dark" or (scheme == "system" and system_is_dark()):
+        return DARK
+    return LIGHT
+
+
+def _blend(a: str, b: str, f: float) -> QColor:
+    ca, cb = QColor(a), QColor(b)
+    return QColor(round(ca.red() + (cb.red() - ca.red()) * f), round(ca.green() + (cb.green() - ca.green()) * f),
+                  round(ca.blue() + (cb.blue() - ca.blue()) * f))
+
+
+def build_palette(t: Tokens) -> QPalette:
+    p = QPalette()
+    R = QPalette.ColorRole
+    roles = {
+        R.Window: t.paper, R.WindowText: t.ink, R.Base: t.card, R.AlternateBase: t.alt, R.Text: t.ink,
+        R.Button: t.alt, R.ButtonText: t.ink, R.ToolTipBase: t.card, R.ToolTipText: t.ink,
+        R.PlaceholderText: t.muted, R.Highlight: t.select, R.HighlightedText: t.select_ink,
+        R.Link: t.action, R.LinkVisited: t.action, R.BrightText: t.bad,
+    }
+    for group in (QPalette.ColorGroup.Active, QPalette.ColorGroup.Inactive, QPalette.ColorGroup.Disabled):
+        for role, colour in roles.items():
+            p.setColor(group, role, QColor(colour))
+        # Fusion bevels
+        p.setColor(group, R.Light, _blend(t.alt, "#FFFFFF", 0.35))
+        p.setColor(group, R.Midlight, _blend(t.alt, t.edge, 0.25))
+        p.setColor(group, R.Mid, _blend(t.alt, t.edge, 0.6))
+        p.setColor(group, R.Dark, QColor(t.edge))
+        p.setColor(group, R.Shadow, _blend(t.edge, "#000000", 0.5))
+        if hasattr(R, "Accent"):
+            p.setColor(group, R.Accent, QColor(t.action))
+    dim = _blend(t.muted, t.paper, 0.35)
+    for role in (R.WindowText, R.Text, R.ButtonText):
+        p.setColor(QPalette.ColorGroup.Disabled, role, dim)
+    p.setColor(QPalette.ColorGroup.Disabled, R.Base, QColor(t.paper))
+    return p
+
+
+def qss(t: Tokens) -> str:
+    return f"""
+QToolTip {{ color: {t.ink}; background: {t.card}; border: 1px solid {t.edge}; padding: 4px; }}
+QGroupBox {{ border: 1px solid {t.line}; border-radius: 6px; margin-top: 10px; padding-top: 6px; }}
+QGroupBox::title {{ subcontrol-origin: margin; left: 8px; padding: 0 4px; color: {t.muted}; }}
+QTabWidget::pane {{ border: 1px solid {t.line}; }}
+QTableWidget, QTreeWidget, QListWidget, QPlainTextEdit {{ gridline-color: {t.line}; }}
+QHeaderView::section {{ background: {t.alt}; color: {t.ink}; border: 0; border-right: 1px solid {t.line};
+                        border-bottom: 1px solid {t.line}; padding: 3px 6px; }}
+#viewer_note, #hint {{ color: {t.muted}; }}
+#cursor_readout {{ color: {t.ink}; }}
+QToolBar#main_toolbar {{ spacing: 6px; border: 0; }}
+"""
+
+
+def apply(app: QApplication, scheme: str = "system", text_size: str = "normal") -> Tokens:
+    """Style the whole application. Returns the tokens in use."""
+    global _current
+    t = resolve(scheme)
+    _current = t
+    app.setStyle("Fusion")
+    try:  # title bars and native dialogs follow (Qt >= 6.8)
+        app.styleHints().setColorScheme(
+            {"light": Qt.ColorScheme.Light, "dark": Qt.ColorScheme.Dark}.get(scheme, Qt.ColorScheme.Unknown))
+    except AttributeError:
+        pass
+    app.setPalette(build_palette(t))
+    f = QFont(app.font())
+    f.setFamilies(["Segoe UI", "Helvetica Neue", "DejaVu Sans"])
+    f.setPointSize(TEXT_SIZES_PT.get(text_size, 9))
+    app.setFont(f)
+    app.setStyleSheet(qss(t))
+    return t
+
+
+def mono_font(point_size: int | None = None) -> QFont:
+    f = QFont()
+    f.setFamilies(["Consolas", "Menlo", "DejaVu Sans Mono"])
+    f.setStyleHint(QFont.StyleHint.Monospace)
+    if point_size:
+        f.setPointSize(point_size)
+    return f
+
+
+def contrast(fg: str, bg: str) -> float:
+    """WCAG 2 contrast ratio."""
+    def lum(c: str) -> float:
+        q = QColor(c)
+        ch = []
+        for v in (q.redF(), q.greenF(), q.blueF()):
+            ch.append(v / 12.92 if v <= 0.04045 else ((v + 0.055) / 1.055) ** 2.4)
+        return 0.2126 * ch[0] + 0.7152 * ch[1] + 0.0722 * ch[2]
+    a, b = sorted((lum(fg), lum(bg)), reverse=True)
+    return (a + 0.05) / (b + 0.05)
