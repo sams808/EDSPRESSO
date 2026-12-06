@@ -140,27 +140,64 @@ def analysis_entries(a: Analysis) -> list[Entry]:
         Entry("Analysis", "Scan end", a.scan_end, units.CLOCK_UNIT, "@ScanEndTime", "V", units.CLOCK_NOTE),
     ]
     if a.region:
+        # REGION has one of three shapes (FORMAT.md 7): line (X1, Y1, X2, Y2: V), area (X, Y, Width, Height: H strong),
+        # spot (X, Y: H strong); live maps have none
         r = a.region
-        out.append(Entry("Analysis", "Region (X, Y, W, H)", (r["X"], r["Y"], r["Width"], r["Height"]),
-                         "fraction of FOV", "REGION", "H"))
+        um = a.region_um or {}
+        if "X1" in r:
+            out.append(Entry("Analysis", "Line (X1, Y1, X2, Y2)", (r["X1"], r["Y1"], r["X2"], r["Y2"]),
+                             "fraction of FOV", "REGION", "V"))
+            if um:
+                out.append(Entry("Analysis", "Line start, end", (um["x1"], um["y1"], um["x2"], um["y2"]), "µm",
+                                 "REGION x FOVIMAGECOLLECTIONPARAMS.mmFieldWidth/Height", "V"))
+            out += [Entry("Analysis", "Points", r.get("NPoints"), "", "REGION.NPoints", "V"),
+                    Entry("Analysis", "Step", r.get("Step"), "µm", "REGION.Step", "V"),
+                    Entry("Analysis", "Dwell per point", r.get("PresetDwell"), "s", "REGION.PresetDwell", "H",
+                          "FORMAT.md 9: live time = points x dwell")]
+        elif "Width" in r:
+            out.append(Entry("Analysis", "Region (X, Y, W, H)", (r["X"], r["Y"], r["Width"], r["Height"]),
+                             "fraction of FOV", "REGION", "H"))
+            if um:
+                out.append(Entry("Analysis", "Region (x, y, width, height)",
+                                 (um["x"], um["y"], um["width"], um["height"]), "µm",
+                                 "REGION x FOVIMAGECOLLECTIONPARAMS.mmFieldWidth/Height", "H"))
+        elif "X" in r:
+            out.append(Entry("Analysis", "Spot (X, Y)", (r["X"], r["Y"]), "fraction of FOV", "REGION", "H"))
+            if um:
+                out.append(Entry("Analysis", "Spot (x, y)", (um["x"], um["y"]), "µm",
+                                 "REGION x FOVIMAGECOLLECTIONPARAMS.mmFieldWidth/Height", "H"))
+    if a.is_map:
+        m = a.map_data
+        out += [Entry("Map", "Pixels (x × y)", (m.n_points, m.n_lines), "px", "SPD shape", "V"),
+                Entry("Map", "Pixel size (x, y)", (m.pixel_um_x, m.pixel_um_y), "µm", "MAPIMAGEIPR.MicronsPerPixelX/Y", "V"),
+                Entry("Map", "Channels per pixel", m.n_channels, "", "SPD dtype", "V"),
+                Entry("Map", "Dwell per pixel per frame", m.dwell_us, "µs", "SPD@PresetDwell", "H"),
+                Entry("Map", "Frames", m.n_frames, "", "SPD@NumberOfFrames", "V"),
+                Entry("Map", "Live time (nominal)", m.nominal_live_time_s, "s", "SPC.LiveTime", "V",
+                      "pixels x dwell x frames: not a measured live time (FORMAT.md 8)")]
     sp = a.spectrum
     if sp is not None:
         lt, rt = sp.live_time_s, sp.preset_value_s
+        # the sum spectrum of a map or line covers many dwells: one preset, start and end time do not describe it
+        summed = a.is_map or a.is_line
+        why = "not derived: the spectrum is a sum over the map or line points"
         out += [
             Entry("Spectrum", "Acquisition start", sp.collect_time, units.CLOCK_UNIT, "SPC.CollectDateTime", "V",
                   units.CLOCK_NOTE),
-            Entry("Spectrum", "Live time", lt, "s", "SPC.LiveTime"),
+            Entry("Spectrum", "Live time", lt, "s", "SPC.LiveTime", "V",
+                  "nominal: pixels x dwell x frames" if a.is_map else "points x dwell" if a.is_line else ""),
             Entry("Spectrum", "Preset (real time)", rt, "s", "SPC.PresetValue", "H",
                   "read as a real-time preset (FORMAT.md 5): compare with the scan duration"),
             Entry("Spectrum", "Scan duration (derived)",
+                  None if summed else
                   (a.scan_end - sp.collect_time).total_seconds() if a.scan_end and sp.collect_time else None,
-                  "s", "@ScanEndTime - SPC.CollectDateTime", "derived"),
+                  "s", "@ScanEndTime - SPC.CollectDateTime", "derived", why if summed else ""),
             Entry("Spectrum", "Dead time (recorded)", sp.dead_time_recorded, "", "SPC.DeadTime",
                   "not recorded" if sp.dead_time_recorded is None else "raw"),
-            Entry("Spectrum", "Dead-time fraction (derived)", 1 - lt / rt if rt > 0 else None, "",
-                  "1 - SPC.LiveTime / SPC.PresetValue", "derived", "assumes the preset is real time"),
-            Entry("Spectrum", "Output count rate", sp.count_rate_kcps, "kcps", "SPC.CountRate",
-                  "V", "= sum(counts) / live time / 1000"),
+            Entry("Spectrum", "Dead-time fraction (derived)", None if summed else 1 - lt / rt if rt > 0 else None, "",
+                  "1 - SPC.LiveTime / SPC.PresetValue", "derived", why if summed else "assumes the preset is real time"),
+            Entry("Spectrum", "Output count rate", _nr(sp.count_rate_kcps), "kcps", "SPC.CountRate",
+                  "not recorded" if not sp.count_rate_kcps else "V", "= sum(counts) / live time / 1000"),
             Entry("Spectrum", "Total counts", int(sp.counts.sum()), "counts", "sum(SPC.SpectrumCounts)", "derived"),
             Entry("Spectrum", "Channels", sp.n_channels, "", "SPC.NumberOfPoints"),
             Entry("Spectrum", "Energy per channel", sp.ev_per_channel, "eV", "SPC.evPch"),

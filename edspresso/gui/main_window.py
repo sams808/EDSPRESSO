@@ -30,7 +30,14 @@ from ..plot.spectrum import draw_spectra, new_figure
 from ..core.image import apply_geometry, crop_from_view_rect, view_to_raw_xy
 from ..export.image import export_micrograph, write_raw_tiff
 from ..plot.image import draw_micrograph
+from matplotlib.patches import Rectangle
+from ..core.mapline import line_point_spectrum, map_region_spectrum
+from ..export.mapline import export_line, export_map
+from ..io.mapline import UNALLOCATED_ARGB
+from ..plot.mapline import (LineFigureOptions, MapFigureOptions, draw_line_view, draw_map_view, layer_values,
+                            map_layers)
 from .image_panel import ImagePanel, value_at
+from .mapline_panel import LinePanel, MapPanel
 from .periodic_table import PeriodicTableDialog
 from .quant_panel import QuantPanel
 from .spectrum_panel import SpectrumPanel
@@ -140,6 +147,9 @@ class MainWindow(QMainWindow):
         self.cursor_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         vl.addWidget(self.cursor_label)
         self.canvas.mpl_connect("motion_notify_event", self._on_motion)
+        self.canvas.mpl_connect("motion_notify_event", self._on_drag)
+        self.canvas.mpl_connect("button_press_event", self._on_press)
+        self.canvas.mpl_connect("button_release_event", self._on_release)
 
         self.table = QTableWidget(0, 6)
         self.table.setHorizontalHeaderLabels(["Section", "Quantity", "Value", "Unit", "Status", "Source"])
@@ -175,7 +185,35 @@ class MainWindow(QMainWindow):
         self.image_scroll.setWidget(self.image_panel)
         self.tabs.insertTab(0, self.image_scroll, "Image")
         self.spec_scroll = scroll
+        self.map_panel = MapPanel()
+        self.map_scroll = QScrollArea()
+        self.map_scroll.setWidgetResizable(True)
+        self.map_scroll.setWidget(self.map_panel)
+        self.tabs.insertTab(0, self.map_scroll, "Map")
+        self.line_panel = LinePanel()
+        self.line_scroll = QScrollArea()
+        self.line_scroll.setWidgetResizable(True)
+        self.line_scroll.setWidget(self.line_panel)
+        self.tabs.insertTab(1, self.line_scroll, "Line")
+        for w in (self.map_scroll, self.line_scroll):
+            self.tabs.setTabVisible(self.tabs.indexOf(w), False)
         self.tabs.setCurrentWidget(self.table)
+        mp = self.map_panel
+        mp.changed.connect(self._draw_map)
+        mp.whole_map_requested.connect(self._map_whole)
+        mp.export_spectrum_requested.connect(self._export_view_spectrum)
+        mp.export_map_requested.connect(self._export_map_set)
+        lp = self.line_panel
+        lp.changed.connect(self._draw_line)
+        lp.export_line_requested.connect(self._export_line)
+        lp.export_spectrum_requested.connect(self._export_view_spectrum)
+        self._map_an = None  # map analysis drawn, its region (r0, r1, c0, c1) or None = whole map, its spectrum
+        self._map_region = None
+        self._map_spec = None
+        self._line_an = None  # line scan drawn, the spectrum shown
+        self._line_spec = None
+        self._view_axes = {}
+        self._selector = None
         ip = self.image_panel
         ip.changed.connect(self._draw_image)
         ip.crop_to_view_requested.connect(self._crop_to_view)
@@ -209,7 +247,8 @@ class MainWindow(QMainWindow):
         self.resizeDocks([self.log_dock], [110], Qt.Orientation.Vertical)
 
         # side panels must never be squeezed until their controls clip
-        panel_w = max(w.minimumSizeHint().width() for w in (self.spec_panel, self.image_panel)) + 24
+        panel_w = max(w.minimumSizeHint().width() for w in (self.spec_panel, self.image_panel, self.map_panel,
+                                                            self.line_panel)) + 24
         self.tabs.setMinimumWidth(panel_w)
         self.tree.setMinimumWidth(260)
         self.hsplit = h = QSplitter(Qt.Orientation.Horizontal)
@@ -467,6 +506,7 @@ class MainWindow(QMainWindow):
         self._field = None
         self._view = None
         self._spectra = []
+        self._map_an = self._line_an = None
         self._populate_tree()
         for a in self._project_actions:
             a.setEnabled(True)
@@ -506,6 +546,11 @@ class MainWindow(QMainWindow):
                                           f"{sp.hv_kv:g}" if sp else "", f"{(a.host or {}).get('Magnification', ''):g}",
                                           f"{sp.live_time_s:.3f}" if sp else ""])
                     ai.setData(0, ROLE_PATH, a.h5path)
+                    if a.is_map:
+                        ai.setToolTip(0, "Spectrum map: click for the map view (element maps, pixel and region spectra)")
+                        ai.setToolTip(5, "Nominal live time: pixels × dwell × frames (APEX stores no measured value)")
+                    elif a.is_line:
+                        ai.setToolTip(0, "Line scan: click for the line on the image, its profiles and point spectra")
                     fi.addChild(ai)
         self.tree.expandAll()
         for c in range(self.tree.columnCount()):
@@ -609,6 +654,24 @@ class MainWindow(QMainWindow):
 
     def _show_viewer(self, node):
         nodes = self._selected_nodes()
+        single = len(nodes) == 1 and isinstance(node, Analysis)
+        is_map = single and node.is_map
+        is_line = single and node.is_line
+        self.tabs.setTabVisible(self.tabs.indexOf(self.map_scroll), is_map)
+        self.tabs.setTabVisible(self.tabs.indexOf(self.line_scroll), is_line)
+        if is_map or is_line:
+            self._field = None
+            self._view = None
+            self._spectra = []
+            if is_map:
+                self._line_an = None
+                self._open_map(node)
+            else:
+                self._map_an = None
+                self._open_line(node)
+            return
+        self._map_an = self._line_an = None
+        self._clear_view_state()
         if len(nodes) == 1 and isinstance(node, Field) and node.image is not None:
             self._spectra = []
             if node is not self._field:
@@ -660,6 +723,273 @@ class MainWindow(QMainWindow):
             f"{'. ' + '; '.join(rec['notes'][1:]) if len(rec['notes']) > 1 else ''}.")
         self.canvas.draw_idle()
 
+    # ------------------------------------------------------ maps and line scans
+    def _field_of(self, an: Analysis) -> Field | None:
+        for _, f, a in self.project.iter_analyses() if self.project else []:
+            if a is an:
+                return f
+        return None
+
+    def _switch_to(self, tab):
+        """Show the map / line controls unless the user is reading Quant, Raw or Flags."""
+        if self.tabs.currentWidget() in (self.spec_scroll, self.image_scroll, self.map_scroll, self.line_scroll,
+                                         self.table):
+            self.tabs.setCurrentWidget(tab)
+
+    def _open_map(self, an: Analysis):
+        if an is not self._map_an:
+            self._map_an = an
+            self._map_region = None
+            self._map_spec = an.spectrum
+            m = an.map_data
+            self.map_panel.set_layers(map_layers(m))
+            cube_mb = m.n_lines * m.n_points * m.n_channels * m.spd.dtype.base.itemsize / 1e6
+            self.map_panel.info.setText(
+                f"{m.n_points} × {m.n_lines} pixels of {m.pixel_um_x:.4g} × {m.pixel_um_y:.4g} µm; {m.n_channels} "
+                f"channels per pixel (to {m.energy_kev[-1]:.2f} keV); dwell {m.dwell_us:g} µs × {m.n_frames} "
+                f"frame(s); live time {m.nominal_live_time_s:g} s (nominal). The {cube_mb:,.0f} MB spectrum cube "
+                f"stays in the file: pixel and box spectra are read from it on demand.")
+            self._map_region_label()
+        self._switch_to(self.map_scroll)
+        self._draw_map()
+
+    def _map_region_label(self):
+        if self._map_region is None:
+            self.map_panel.region_label.setText("Showing: whole map (stored sum spectrum).")
+        else:
+            self.map_panel.region_label.setText(f"Showing: {self._map_spec.label.split(', ', 1)[-1]} "
+                                                f"(sum of the stored pixel spectra).")
+
+    def _draw_map(self):
+        an = self._map_an
+        if an is None:
+            return
+        m = an.map_data
+        layer = self.map_panel.current_layer()
+        if layer is None:
+            self._show_empty("This map stores no layer to draw")
+            return
+        self.figure.clear()
+        self.figure.set_facecolor("white")
+        self.figure.set_layout_engine("constrained")
+        try:
+            rec = draw_map_view(self.figure, m, layer, self.map_panel.cmap.currentText(), self._map_spec,
+                                self._map_region, self.map_panel.log_y.isChecked(), DEFAULT)
+        except ValueError as exc:
+            self.figure.clear()
+            self.figure.text(0.5, 0.5, str(exc), ha="center", va="center", wrap=True)
+            self.viewer_note.setText(f"Not drawn: {exc}")
+            log.warning("map view: %s", exc)
+            self.canvas.draw_idle()
+            return
+        self._view_axes = rec["axes"]
+        scale = ("stored colours" if layer == "phases" else
+                 f"colour scale {rec['vmin']:g}–{rec['vmax']:g} {rec['unit']} (min–max)")
+        whole = ("stored sum spectrum of the whole map" if self._map_region is None else
+                 f"sum of {self._map_spec.label.split(', ', 1)[-1]}, nominal live time {self._map_spec.live_time_s:g} s")
+        self.viewer_note.setText(f"{an.label}: {scale}; spectrum = {whole}"
+                                 f"{'; log counts (display)' if self.map_panel.log_y.isChecked() else ''}. "
+                                 f"Click a pixel or drag a box on the map. Data are not modified.")
+        self.canvas.draw_idle()
+
+    def _map_whole(self):
+        if self._map_an is None:
+            return
+        self._map_region = None
+        self._map_spec = self._map_an.spectrum
+        self._map_region_label()
+        self._draw_map()
+
+    def map_select(self, r0: int, r1: int, c0: int, c1: int):
+        """Spectrum of rows r0..r1-1, cols c0..c1-1 of the current map (a pixel when the box is 1 × 1)."""
+        an = self._map_an
+        m = an.map_data
+        r0, r1 = max(0, r0), min(m.n_lines, r1)
+        c0, c1 = max(0, c0), min(m.n_points, c1)
+        if r1 <= r0 or c1 <= c0:
+            return
+        n_mb = (r1 - r0) * (c1 - c0) * m.n_channels / 1e6
+        if n_mb > 50:
+            self.statusBar().showMessage(f"summing {(r1 - r0) * (c1 - c0)} pixel spectra ({n_mb:,.0f} MB of the cube)…")
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            self._map_spec = map_region_spectrum(an, r0, r1, c0, c1)
+        finally:
+            QApplication.restoreOverrideCursor()
+        self._map_region = (r0, r1, c0, c1)
+        self.statusBar().clearMessage()
+        self._map_region_label()
+        self._draw_map()
+
+    def _map_pixel_at(self, x_um: float, y_um: float) -> tuple[int, int]:
+        m = self._map_an.map_data
+        return int(np.floor(y_um / m.pixel_um_y)), int(np.floor(x_um / m.pixel_um_x))
+
+    def _on_press(self, event):
+        self._press = None
+        if event.button != 1 or self.mpl_toolbar.mode or event.inaxes is None or event.xdata is None:
+            return
+        if self._map_an is not None and event.inaxes is self._view_axes.get("map"):
+            self._press = (event.xdata, event.ydata)
+            self._drag = Rectangle((event.xdata, event.ydata), 0, 0, fill=False, lw=1.0, ls="--",
+                                   ec=DEFAULT.series(1)["color"])
+            event.inaxes.add_patch(self._drag)
+
+    def _on_drag(self, event):
+        if getattr(self, "_press", None) is None or event.xdata is None or event.inaxes is not self._view_axes.get("map"):
+            return
+        x0, y0 = self._press
+        self._drag.set_bounds(min(x0, event.xdata), min(y0, event.ydata), abs(event.xdata - x0), abs(event.ydata - y0))
+        self._last_drag = (event.xdata, event.ydata)
+        self.canvas.draw_idle()
+
+    def _on_release(self, event):
+        press, self._press = getattr(self, "_press", None), None
+        if press is not None and self._map_an is not None:
+            end = (event.xdata, event.ydata) if (event.inaxes is self._view_axes.get("map") and event.xdata is not None) \
+                else getattr(self, "_last_drag", press)
+            (ra, ca), (rb, cb) = self._map_pixel_at(*press), self._map_pixel_at(*end)
+            self._last_drag = None
+            self.map_select(min(ra, rb), max(ra, rb) + 1, min(ca, cb), max(ca, cb) + 1)
+            return
+        if (self._line_an is not None and event.button == 1 and not self.mpl_toolbar.mode and event.xdata is not None
+                and event.inaxes in self._view_axes.get("profiles", [])):
+            d = np.asarray(self._line_an.line_data.distance_um, dtype=np.float64)
+            self.line_panel.set_point(int(np.argmin(np.abs(d - event.xdata))))
+
+    def _open_line(self, an: Analysis):
+        if an is not self._line_an:
+            self._line_an = an
+            ln = an.line_data
+            self.line_panel.set_line([p.label for p in ln.profiles], ln.n_points)
+            self.line_panel.info.setText(
+                f"{ln.n_points} points over {ln.length_um:.4g} µm (step {ln.step_um:.4g} µm), dwell {ln.dwell_s:g} s "
+                f"per point; {ln.n_channels} channels per point (to {ln.energy_kev[-1]:.2f} keV). The image is the "
+                f"field's stored image (identical to LINEIMAGE in the verified file).")
+        self._switch_to(self.line_scroll)
+        self._draw_line()
+
+    def _draw_line(self):
+        an = self._line_an
+        if an is None:
+            return
+        ln = an.line_data
+        lp = self.line_panel
+        i = lp.current_point()
+        self._line_spec = an.spectrum if i is None else line_point_spectrum(an, i)
+        fld = self._field_of(an)
+        self.figure.clear()
+        self.figure.set_facecolor("white")
+        self.figure.set_layout_engine("constrained")
+        rec = draw_line_view(self.figure, ln, fld.image if fld is not None else None, lp.selected_labels(),
+                             lp.per_second.isChecked(), i, self._line_spec, lp.log_y.isChecked(), DEFAULT)
+        self._view_axes = rec["axes"]
+        what = "stored sum spectrum of the line" if i is None else f"point {i} at {float(ln.distance_um[i]):.3f} µm"
+        self.viewer_note.setText(f"{an.label}: profiles in {rec['unit']}"
+                                 f"{' (' + '; '.join(rec['processing']) + ')' if rec['processing'] else ' (as stored)'}; "
+                                 f"spectrum = {what}. Click a profile to pick a point. Data are not modified.")
+        self.canvas.draw_idle()
+
+    def _spectrum_readout(self, sp, e: float) -> str:
+        i = int(round((e * 1000 - sp.offset_ev) / sp.ev_per_channel))
+        if not 0 <= i < sp.n_channels:
+            return f"E = {e:.3f} keV (outside the acquired range)"
+        return f"E = {sp.energy_kev[i]:.3f} keV (ch {i}): counts {int(sp.counts[i])}"
+
+    def _mapline_motion(self, event) -> bool:
+        ax = event.inaxes
+        if ax is None or event.xdata is None:
+            return False
+        if self._map_an is not None:
+            if ax is self._view_axes.get("map"):
+                m = self._map_an.map_data
+                r, c = self._map_pixel_at(event.xdata, event.ydata)
+                if 0 <= r < m.n_lines and 0 <= c < m.n_points:
+                    layer = self.map_panel.current_layer()
+                    if layer == "phases":
+                        v = int(m.phase_colors[r, c])
+                        name = next((p.label for p in m.phases if p.color_argb == v), "unallocated"
+                                    if v == UNALLOCATED_ARGB else "no listed phase")
+                        val = f"phase colour 0x{v:08X} ({name})"
+                    else:
+                        arr, unit, _ = layer_values(m, layer)
+                        val = f"{arr[r, c]:g} {unit}"
+                    self.cursor_label.setText(f"x {event.xdata:.3f} µm, y {event.ydata:.3f} µm  |  pixel row {r}, "
+                                              f"col {c}: {val}")
+                return True
+            if ax is self._view_axes.get("spectrum"):
+                self.cursor_label.setText(self._spectrum_readout(self._map_spec, event.xdata))
+                return True
+            return True
+        if self._line_an is not None:
+            ln = self._line_an.line_data
+            if ax is self._view_axes.get("spectrum"):
+                self.cursor_label.setText(self._spectrum_readout(self._line_spec, event.xdata))
+            elif ax in self._view_axes.get("profiles", []):
+                d = np.asarray(ln.distance_um, dtype=np.float64)
+                i = int(np.argmin(np.abs(d - event.xdata)))
+                vals = ", ".join(f"{p.label} {int(p.counts[i])}" for p in ln.profiles
+                                 if p.label in self.line_panel.selected_labels())
+                self.cursor_label.setText(f"point {i} at {d[i]:.3f} µm: {vals} counts (click to show its spectrum)")
+            else:
+                self.cursor_label.setText(f"x {event.xdata:.3f} µm, y {event.ydata:.3f} µm")
+            return True
+        return False
+
+    def _export_view_spectrum(self):
+        sp = self._map_spec if self._map_an is not None else self._line_spec if self._line_an is not None else None
+        if sp is None or self.project is None:
+            return
+        base = self._ask_save("Spectrum (CSV + EMSA/MSA)", "CSV (*.csv)",
+                              f"{safe_name(sp.label.replace(' / ', '__').replace(', ', '__'))}.csv")
+        if base is None:
+            return
+        proc = [sp.header["derived"]] if "derived" in sp.header else None
+        files = [write_spectrum_csv(sp, base.with_suffix(".csv"), processing=proc),
+                 write_msa(sp, base.with_suffix(".msa"))]
+        self.statusBar().showMessage(f"wrote {files[0].name} and {files[1].name} → {base.parent}")
+
+    def _export_map_set(self):
+        an = self._map_an
+        if an is None:
+            return
+        out = self._ask_dir()
+        if out is None:
+            return
+        stem = f"{safe_name(an.h5path.rsplit('/', 2)[-2])}__{safe_name(an.name)}"
+        self.statusBar().showMessage(f"exporting {an.label}…")
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            files = export_map(an.map_data, out, stem, MapFigureOptions(title=an.label),
+                               cube_npy=self.map_panel.cube.isChecked())
+        except OSError as exc:
+            QMessageBox.warning(self, APP_NAME, f"Could not write to {out}: {exc}")
+            return
+        finally:
+            QApplication.restoreOverrideCursor()
+        self.statusBar().showMessage(f"wrote {len(files)} files ({stem}_*) → {out}")
+
+    def _export_line(self):
+        an = self._line_an
+        if an is None:
+            return
+        out = self._ask_dir()
+        if out is None:
+            return
+        stem = f"{safe_name(an.h5path.rsplit('/', 2)[-2])}__{safe_name(an.name)}"
+        try:
+            files = export_line(an.line_data, out, stem, LineFigureOptions(title=an.label,
+                                                                           labels=self.line_panel.selected_labels(),
+                                                                           per_second=self.line_panel.per_second.isChecked()))
+        except OSError as exc:
+            QMessageBox.warning(self, APP_NAME, f"Could not write to {out}: {exc}")
+            return
+        self.statusBar().showMessage(f"wrote {len(files)} files ({stem}_*) → {out}")
+
+    def _clear_view_state(self):
+        self._view_axes = {}
+        self._press = None
+
     def _crop_to_view(self):
         if self._field is None or self._view is None or not self.figure.axes:
             return
@@ -692,6 +1022,8 @@ class MainWindow(QMainWindow):
         self.canvas.draw_idle()
 
     def _redraw(self):
+        if self._map_an is not None or self._line_an is not None:
+            return  # the map / line view has its own spectrum; spectrum-tab settings do not apply
         if not self._spectra:
             if not any(isinstance(n, Field) for n in self._selected_nodes()):
                 self._show_empty()
@@ -717,6 +1049,8 @@ class MainWindow(QMainWindow):
         self.canvas.draw_idle()
 
     def _on_motion(self, event):
+        if self._mapline_motion(event):
+            return
         if self._field is not None and self._view is not None and event.inaxes is not None and event.xdata is not None:
             v = self._view
             xr, yr = view_to_raw_xy(event.xdata / v.pixel_um_x, event.ydata / v.pixel_um_y, v.raw_shape, v.geometry)
@@ -943,6 +1277,10 @@ class MainWindow(QMainWindow):
             menu.addAction("Show image", lambda: self.tree.setCurrentItem(item))
             menu.addAction("Export raw TIFF…", lambda: (self.tree.setCurrentItem(item), self._export_tiff()))
             menu.addAction("Export annotated figure…", lambda: (self.tree.setCurrentItem(item), self._export_micrograph()))
+        if isinstance(node, Analysis) and node.is_map:
+            menu.addAction("Export map set…", lambda: (self.tree.setCurrentItem(item), self._export_map_set()))
+        elif isinstance(node, Analysis) and node.is_line:
+            menu.addAction("Export line…", lambda: (self.tree.setCurrentItem(item), self._export_line()))
         if self._selected_analyses():
             menu.addAction("Show spectra of the selection", lambda: self._show_viewer(self._selected_node()))
             menu.addAction("Export spectra CSV + MSA…", self._export_spectrum_data)
@@ -995,7 +1333,15 @@ class MainWindow(QMainWindow):
     def canvas_menu(self) -> QMenu:
         menu = QMenu(self)
         menu.setToolTipsVisible(True)
-        if self._field is not None:
+        if self._map_an is not None:
+            menu.addAction("Whole-map spectrum", self._map_whole)
+            menu.addAction("Export spectrum (CSV + MSA)…", self._export_view_spectrum)
+            menu.addAction("Export map set…", self._export_map_set)
+        elif self._line_an is not None:
+            menu.addAction("Line sum spectrum", lambda: self.line_panel.set_point(None))
+            menu.addAction("Export spectrum (CSV + MSA)…", self._export_view_spectrum)
+            menu.addAction("Export line…", self._export_line)
+        elif self._field is not None:
             menu.addAction("Export figure…", self._export_micrograph)
             menu.addAction("Export raw TIFF…", self._export_tiff)
             menu.addAction("Crop to zoom", self._crop_to_view)

@@ -6,10 +6,15 @@ fact the user should know -> "info". Nothing is corrected.
 
 from __future__ import annotations
 
+import dataclasses
+import logging
+
 import numpy as np
 
-from ..io.model import Analysis
+from ..io.model import Analysis, Spectrum
 from .checks import Flag
+
+log = logging.getLogger("edspresso.core")
 
 # Reporting threshold (not a physical constant): mean counts per pixel of the first and last quarter of map rows
 # differing by more than this fraction is reported (beam current drift, charging, or a partial last frame).
@@ -74,3 +79,44 @@ def check_line(an: Analysis) -> list[Flag]:
 
 def map_flags(an: Analysis) -> list[Flag]:
     return check_map(an) + check_line(an)
+
+
+# ---------------------------------------------------------------- spectra of pixels, regions and line points
+def _derived(an: Analysis, counts: np.ndarray, energy_kev: np.ndarray, live_time_s: float, label: str, source: str,
+             note: str) -> Spectrum:
+    """A Spectrum for part of a map or line: the acquisition header of the analysis (kV, WD, angles, calibration)
+    with the summed counts. The whole-acquisition count rate does not apply to a part and is set to NaN."""
+    sp = an.spectrum
+    return dataclasses.replace(sp, counts=counts, energy_kev=energy_kev, live_time_s=live_time_s,
+                               count_rate_kcps=float("nan"), dead_time_recorded=None,
+                               header={**sp.header, "derived": note}, source=source, label=label)
+
+
+def map_region_spectrum(an: Analysis, r0: int, r1: int, c0: int, c1: int) -> Spectrum:
+    """Sum of the pixel spectra in rows r0..r1-1, columns c0..c1-1 of a map (streamed from SPD, int64 counts).
+
+    Live time = pixels x dwell x frames: nominal, like the map's own (FORMAT.md 8). Channels: those of SPD, which
+    stop below the stored sum spectrum's last channel.
+    """
+    m = an.map_data
+    counts = m.region_spectrum(r0, r1, c0, c1)
+    n_px = (r1 - r0) * (c1 - c0)
+    lt = n_px * m.dwell_us * 1e-6 * m.n_frames
+    where = (f"pixel row {r0}, col {c0}" if n_px == 1 else
+             f"rows {r0}–{r1 - 1}, cols {c0}–{c1 - 1} ({n_px} px)")
+    log.info("map spectrum %s: %s, %d counts, nominal live time %.6g s", an.h5path, where, int(counts.sum()), lt)
+    return _derived(an, counts, m.energy_kev, lt, f"{an.label}, {where}",
+                    f"{m.source}[{r0}:{r1}, {c0}:{c1}] summed over pixels",
+                    f"sum of SPD pixel spectra, {where}; live time nominal = {n_px} px x {m.dwell_us:g} us x "
+                    f"{m.n_frames} frames")
+
+
+def line_point_spectrum(an: Analysis, i: int) -> Spectrum:
+    """Spectrum of point i of a line scan, as stored (LSD); live time = the dwell per point (FORMAT.md 9, H strong)."""
+    ln = an.line_data
+    if not 0 <= i < ln.n_points:
+        raise IndexError(f"point {i} outside 0..{ln.n_points - 1}")
+    d = float(ln.distance_um[i])
+    return _derived(an, np.asarray(ln.spectra[i], dtype=np.int64), ln.energy_kev, ln.dwell_s,
+                    f"{an.label}, point {i} ({d:.3f} µm)", f"{ln.source}[0, {i}]",
+                    f"LSD point {i} at {d:.4f} um along the line; live time = dwell per point {ln.dwell_s:g} s")

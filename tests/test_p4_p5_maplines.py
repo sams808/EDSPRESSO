@@ -126,6 +126,37 @@ def test_exports(synth, tmp_path):
     assert [int(r[2]) for r in rows[1:]] == first.counts.tolist()
 
 
+def test_metadata_of_maps_and_lines(synth):
+    from edspresso.core.metadata import node_entries
+    for _, _, a in synth.iter_analyses():
+        e = {x.quantity: x for x in node_entries(a)}
+        assert e["Dead-time fraction (derived)"].value is None  # a sum over many dwells has no single dead time
+        assert e["Scan duration (derived)"].value is None
+        if a.is_line:
+            ln = a.line_data
+            assert e["Line start, end"].value == pytest.approx((*ln.start_um, *ln.end_um))
+            assert e["Points"].value == ln.n_points
+        if a.is_map:
+            assert e["Pixels (x × y)"].value == (20, 16)
+
+
+def test_region_and_point_spectra(synth):
+    from edspresso.core.mapline import line_point_spectrum, map_region_spectrum
+    m_an = _one(synth, lambda a: a.is_map)
+    m = m_an.map_data
+    sp = map_region_spectrum(m_an, 1, 4, 2, 7)
+    assert np.array_equal(sp.counts, m.region_spectrum(1, 4, 2, 7))
+    assert sp.n_channels == m.n_channels and np.array_equal(sp.energy_kev, m.energy_kev)
+    assert sp.live_time_s == pytest.approx(15 * m.dwell_us * 1e-6 * m.n_frames)
+    assert np.isnan(sp.count_rate_kcps) and sp.hv_kv == m_an.spectrum.hv_kv
+    assert m_an.spectrum.counts is not sp.counts and "derived" not in m_an.spectrum.header  # the original is untouched
+    l_an = _one(synth, lambda a: a.is_line)
+    p = line_point_spectrum(l_an, 5)
+    assert np.array_equal(p.counts, l_an.line_data.spectra[5]) and p.live_time_s == l_an.line_data.dwell_s
+    with pytest.raises(IndexError):
+        line_point_spectrum(l_an, l_an.line_data.n_points)
+
+
 # ------------------------------------------------------------------ real file
 @pytest.fixture(scope="module")
 def sample2():
