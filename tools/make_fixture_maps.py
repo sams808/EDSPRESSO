@@ -233,6 +233,16 @@ def build_line(src, dst_field):
     copy_attrs(csv_src, d)
 
 
+def compact(src_path: Path, dst_path: Path) -> None:
+    """Copy every object into a fresh file. HDF5 never reclaims the space of an overwritten attribute: the real names
+    and ids replaced by `anonymise` would otherwise stay in the file's free space as raw bytes."""
+    with h5py.File(src_path, "r") as src, h5py.File(dst_path, "w") as dst:
+        for k, v in src.attrs.items():
+            dst.attrs[k] = v
+        for k in src:
+            src.copy(src[k], dst, name=k)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("real", type=Path)
@@ -241,7 +251,8 @@ def main():
     ap.add_argument("--map", default="Area 4/Live Map 2")
     ap.add_argument("--line", default="Area 5/LineScan 1")
     args = ap.parse_args()
-    with h5py.File(args.real.resolve(), "r") as rf, h5py.File(args.out, "w") as wf:
+    draft = args.out.with_name(args.out.stem + ".draft.edaxh5")
+    with h5py.File(args.real.resolve(), "r") as rf, h5py.File(draft, "w") as wf:
         proj_src = next(v for v in rf.values() if isinstance(v, h5py.Group))
         spec_src = next(v for v in proj_src.values() if isinstance(v, h5py.Group))
         proj = wf.create_group("SynthMaps")
@@ -256,6 +267,8 @@ def main():
             builder(spec_src[fname][aname], fld)
             anonymise(fld, fname)
             fld[aname].attrs["Id"] = np.array([next(SYNTH_IDS)], dtype=object)
+    compact(draft, args.out)
+    draft.unlink()
     print(f"wrote {args.out} ({args.out.stat().st_size} bytes) from {args.real.resolve()} (opened read-only)")
 
 
