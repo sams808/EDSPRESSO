@@ -24,6 +24,7 @@ dependencies = [
 [project.optional-dependencies]
 fast = ["pyqtgraph>=0.13"]
 test = ["pytest>=7"]
+build = ["pyinstaller>=6.11"]  # frozen apps: packaging/ (pins in packaging/constraints.txt)
 
 [project.scripts]
 edspresso = "edspresso.cli:main"
@@ -35,7 +36,7 @@ version = { attr = "edspresso.__version__" }
 include = ["edspresso*"]
 
 [tool.setuptools.package-data]
-edspresso = ["data/*.json", "data/*.mplstyle"]
+edspresso = ["data/*.json", "data/*.mplstyle", "data/*.edaxh5", "data/*.png"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

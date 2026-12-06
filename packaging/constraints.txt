@@ -1,0 +1,40 @@
+# Pins for the FROZEN builds (packaging/build_win.bat, packaging/build_mac.sh, .github/workflows/build.yml):
+#   pip install ".[build]" -c packaging/constraints.txt
+# Every package that a clean `pip install ".[build]"` resolved on 2026-12-06 (Windows, Python 3.12, PySide6 held at
+# 6.11.3). A constraint only pins a package that something requires, so the macOS-only and Windows-only build tools
+# below are harmless elsewhere. Raise a pin deliberately, after a green build.yml run with the new version (ci.yml
+# installs without pins and sees new releases first).
+#
+# PySide6 stays at 6.11.3 for the frozen apps (lessons from AURORA, 2026-11):
+#   6.12.x macOS wheels are built for macOS 26 (LC_BUILD_VERSION minos 26.0; Finder refuses the app on macOS 15 with
+#   error -10825); 6.11.3 needs macOS 15.0, measured by packaging/macos_minos.py on every macOS build.
+#   6.12.0 Linux wheels lose a reference to True at every Signal.emit (py3.11 aborts); 6.12.1 insets spin-box text.
+PySide6==6.11.3
+PySide6-Essentials==6.11.3
+PySide6-Addons==6.11.3
+shiboken6==6.11.3
+numpy==2.5.5
+scipy==1.18.1
+h5py==3.16.0
+matplotlib==3.11.2
+tifffile==2026.11.26
+openpyxl==3.1.5
+et-xmlfile==2.0.0
+xraylib==4.3.0
+contourpy==1.4.0
+cycler==0.12.1
+fonttools==4.69.1
+kiwisolver==1.5.1
+packaging==26.4
+pillow==13.0.0
+pyparsing==3.3.3
+python-dateutil==4.0.0
+tzdata==2026.6
+# build tools (not bundled: packaging/edspresso.spec excludes them)
+pyinstaller==6.22.3
+pyinstaller-hooks-contrib==2026.10
+altgraph==0.17.5
+setuptools==84.2.1
+macholib==1.16.4; sys_platform == "darwin"
+pefile==2024.8.26; sys_platform == "win32"
+pywin32-ctypes==0.2.3; sys_platform == "win32"

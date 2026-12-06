@@ -113,6 +113,32 @@ def enable_copy_menu(widget: QWidget):
         lambda pos: copy_menu(widget).exec(widget.viewport().mapToGlobal(pos)))
 
 
+def open_folder_command(path, platform: str | None = None) -> list[str]:
+    """The system command that shows a folder: Finder (`open`) on macOS, `xdg-open` on Linux, Explorer on Windows."""
+    import sys
+    platform = platform or sys.platform
+    if platform == "darwin":
+        return ["open", str(path)]
+    if platform == "win32":
+        return ["explorer", str(path)]
+    return ["xdg-open", str(path)]
+
+
+def open_folder(path) -> bool:
+    """Show a folder in the system file browser. Qt's own route first; the platform command if Qt declines.
+    True when one of them was started."""
+    import subprocess
+    from PySide6.QtCore import QUrl
+    from PySide6.QtGui import QDesktopServices
+    if QDesktopServices.openUrl(QUrl.fromLocalFile(str(path))):
+        return True
+    try:
+        subprocess.Popen(open_folder_command(path), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return True
+    except OSError:
+        return False
+
+
 def wrapping_label(text: str = "", name: str | None = None) -> QLabel:
     """Word-wrapped label that never forces the window wider (horizontal policy Ignored)."""
     lab = QLabel(text)

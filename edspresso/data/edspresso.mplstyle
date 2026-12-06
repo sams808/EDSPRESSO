@@ -1,5 +1,6 @@
 # edspresso default plot style. Override any key in <config dir>/user.mplstyle
-# (Windows: %APPDATA%\edspresso\user.mplstyle).
+# (Windows: %APPDATA%\edspresso\user.mplstyle; macOS: ~/Library/Application Support/edspresso/user.mplstyle;
+# Linux: ~/.config/edspresso/user.mplstyle; Tools > Open settings folder opens it).
 font.family: sans-serif
 font.sans-serif: Arial, DejaVu Sans
 font.size: 8

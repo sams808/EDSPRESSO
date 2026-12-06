@@ -1,0 +1,30 @@
+EDSPRESSO on macOS: the first launch
+====================================
+
+EDSPRESSO needs macOS @MIN_MACOS@ (Sequoia) or later. Use the arm64 disk image on a Mac with Apple silicon (M1 and
+later) and the x86_64 disk image on an Intel Mac.
+
+The simplest way, with no security message at all: open Terminal (Command-Space, type Terminal, Return), type
+  bash
+followed by a space, drag install_mac.sh from this window onto the Terminal window, and press Return. The script
+copies EDSPRESSO into Applications, checks it and opens it.
+
+Or by hand:
+
+1. Drag EDSPRESSO into the Applications folder (the shortcut next to it in this window).
+
+2. Open EDSPRESSO from Applications. EDSPRESSO is free software that is not notarised by Apple, so the first time
+   macOS stops it with a message such as "Apple could not verify EDSPRESSO is free of malware". Click Done
+   (not Move to Trash). Then open System Settings > Privacy & Security, scroll down to the Security section,
+   click "Open Anyway" next to the message about EDSPRESSO, and confirm with your password or Touch ID.
+   This is needed once; afterwards EDSPRESSO opens normally.
+
+   Alternative (Terminal), the same effect:
+     xattr -dr com.apple.quarantine /Applications/EDSPRESSO.app
+
+3. If macOS says EDSPRESSO "is damaged and can't be opened", the file was altered on the way; get the disk image
+   again and compare it with SHA256SUMS.txt (shasum -a 256 <file>).
+
+Double-click an .edaxh5 file in Finder, or drop it on EDSPRESSO in the Dock, to open it. Raw .edaxh5 files are
+opened read-only, never changed. Settings live in ~/Library/Application Support/edspresso (Tools > Open settings
+folder). LICENSE and THIRD_PARTY_LICENSES.txt next to this note hold the licences.
