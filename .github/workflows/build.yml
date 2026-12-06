@@ -21,8 +21,6 @@ on:
   workflow_dispatch:
   push:
     tags: ["v*"]
-    branches: [packaging-mac-ci]   # TEMPORARY: build.yml is not on main yet, so it cannot be dispatched; removed before merge
-
 concurrency:
   group: build-${{ github.ref }}
   cancel-in-progress: true
