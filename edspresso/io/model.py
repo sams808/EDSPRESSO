@@ -22,8 +22,12 @@ from .h5util import RawNode, describe, read_record
 
 log = logging.getLogger("edspresso.io")
 
-# SamplingRegionType codes verified so far (FORMAT.md 5). Others are shown as "type <n>".
-SAMPLING_REGION_TYPES = {4: "Full Area"}
+# SamplingRegionType codes verified so far (FORMAT.md 5, 7). Others are shown as "type <n>".
+# 4 covers both Full Area and Selected Area: the REGION rectangle tells them apart (`Analysis.kind`).
+SAMPLING_REGION_TYPES = {1: "Spot", 2: "Line scan", 4: "Area", 5: "Map"}
+FULL_REGION = (0.0, 0.0, 1.0, 1.0)
+# A quant record whose weight values sum to 100 within this is in percent (FORMAT.md 5); fractions sum to 1.
+PERCENT_SUM_TOLERANCE = 1e-3
 
 
 def _ts(attrs: dict[str, Any], key: str = "TimeStamp") -> datetime | None:
@@ -112,6 +116,7 @@ class QuantResult:
     bg_windows_kev: list[tuple[float, float]]
     raw: dict[str, Any]
     source: str
+    processing: list[str] = field(default_factory=list)  # conversions applied to the stored values (shown in GUI)
 
     @property
     def symbols(self) -> list[str]:
@@ -120,16 +125,67 @@ class QuantResult:
 
 @dataclass(eq=False)
 class Analysis(Node):
-    KNOWN = ("HOSTPARAMS", "REGION", "SPC", "SPCXML")
+    KNOWN = ("HOSTPARAMS", "REGION", "SPC", "SPCXML",
+             # maps (FORMAT.md 8)
+             "SPD", "CPS", "ROIs", "PHASES", "MAPIMAGE", "MAPIMAGECOLLECTIONPARAMS", "MAPIMAGEIPR",
+             "ELEMENTOVRLAYIMGCOLLECTIONPARAMS", "PHASEOVERLAYDAT", "PHASEOVERLAYIMG", "PHASEOVERLAYIPR",
+             "PHASEOVRLAYIMGCOLLECTIONPARAMS",
+             # line scans (FORMAT.md 9)
+             "LSD", "CSV", "IPR", "LINEIMAGE", "LINEMAPIMAGECOLLECTIONPARAMS")
 
     @property
     def sampling_region_type(self) -> int | None:
         return self.attrs.get("SamplingRegionType")
 
     @property
+    def is_map(self) -> bool:
+        return f"{self.h5path}/SPD" in self._file
+
+    @property
+    def is_line(self) -> bool:
+        return f"{self.h5path}/LSD" in self._file
+
+    @property
     def kind(self) -> str:
         t = self.sampling_region_type
+        if t == 4:
+            r = self.region or {}
+            rect = tuple(float(r.get(k, -1)) for k in ("X", "Y", "Width", "Height"))
+            return "Full Area" if rect == FULL_REGION else "Selected Area"
         return SAMPLING_REGION_TYPES.get(t, f"type {t}")
+
+    @property
+    def region_um(self) -> dict[str, float] | None:
+        """REGION in micrometres of the field (fractions x field size; FORMAT.md 7: H strong for areas and spots,
+        V for line scans). Keys: x, y (spot); x, y, width, height (area); x1, y1, x2, y2 (line)."""
+        r = self.region
+        parent = self._file[self.h5path].parent
+        if not r or "FOVIMAGECOLLECTIONPARAMS" not in parent:
+            return None
+        p = read_record(parent["FOVIMAGECOLLECTIONPARAMS"])
+        fw, fh = float(p["mmFieldWidth"]) * 1000.0, float(p["mmFieldHeight"]) * 1000.0
+        if "X1" in r:
+            return {"x1": r["X1"] * fw, "y1": r["Y1"] * fh, "x2": r["X2"] * fw, "y2": r["Y2"] * fh}
+        out = {"x": r["X"] * fw, "y": r["Y"] * fh}
+        if "Width" in r:
+            out.update(width=r["Width"] * fw, height=r["Height"] * fh)
+        return out
+
+    @cached_property
+    def map_data(self):
+        """MapData for a spectrum map (lazy cube), else None."""
+        if not self.is_map:
+            return None
+        from .mapline import read_map
+        return read_map(self._file, self.h5path)
+
+    @cached_property
+    def line_data(self):
+        """LineData for a line scan, else None."""
+        if not self.is_line:
+            return None
+        from .mapline import read_line
+        return read_line(self._file, self.h5path)
 
     @property
     def scan_end(self) -> datetime | None:
@@ -193,17 +249,32 @@ class Analysis(Node):
         rec = read_record(self._file[path])
         n = int(rec["NumberofPeakStrips"])
         nb = int(rec["NumberOfBackGroundRegions"])
+        wt = np.asarray(rec["WeightFractions"][:n], dtype=np.float64)
+        net = np.asarray(rec["NetIntensities"][:n], dtype=np.float64)
+        processing = []
+        # Some map quant records store weight PERCENT (sum exactly 100) and net intensities in counts; verified on
+        # MapsSample against the APEX report an APEX report (FORMAT.md 5, "Two quant conventions").
+        if n and abs(float(wt.sum()) - 100.0) < PERCENT_SUM_TOLERANCE:
+            wt = wt / 100.0
+            processing.append(f"WeightFractions stored as percent (sum {float(rec['WeightFractions'][:n].sum()):.4f}):"
+                              " divided by 100")
+            lt = float(self.spc_header.get("LiveTime", 0.0)) if self.spc_header else 0.0
+            if lt > 0:
+                net = net / lt
+                processing.append(f"NetIntensities stored as counts in this convention: divided by the live time "
+                                  f"{lt:g} s to give counts per second (FORMAT.md 5: hypothesis, strong)")
         q = QuantResult(
             z=np.asarray(rec["Atoms"][:n], dtype=int),
             shell=[units.shell_name(s) for s in rec["Shells"][:n]],
-            net_cps=np.asarray(rec["NetIntensities"][:n], dtype=np.float64),
+            net_cps=net,
             net_rel_err=np.asarray(rec["IntensityErrors"][:n], dtype=np.float64),
-            wt_frac=np.asarray(rec["WeightFractions"][:n], dtype=np.float64),
+            wt_frac=wt,
             wt_rel_unc=np.asarray(rec["Uncertainities"][:n], dtype=np.float64),
             bg_windows_kev=[(float(a), float(b)) for a, b in zip(rec["StartEnergy"][:nb], rec["EndEnergy"][:nb])],
-            raw=rec, source=f"{Path(self._file.filename).resolve()}::{path}",
+            raw=rec, source=f"{Path(self._file.filename).resolve()}::{path}", processing=processing,
         )
-        log.info("quant %s: %d elements, %d background windows", path, n, nb)
+        log.info("quant %s: %d elements, %d background windows%s", path, n, nb,
+                 f"; {'; '.join(processing)}" if processing else "")
         return q
 
     @property

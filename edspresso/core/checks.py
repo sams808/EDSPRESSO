@@ -63,7 +63,10 @@ def check_field(fld: Field) -> list[Flag]:
 def check_analysis(an: Analysis) -> list[Flag]:
     out: list[Flag] = []
     w = an.h5path
-    if an.attrs.get("IsScanSuccessful", 1) != 1:
+    if an.is_map or an.is_line:  # these explain IsScanSuccessful themselves (core/mapline.py)
+        from .mapline import map_flags
+        out += map_flags(an)
+    elif an.attrs.get("IsScanSuccessful", 1) != 1:
         out.append(Flag("warning", w, f"IsScanSuccessful = {an.attrs.get('IsScanSuccessful')}"))
     sp = an.spectrum
     if sp is not None:
@@ -77,12 +80,17 @@ def check_analysis(an: Analysis) -> list[Flag]:
         for z, line, e in sp.peak_ids:
             if not e0 <= e <= e1:
                 out.append(Flag("error", w, f"peak ID {symbol(z)} {line} at {e:.3f} keV outside acquired range {e0:.3f}-{e1:.3f} keV"))
+        if sp.count_rate_kcps == 0 and sp.counts.sum() > 0:
+            out.append(Flag("info", w, "count rate not recorded (SPC.CountRate = 0)"))
         if sp.dead_time_recorded is None:
             out.append(Flag("info", w, "dead time not recorded (SPC.DeadTime = 0)"))
-        if sp.live_time_s > sp.preset_value_s > 0:
+        # maps and lines store PresetValue 10 with a nominal live time (FORMAT.md 8-9): not comparable
+        if sp.live_time_s > sp.preset_value_s > 0 and not (an.is_map or an.is_line):
             out.append(Flag("warning", w, f"live time {sp.live_time_s:.3f} s exceeds preset {sp.preset_value_s} s"))
     q = an.quant
     if q is not None and q.z.size:
+        for step in q.processing:
+            out.append(Flag("info", w, f"quant: {step}"))
         s = float(q.wt_frac.sum())
         if abs(s - 1.0) > WT_SUM_TOLERANCE:
             out.append(Flag("warning", w, f"weight fractions sum to {s:.4f} (|sum-1| > {WT_SUM_TOLERANCE})"))

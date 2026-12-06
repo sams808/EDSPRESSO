@@ -9,3 +9,4 @@ processed/
 figures/
 *.edaxh5
 !tests/data/*.edaxh5
+.claude/

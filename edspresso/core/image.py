@@ -225,7 +225,7 @@ class RegionShape:
     """An analysis position in raw pixel-edge coordinates."""
 
     analysis: str
-    kind: str  # "area" (only kind verified so far)
+    kind: str  # "area" | "spot" (width = height = 0) | "line" (from (x, y) to (x + width, y + height))
     x: float
     y: float
     width: float
@@ -240,22 +240,41 @@ class RegionShape:
 def analysis_regions(analyses: list[Analysis], raw_shape: tuple[int, ...]) -> tuple[list[RegionShape], list[str]]:
     """REGION -> shapes for the analyses that can be drawn; notes for those that cannot.
 
-    Only SamplingRegionType 4 (Full Area) is known; REGION read as fractions of the field
-    (FORMAT.md 5, hypothesis). Other types are not drawn until a sample file shows their layout.
+    REGION is read as fractions of the field (FORMAT.md 7): verified for line scans (their length equals the stored
+    distance), hypothesis (strong) for areas and spots. Maps carry no REGION; their SPD says whether they cover the
+    whole field (FORMAT.md 8).
     """
     rows, cols = raw_shape[:2]
     shapes, notes = [], []
     for a in analyses:
         reg = a.region
+        if getattr(a, "is_map", False):
+            attrs = a._file[f"{a.h5path}/SPD"].attrs
+            rel = tuple(float(np.asarray(attrs.get(k, [np.nan])).reshape(-1)[0])
+                        for k in ("StartPointX", "StartPointY", "RelativeWidth", "RelativeHeight"))
+            if rel == (0.0, 0.0, 1.0, 1.0):
+                shapes.append(RegionShape(a.name, "area", 0.0, 0.0, float(cols), float(rows), covers_field=True,
+                                          source=f"{a.h5path}/SPD @StartPoint/@Relative* (whole field)"))
+            else:
+                notes.append(f"{a.name}: map placement {rel} (StartPointX/Y, RelativeWidth/Height) not verified "
+                             "on a sample, not drawn")
+            continue
         if reg is None:
             notes.append(f"{a.name}: no REGION dataset, not drawn")
             continue
-        if a.sampling_region_type != 4:
-            notes.append(f"{a.name}: SamplingRegionType {a.sampling_region_type} not documented yet "
-                         f"(REGION {reg}), not drawn")
-            continue
-        x, y, w, h = (float(reg[k]) for k in ("X", "Y", "Width", "Height"))
-        shapes.append(RegionShape(a.name, "area", x * cols, y * rows, w * cols, h * rows,
-                                  covers_field=(x, y, w, h) == (0.0, 0.0, 1.0, 1.0),
-                                  source=f"{a.h5path}/REGION (read as field fractions: FORMAT.md 5, hypothesis)"))
+        src = f"{a.h5path}/REGION (field fractions: FORMAT.md 7)"
+        if a.sampling_region_type == 4 and "Width" in reg:
+            x, y, w, h = (float(reg[k]) for k in ("X", "Y", "Width", "Height"))
+            shapes.append(RegionShape(a.name, "area", x * cols, y * rows, w * cols, h * rows,
+                                      covers_field=(x, y, w, h) == (0.0, 0.0, 1.0, 1.0), source=src))
+        elif a.sampling_region_type == 1 and "X" in reg:
+            shapes.append(RegionShape(a.name, "spot", float(reg["X"]) * cols, float(reg["Y"]) * rows, 0.0, 0.0,
+                                      covers_field=False, source=src))
+        elif a.sampling_region_type == 2 and "X1" in reg:
+            x1, y1, x2, y2 = (float(reg[k]) for k in ("X1", "Y1", "X2", "Y2"))
+            shapes.append(RegionShape(a.name, "line", x1 * cols, y1 * rows, (x2 - x1) * cols, (y2 - y1) * rows,
+                                      covers_field=False, source=src))
+        else:
+            notes.append(f"{a.name}: SamplingRegionType {a.sampling_region_type} with REGION fields "
+                         f"{sorted(reg)} not documented, not drawn")
     return shapes, notes

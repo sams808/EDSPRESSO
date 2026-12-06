@@ -38,9 +38,20 @@ def cmd_info(args) -> int:
                 for a in f.analyses:
                     sp = a.spectrum
                     line = f"    {a.name!r} [{a.kind}]"
+                    if a.is_map:
+                        m = a.map_data
+                        line += (f" {m.n_points} x {m.n_lines} px x {m.n_channels} ch, {m.pixel_um_x:.4f} um/px, "
+                                 f"{m.n_frames} frames x {m.dwell_us:g} us, {len(m.element_maps)} element maps, "
+                                 f"{len(m.phases)} phases\n     ")
+                    elif a.is_line:
+                        ln = a.line_data
+                        line += (f" {ln.n_points} points x {ln.n_channels} ch over {ln.length_um:.3f} um, "
+                                 f"dwell {ln.dwell_s:g} s, {len(ln.profiles)} profiles\n     ")
                     if sp is not None:
                         line += (f" {sp.collect_time:%Y-%m-%d %H:%M:%S}  {sp.hv_kv:.1f} kV  WD {sp.wd_mm:.2f} mm  "
-                                 f"LT {sp.live_time_s:.3f} s  {sp.count_rate_kcps:.2f} kcps  {sp.n_channels} ch x "
+                                 f"LT {sp.live_time_s:.3f} s  "
+                                 f"{f'{sp.count_rate_kcps:.2f} kcps' if sp.count_rate_kcps else 'count rate not recorded'}"
+                                 f"  {sp.n_channels} ch x "
                                  f"{sp.ev_per_channel:g} eV  [{' '.join(sp.elements)}]")
                     print(line)
                     for fl in check_field(f) + check_analysis(a):
@@ -64,6 +75,8 @@ def cmd_export(args) -> int:
             written += batch.export_quant(p, out)
         if args.all or args.images:
             written += batch.export_images(p, out)
+        if args.all or args.maps:
+            written += batch.export_maps_and_lines(p, out, cube_npy=args.cube)
         if args.roi:
             pairs = [tuple(r.split("/", 1)) for r in (args.ratio or [])]
             nominal = batch.read_nominal(args.nominal) if args.nominal else None
@@ -74,7 +87,7 @@ def cmd_export(args) -> int:
             print("--ratio needs --roi with both elements")
             return 2
         if not written:
-            print("nothing selected: use --metadata, --spectra, --quant, --images, --roi or --all")
+            print("nothing selected: use --metadata, --spectra, --quant, --images, --maps, --roi or --all")
             return 2
         for w in written:
             print(f"  wrote {w}")
@@ -105,7 +118,12 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("export", help="export metadata, spectra, quant tables, images, ROI tables and ratio plots")
     p.add_argument("file", type=Path)
     p.add_argument("--out", type=Path, help="output folder (default: sibling processed/<file stem>)")
-    p.add_argument("--all", action="store_true", help="metadata + spectra + quant + images")
+    p.add_argument("--all", action="store_true", help="metadata + spectra + quant + images + maps")
+    p.add_argument("--maps", action="store_true",
+                   help="maps: element / total / electron TIFFs, totals CSV, figure; line scans: profile and "
+                        "point-spectra CSVs, figure")
+    p.add_argument("--cube", action="store_true",
+                   help="with --maps: also write each spectrum cube as .npy (uint8, lines x points x channels)")
     p.add_argument("--metadata", action="store_true", help="per-analysis JSON + project summary CSV")
     p.add_argument("--spectra", action="store_true", help="per-analysis CSV, EMSA/MSA and figure; overlay figure")
     p.add_argument("--quant", action="store_true", help="EDAX quant as wt%%, at%%, oxide wt%% (XLSX + CSV)")

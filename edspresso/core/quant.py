@@ -68,7 +68,7 @@ def quant_table(q: QuantResult, label: str, valences: dict[str, int | None] | No
                 valence_files: list[str] | None = None) -> QuantTable:
     if valences is None:
         valences, valence_files = load_valences()
-    flags: list[Flag] = []
+    flags: list[Flag] = [Flag("info", label, step) for step in q.processing]
     aw = {int(z): xlines.atomic_weight(int(z)) for z in q.z}
     moles = {int(z): float(w) / aw[int(z)] for z, w in zip(q.z, q.wt_frac)}
     mol_tot = sum(moles.values())
@@ -114,6 +114,7 @@ def quant_table(q: QuantResult, label: str, valences: dict[str, int | None] | No
         oxide_sum_unnorm=ox_sum, o_measured_wt_frac=o_meas, o_stoich_wt_frac=o_stoich if ox_unnorm else None,
         excluded=excluded, flags=flags,
         sources={"wt_frac, uncertainties, net intensities": "EDAX SPCXML (file)",
+                 "processing of the stored values": list(q.processing),
                  "atomic weights": xlines.SOURCE, "oxide valences": valence_files or ["(given by caller)"],
                  "valences used": {r.symbol: valences.get(r.symbol) for r in rows if r.z != Z_O}},
     )

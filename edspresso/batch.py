@@ -66,6 +66,21 @@ def export_images(project: Project, out: Path, opts: MicrographOptions | None = 
     return written
 
 
+def export_maps_and_lines(project: Project, out: Path, cube_npy: bool = False) -> list[Path]:
+    """Per map: element/total/electron TIFFs, totals CSV, figure; per line scan: profile and spectra CSVs, figure."""
+    from .export.mapline import export_line, export_map
+    from .plot.mapline import LineFigureOptions, MapFigureOptions
+    written = []
+    for _, f, a in project.iter_analyses():
+        d = Path(out) / safe_name(f.name)
+        stem = f"{safe_name(f.name)}__{safe_name(a.name)}"
+        if a.is_map:
+            written += export_map(a.map_data, d, stem, MapFigureOptions(title=a.label), cube_npy=cube_npy)
+        elif a.is_line:
+            written += export_line(a.line_data, d, stem, LineFigureOptions(title=a.label))
+    return written
+
+
 def quant_tables(project: Project) -> list[QuantTable]:
     return [quant_table(a.quant, a.label) for a in analyses(project) if a.quant is not None]
 

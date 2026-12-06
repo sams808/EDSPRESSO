@@ -203,6 +203,22 @@ def _draw_regions(ax, fld: Field, view, opts: MicrographOptions, record: dict, a
         if s.covers_field and not opts.regions_full_field:
             record["notes"].append(f"{s.analysis}: covers the whole field, not outlined")
             continue
+        if s.kind in ("spot", "line"):
+            xs, ys = [s.x, s.x + s.width], [s.y, s.y + s.height]
+            xv, yv = raw_to_view_xy(xs, ys, view.raw_shape, view.geometry)
+            x_um, y_um = xv * view.pixel_um_x, yv * view.pixel_um_y
+            if s.kind == "spot":
+                ax.plot([x_um[0]], [y_um[0]], marker="+", markersize=9, mew=1.4, color=opts.region_color, zorder=3,
+                        clip_on=True)
+            else:
+                ax.plot(x_um, y_um, "-", color=opts.region_color, linewidth=1.2, zorder=3, clip_on=True)
+                ax.plot([x_um[0]], [y_um[0]], "o", ms=3, color=opts.region_color, zorder=3, clip_on=True)
+            ax.text(float(x_um[0]) + 0.01 * view.width_um, float(y_um[0]) - 0.01 * view.height_um, s.analysis,
+                    color=opts.region_color, fontsize=opts.scale_font_pt, ha="left", va="bottom", zorder=3,
+                    clip_on=True)
+            drawn.append({**s.to_dict(), "displayed_um": [float(x_um[0]), float(y_um[0]), float(x_um[-1]),
+                                                          float(y_um[-1])]})
+            continue
         xs = [s.x, s.x + s.width, s.x + s.width, s.x]
         ys = [s.y, s.y, s.y + s.height, s.y + s.height]
         xv, yv = raw_to_view_xy(xs, ys, view.raw_shape, view.geometry)
