@@ -107,7 +107,9 @@ class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.project: Project | None = None
-        self.setWindowTitle(f"{APP_NAME} {__version__}")
+        # Qt appends the application display name (" - EDSPRESSO") to every title on Windows and Linux: the title
+        # itself is only the open file (empty = the bare application name); the version is in Help > About
+        self.setWindowTitle("")
         self.setMinimumSize(*MIN_SIZE)
         self.resize(1500, 940)
         self.setAcceptDrops(True)
@@ -526,7 +528,7 @@ class MainWindow(QMainWindow):
         if self.project is not None:
             self.project.close()
         self.project = project
-        self.setWindowTitle(f"{APP_NAME} {__version__} — {project.path.name}")
+        self.setWindowTitle(project.path.name)
         self._field = None
         self._view = None
         self._spectra = []
