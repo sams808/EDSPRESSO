@@ -403,7 +403,10 @@ class MainWindow(QMainWindow):
         """Default docks: Project left, Elements right, Details below but hidden (opt-in: View > Details panel). On a
         window narrower than WIDE_PX the Elements panel shares the left side with Project (tabs) so the maps and
         spectra keep most of the width."""
-        wide = self.width() >= WIDE_PX
+        # side by side only when both docks leave the data at least 55 % of the window (macOS fonts make the periodic
+        # table wider than on Windows: there a 1500 px window is too narrow for it)
+        el_min = self.el_dock.widget().minimumWidth()
+        wide = self.width() >= WIDE_PX and self.width() - (240 + el_min + 24) >= 0.55 * self.width()
         for d, area in ((self.nav_dock, Qt.DockWidgetArea.LeftDockWidgetArea),
                         (self.el_dock, Qt.DockWidgetArea.RightDockWidgetArea if wide
                          else Qt.DockWidgetArea.LeftDockWidgetArea),
@@ -412,7 +415,7 @@ class MainWindow(QMainWindow):
             self.addDockWidget(area, d)
             d.show()
         if wide:
-            self.resizeDocks([self.nav_dock, self.el_dock], [240, 380], Qt.Orientation.Horizontal)
+            self.resizeDocks([self.nav_dock, self.el_dock], [240, max(380, el_min + 8)], Qt.Orientation.Horizontal)
         else:
             self.tabifyDockWidget(self.nav_dock, self.el_dock)
             self.nav_dock.raise_()
