@@ -8,6 +8,7 @@ Raw files are opened read-only and never modified.
 - **User manual**: [edspresso/data/USER_MANUAL.md](edspresso/data/USER_MANUAL.md) (also in the app: Help > User
   manual, F1)
 - **Installing**: [docs/INSTALL_WINDOWS.md](docs/INSTALL_WINDOWS.md), [docs/INSTALL_MAC.md](docs/INSTALL_MAC.md)
+  (Mac in one line: `curl -fsSL https://raw.githubusercontent.com/sams808/EDSPRESSO/main/packaging/install_mac.sh | bash`)
 - **File format notes**: [docs/FORMAT.md](docs/FORMAT.md)
 
 ## Command line
