@@ -1,0 +1,1107 @@
+"""Map explorer: every element map side by side, one map large with its colour bar, or an RGB composite; the spectrum
+of any pixel, box, lasso, phase or brightest fraction of a layer; a map of any energy band; profiles along a line.
+
+Layers come from the file (APEX element maps, total counts, electron image, phase image) or are recomputed from the
+spectrum cube in the background (marked elements without a stored map, energy bands, background-subtracted maps),
+all in one pass over the cube. The values are never altered: colour tables and levels are display-only.
+
+Element maps follow the marked elements: unmarking an element removes its map; "EDAX set" marks every element with a
+stored map (opening a map adds them to the marked elements).
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import logging
+
+import numpy as np
+from matplotlib.path import Path as MplPath
+from PySide6.QtCore import Qt
+from PySide6.QtGui import QActionGroup
+from PySide6.QtWidgets import (QHBoxLayout, QLabel, QMenu, QSizePolicy, QSplitter, QTabWidget, QToolButton,
+                               QVBoxLayout, QWidget)
+
+from ..profiles import ProfileLine, ProfilePanel
+
+from ...core import lines as xlines
+from ...core import maptools
+from ...core.mapline import map_region_spectrum
+from ...core.maptools import Layer
+from ...core.spectrum import fwhm_ev
+from ...io.elements import atomic_number, symbol
+from ...io.mapline import UNALLOCATED_ARGB
+from ...plot.mapline import phase_rgb
+from .. import theme
+from ..imagekit import TileCanvas, TileSpec, auto_levels, colormap, minmax_levels
+from ..plotkit import Curve, SpectrumPlot, edges_of, element_markers
+from .base import DocumentView, ExportOption, FigureRequest
+
+log = logging.getLogger("edspresso.gui")
+
+CMAPS = [("element", "Element colour", "Black to the element's colour (the colour it has in every view)"),
+         ("viridis", "Viridis", "Perceptually uniform, colour-blind safe"),
+         ("inferno", "Inferno", "Perceptually uniform, dark to bright"),
+         ("cividis", "Cividis", "Perceptually uniform, readable with colour-vision deficiency"),
+         ("gray", "Grey", "Black to white")]
+TOOLS = [("pick", "Pick", "Click a pixel for its spectrum; drag to pan"),
+         ("box", "Box", "Drag a rectangle: the summed spectrum of its pixels"),
+         ("lasso", "Lasso", "Draw around a region: the summed spectrum of the pixels inside"),
+         ("line", "Line", "Draw a line: the profile of the shown maps along it (Profile tab)")]
+
+
+def _z_of(sym: str) -> int | None:
+    try:
+        return atomic_number(sym)
+    except ValueError:
+        return None
+
+
+class MapView(DocumentView):
+    kind = "map"
+
+    def __init__(self, workspace, project, analysis):
+        super().__init__(workspace, project)
+        self.an = analysis
+        self.m = analysis.map_data
+        m = self.m
+        self.px = m.pixel_um_x if np.isfinite(m.pixel_um_x) and m.pixel_um_x > 0 else (
+            m.field_width_um / m.n_points if np.isfinite(m.field_width_um) else 1.0)
+        self.py = m.pixel_um_y if np.isfinite(m.pixel_um_y) and m.pixel_um_y > 0 else (
+            m.field_height_um / m.n_lines if np.isfinite(m.field_height_um) else 1.0)
+        self.width_um, self.height_um = m.n_points * self.px, m.n_lines * self.py
+        self.mode = "grid"
+        self.cmap_name = "element"
+        self.contrast = "auto"
+        self.net = False
+        self.overlay = False
+        self.single_key: str | None = None
+        self.rgb_keys: list[str | None] = [None, None, None]
+        self.user_levels: dict[str, tuple[float, float]] = {}
+        self.hidden: set[str] = set()
+        self.bands: list[Layer] = []
+        self._cache: dict[str, np.ndarray] = {}
+        self.layers: list[Layer] = []
+        self._progress = 0.0
+        self.sel_spec = analysis.spectrum
+        self.sel_what = "whole map (stored sum spectrum)"
+        self.profile: tuple | None = None  # (x0, y0, x1, y1) um
+        self.profile_width = 1
+        self._hidden_stored: list[str] = []
+        # opening the view marks the elements of its stored maps (added to the marked set, nothing unmarked);
+        # unmarking one afterwards hides its map here and in every other view
+        new = [z for z in self.stored_zs() if z not in self.ws.elements.zs]
+        if new:
+            self.ws.elements.set(list(self.ws.elements.zs) + new)
+
+        self._build_toolbar()
+        self.canvas = TileCanvas()
+        self.canvas.hovered.connect(self._hover)
+        self.canvas.clicked.connect(self._clicked)
+        self.canvas.box_selected.connect(self._box)
+        self.canvas.lasso_drawn.connect(self._lasso)
+        self.canvas.line_drawn.connect(self._line)
+        self.canvas.context_requested.connect(self._tile_menu)
+        self.canvas.levels_changed.connect(self._levels_dragged)
+
+        # bottom: spectrum of the selection | profile
+        self.spec = SpectrumPlot()
+        self.spec.hovered.connect(self._spec_hover)
+        self.spec.clicked.connect(self.peak_clicked.emit)
+        self.spec.window_selected.connect(self._band_from_window)
+        self.spec.context_requested.connect(self._spec_menu)
+        spec_box = QWidget()
+        sl = QVBoxLayout(spec_box)
+        sl.setContentsMargins(0, 0, 0, 0)
+        sl.setSpacing(0)
+        head = QHBoxLayout()
+        head.setContentsMargins(8, 2, 4, 2)
+        self.sel_label = QLabel("")
+        self.sel_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        head.addWidget(self.sel_label, 1)
+        self.whole_button = QToolButton()
+        self.whole_button.setText("Whole map")
+        self.whole_button.setToolTip("Back to the stored sum spectrum of the whole map (Esc)")
+        self.whole_button.clicked.connect(self.whole_map)
+        head.addWidget(self.whole_button)
+        self.compare_button = QToolButton()
+        self.compare_button.setText("→ Compare")
+        self.compare_button.setToolTip("Add this spectrum to the Compare tab, next to other spectra")
+        self.compare_button.clicked.connect(self.send_to_compare)
+        head.addWidget(self.compare_button)
+        sl.addLayout(head)
+        sl.addWidget(self.spec, 1)
+        self.profile_panel = ProfilePanel(empty_text="Line tool (toolbar): draw a line on a map for its profile")
+        self.profile_panel.stacked = False
+        self.profile_panel.hovered.connect(self._profile_hover)
+        self.profile_panel.context_requested.connect(self._profile_menu)
+        self.bottom = QTabWidget()
+        self.bottom.addTab(spec_box, "Spectrum")
+        self.bottom.addTab(self.profile_panel, "Profile")
+        split = QSplitter(Qt.Orientation.Vertical)
+        split.addWidget(self.canvas)
+        split.addWidget(self.bottom)
+        split.setStretchFactor(0, 3)
+        split.setStretchFactor(1, 2)
+        split.setSizes([520, 300])
+        self.split = split
+        self.body.addWidget(split)
+
+        from PySide6.QtGui import QKeySequence, QShortcut
+        esc = QShortcut(QKeySequence("Escape"), self)
+        esc.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        esc.activated.connect(self.whole_map)
+
+        self.rebuild()
+        self._show_spectrum()
+        self._note()
+
+    # ================================================================== toolbar
+    def _build_toolbar(self):
+        self.mode_group = self.tb_choice([("grid", "Grid", "Every map side by side, zooming together"),
+                                          ("single", "Single", "One map large, with its colour bar (drag its ends for "
+                                                               "contrast)"),
+                                          ("rgb", "RGB", "Three maps as the red, green and blue of one image")],
+                                         self.mode, self.set_mode)
+        self.layer_menu = QMenu(self)
+        self.layer_button = self.tb_menu_button("Layer ▾", "Which map the Single view shows", self.layer_menu)
+        self.layer_action = self.toolbar.actions()[-1]
+        self.rgb_menu = QMenu(self)
+        self.rgb_button = self.tb_menu_button("Channels ▾", "Which maps are red, green and blue", self.rgb_menu)
+        self.rgb_action = self.toolbar.actions()[-1]
+        self.toolbar.addSeparator()
+        self.display_menu = QMenu(self)
+        self.display_menu.setToolTipsVisible(True)
+        self.tb_menu_button("Display ▾", "Colour table, contrast, background subtraction, overlay", self.display_menu)
+        self.display_menu.aboutToShow.connect(self._fill_display_menu)
+        self.toolbar.addSeparator()
+        self.tool_group = self.tb_choice(TOOLS, "pick", self._set_tool)
+        self.tb_spacer()
+        self.tb_action("Export…", "Figure of what is shown, with a live preview (Ctrl+E)", self._export)
+        self._mode_controls()
+
+    def _mode_controls(self):
+        self.layer_action.setVisible(self.mode == "single")
+        self.rgb_action.setVisible(self.mode == "rgb")
+
+    def _fill_display_menu(self):
+        menu = self.display_menu
+        menu.clear()
+        g = QActionGroup(menu)
+        for key, text, tip in CMAPS:
+            a = menu.addAction(text, self._setter("cmap_name", key))
+            a.setCheckable(True)
+            a.setChecked(self.cmap_name == key)
+            a.setToolTip(tip)
+            g.addAction(a)
+        menu.addSeparator()
+        g2 = QActionGroup(menu)
+        for key, text, tip in (("auto", "Contrast: 0.5–99.5 %", "Display levels at the 0.5 and 99.5 percentiles: a "
+                                                                 "few hot pixels do not wash out the map"),
+                               ("minmax", "Contrast: min–max", "Display levels at the lowest and highest value")):
+            a = menu.addAction(text, self._setter("contrast", key))
+            a.setCheckable(True)
+            a.setChecked(self.contrast == key)
+            a.setToolTip(tip)
+            g2.addAction(a)
+        if self.user_levels:
+            menu.addAction("Reset dragged levels", self._reset_levels)
+        menu.addSeparator()
+        a = menu.addAction("Background-subtracted", self._setter("net", not self.net))
+        a.setCheckable(True)
+        a.setChecked(self.net)
+        a.setToolTip("Element maps as net counts: window minus a background from line-free side windows, per pixel "
+                     "(the integrate_roi model); recomputed from the cube. Values can be negative and are not clipped")
+        a = menu.addAction("Over the electron image", self._setter("overlay", not self.overlay))
+        a.setCheckable(True)
+        a.setChecked(self.overlay)
+        a.setEnabled(self.m.electron_image is not None)
+        a.setToolTip("Single view: the map added over the electron image (display only)")
+
+    def _setter(self, name, value):
+        def slot(*_):
+            setattr(self, name, value)
+            if name in ("cmap_name", "contrast"):
+                self.user_levels.clear()
+            self.rebuild()
+            self.touched.emit()
+        return slot
+
+    def _reset_levels(self):
+        self.user_levels.clear()
+        self.redraw()
+
+    def set_mode(self, mode: str):
+        self.mode = mode
+        for a in self.mode_group.actions():
+            a.setChecked(a.data() == mode)
+        self._mode_controls()
+        self.redraw(keep_view=True)
+        self.touched.emit()
+
+    def _set_tool(self, tool: str):
+        self.canvas.tool = tool
+        self.message.emit({"pick": "Pick: click a pixel for its spectrum, drag to pan",
+                           "box": "Box: drag a rectangle on any map", "lasso": "Lasso: draw around a region",
+                           "line": "Line: draw a line for a profile (Profile tab)"}[tool])
+
+    # ================================================================== layers
+    def beam_kev(self):
+        return self.an.spectrum.hv_kv if self.an.spectrum is not None else None
+
+    def _avoid(self) -> list[int]:
+        zs = set(self.ws.elements.zs) | set(self.an.spectrum.z_identified)
+        zs |= {z for z in (_z_of(e.element) for e in self.m.element_maps) if z}
+        return sorted(zs)
+
+    def _build_layers(self) -> list[Layer]:
+        m, an = self.m, self.an
+        beam = self.beam_kev()
+        out: list[Layer] = []
+        if m.electron_image is not None:
+            out.append(Layer("electron", "Electron image", "electron", "grey level",
+                             "MAPIMAGE: the electron image recorded with the map, as stored", values=m.electron_image))
+        elems: list[Layer] = []
+        stored_z: dict[int, str] = {}
+        marked = self.ws.elements.zs
+        self._hidden_stored = []
+        for e in m.element_maps:
+            z = _z_of(e.element)
+            if z and z not in marked:
+                self._hidden_stored.append(f"{e.element} {e.family}".strip())
+                continue
+            ly = Layer(f"stored:{e.label}", f"{e.element} {e.family}".strip(), "stored", "counts",
+                       f"stored by APEX: counts per pixel in channels {e.start_channel}–{e.end_channel} "
+                       f"({e.start_kev:.3f}–{e.end_kev:.3f} keV), background included", z=z,
+                       windows=[(e.start_channel, e.end_channel)], values=e.counts)
+            if z:
+                stored_z[z] = e.family
+            elems.append(ly)
+        self._skipped = []
+        for z in self.ws.elements.zs:
+            if z in stored_z:
+                continue
+            line = xlines.main_line(z, beam) if beam else None
+            if line is None:
+                self._skipped.append(f"{symbol(z)}: no line excited at {beam:g} kV")
+                continue
+            try:
+                elems.append(maptools.window_layer(an, line, self._avoid()))
+            except ValueError as exc:
+                self._skipped.append(str(exc))
+        order = {z: i for i, z in enumerate(marked)}  # the order of the Elements panel
+        elems.sort(key=lambda ly: order.get(ly.z, len(order)))
+        if self.net:
+            nets = []
+            for ly in elems:
+                fam = stored_z.get(ly.z) if ly.kind == "stored" else None
+                line = xlines.main_line(ly.z, beam, family=fam or None) if (ly.z and beam) else None
+                if line is None:
+                    nets.append(ly)
+                    continue
+                try:
+                    nets.append(maptools.net_layer(an, line, self._avoid()))
+                except ValueError as exc:
+                    self._skipped.append(str(exc))
+                    nets.append(ly)
+            elems = nets
+        out += elems + self.bands
+        if m.total_counts is not None:
+            out.append(Layer("total", "Total counts", "total", "counts",
+                             "CPS dataset: total counts per pixel (all channels), as stored", values=m.total_counts))
+        if m.phase_colors is not None and m.phases:
+            out.append(Layer("phases", "Phases (APEX)", "phases", "phase",
+                             "PHASEOVERLAYDAT: the phase image as stored by APEX (colours not remapped)",
+                             values=phase_rgb(m)))
+        for ly in out:
+            if ly.values is None and ly.key in self._cache:
+                ly.values = self._cache[ly.key]
+        return out
+
+    def stored_zs(self) -> list[int]:
+        return [z for z in (_z_of(e.element) for e in self.m.element_maps) if z]
+
+    def layer(self, key: str | None) -> Layer | None:
+        return next((ly for ly in self.layers if ly.key == key), None)
+
+    def element_layers(self) -> list[Layer]:
+        return [ly for ly in self.layers if ly.kind in ("stored", "window", "net", "band")]
+
+    def rebuild(self):
+        """Layers changed (marks, net, bands): rebuild the list, start any cube pass, redraw."""
+        self.layers = self._build_layers()
+        keys = [ly.key for ly in self.layers]
+        el = [ly.key for ly in self.element_layers()]
+        if self.single_key not in keys:
+            self.single_key = el[0] if el else (keys[0] if keys else None)
+        self.rgb_keys = [k if k in keys else None for k in self.rgb_keys]
+        if not any(self.rgb_keys):
+            self.rgb_keys = (el + [None, None, None])[:3]
+        self._fill_layer_menus()
+        self._compute_pending()
+        self.redraw(keep_view=True)
+        self._note()
+
+    def _compute_pending(self):
+        pending = [ly for ly in self.layers if ly.values is None and ly.windows]
+        if not pending:
+            return
+        m = self.m
+        copies = [dataclasses.replace(ly, values=None) for ly in pending]
+
+        def work(progress, cancelled):
+            maptools.compute_layers(m, copies, progress, cancelled)
+            return {c.key: c.values for c in copies}
+
+        self._progress = 0.0
+        self.ws.jobs.submit(f"layers:{self.key()}", f"Computing {len(copies)} map(s) from the spectrum cube", work,
+                            self._layers_done, self._job_error, self._layers_progress)
+
+    def _layers_progress(self, f: float):
+        self._progress = f
+        for ly in self.layers:
+            if ly.values is None and ly.key in self.canvas.tiles:
+                spec = self.canvas.tiles[ly.key].spec
+                spec.pending_text = f"computing {100 * f:.0f} %"
+                self.canvas.update_tile(spec)
+
+    def _layers_done(self, values: dict):
+        self._cache.update(values)
+        for ly in self.layers:
+            if ly.values is None and ly.key in values:
+                ly.values = values[ly.key]
+        self.redraw(keep_view=True)
+        self._note()
+
+    def _job_error(self, text: str):
+        self.message.emit(f"Could not compute from the spectrum cube: {text}")
+
+    # ================================================================== drawing
+    def _colour(self, ly: Layer, scheme: str | None = None) -> str:
+        """Element colour of a layer: the marked colour, else a colour after the marked ones (stable per view)."""
+        els = self.ws.elements
+        pal = theme.element_palette(scheme)
+        if ly.z and ly.z in els:
+            return els.color(ly.z, scheme)
+        if ly.kind == "band":
+            return theme.tokens().action if scheme is None else pal[-1]
+        unmarked = [x.key for x in self.element_layers() if not (x.z and x.z in els)]
+        i = unmarked.index(ly.key) if ly.key in unmarked else 0
+        return pal[(len(els.zs) + i) % len(pal)]
+
+    def _cmap_for(self, ly: Layer, scheme: str | None = None):
+        if ly.kind == "electron" or (ly.kind == "total" and self.cmap_name == "element"):
+            return "gray", None
+        if ly.kind == "total":
+            return self.cmap_name, None
+        return self.cmap_name, self._colour(ly, scheme)
+
+    def levels_of(self, ly: Layer) -> tuple[float, float] | None:
+        if ly.values is None or ly.values.ndim == 3:
+            return None
+        if ly.key in self.user_levels:
+            return self.user_levels[ly.key]
+        if ly.kind == "electron":
+            return minmax_levels(ly.values)
+        return auto_levels(ly.values) if self.contrast == "auto" else minmax_levels(ly.values)
+
+    def _spec(self, ly: Layer, single: bool = False) -> TileSpec:
+        name, col = self._cmap_for(ly)
+        title = ly.title
+        if single and ly.values is not None and ly.values.ndim == 2:
+            title += f"   ({ly.unit})"
+        s = TileSpec(ly.key, title, self.width_um, self.height_um, values=ly.values,
+                     cmap=None if ly.kind == "phases" else colormap(name, col), levels=self.levels_of(ly),
+                     title_color=col if ly.kind in ("stored", "window", "net", "band") else None, tooltip=ly.note,
+                     pending_text=f"computing {100 * self._progress:.0f} %")
+        if single and self.overlay and self.m.electron_image is not None and ly.kind not in ("electron", "phases"):
+            s.underlay = self.m.electron_image
+            s.underlay_levels = minmax_levels(self.m.electron_image)
+        return s
+
+    def _rgb_spec(self) -> TileSpec:
+        chans, levels, names = [], [], []
+        for k, col in zip(self.rgb_keys, "RGB"):
+            ly = self.layer(k)
+            chans.append(ly.values if ly is not None else None)
+            levels.append(self.levels_of(ly) if ly is not None else None)
+            names.append(f"{col}: {ly.title}" if ly is not None else f"{col}: —")
+        ready = any(c is not None for c in chans) and all(
+            (self.layer(k) is None) or (self.layer(k).values is not None) for k in self.rgb_keys)
+        from ...plot.layers import rgb_composite
+        rgb = rgb_composite(chans, levels) if ready else None
+        return TileSpec("rgb", "   ".join(names), self.width_um, self.height_um, values=rgb,
+                        tooltip="Each channel scaled between its display levels (display only)",
+                        pending_text=f"computing {100 * self._progress:.0f} %")
+
+    def redraw(self, keep_view: bool = True):
+        if self.mode == "grid":
+            specs = [self._spec(ly) for ly in self.layers if ly.key not in self.hidden]
+            self.canvas.set_tiles(specs, keep_view=keep_view)
+        elif self.mode == "single":
+            ly = self.layer(self.single_key)
+            self.canvas.set_tiles([self._spec(ly, single=True)] if ly else [], columns=1, colorbar=True,
+                                  keep_view=keep_view)
+        else:
+            self.canvas.set_tiles([self._rgb_spec()], columns=1, keep_view=keep_view)
+        self._show_profile()
+
+    def _levels_dragged(self, key: str, lo: float, hi: float):
+        self.user_levels[key] = (lo, hi)
+        self.touched.emit()
+
+    def _fill_layer_menus(self):
+        self.layer_menu.clear()
+        g = QActionGroup(self.layer_menu)
+        for ly in self.layers:
+            a = self.layer_menu.addAction(ly.title, self._single_setter(ly.key))
+            a.setCheckable(True)
+            a.setChecked(ly.key == self.single_key)
+            g.addAction(a)
+        self.rgb_menu.clear()
+        el = self.element_layers()
+        for i, col in enumerate(("Red", "Green", "Blue")):
+            sub = self.rgb_menu.addMenu(col)
+            gg = QActionGroup(sub)
+            for ly in el:
+                a = sub.addAction(ly.title, self._rgb_setter(i, ly.key))
+                a.setCheckable(True)
+                a.setChecked(self.rgb_keys[i] == ly.key)
+                gg.addAction(a)
+            a = sub.addAction("None", self._rgb_setter(i, None))
+            a.setCheckable(True)
+            a.setChecked(self.rgb_keys[i] is None)
+            gg.addAction(a)
+
+    def _single_setter(self, key):
+        def slot(*_):
+            self.single_key = key
+            self._fill_layer_menus()
+            if self.mode != "single":
+                self.set_mode("single")
+            else:
+                self.redraw(keep_view=True)
+        return slot
+
+    def _rgb_setter(self, i, key):
+        def slot(*_):
+            self.rgb_keys[i] = key
+            self._fill_layer_menus()
+            self.redraw(keep_view=True)
+        return slot
+
+    def on_elements_changed(self):
+        self.rebuild()
+        self._show_spectrum(keep_view=True)
+
+    def on_preview_changed(self):
+        beam = self.beam_kev()
+        if beam:
+            self.spec.set_markers(element_markers(self.ws.elements, beam, 0.0, beam))
+
+    def restyle(self):
+        self.canvas.restyle()
+        self.spec.restyle()
+        self.redraw(keep_view=True)
+        self._show_spectrum(keep_view=True)
+
+    # ================================================================== mouse on the maps
+    def pixel_at(self, x_um: float, y_um: float) -> tuple[int, int] | None:
+        r, c = int(np.floor(y_um / self.py)), int(np.floor(x_um / self.px))
+        if 0 <= r < self.m.n_lines and 0 <= c < self.m.n_points:
+            return r, c
+        return None
+
+    def _value_text(self, ly: Layer, r: int, c: int) -> str:
+        if ly.values is None:
+            return f"{ly.title} …"
+        if ly.kind == "phases":
+            v = int(self.m.phase_colors[r, c])
+            name = next((p.label for p in self.m.phases if p.color_argb == v),
+                        "unallocated" if v == UNALLOCATED_ARGB else "no listed phase")
+            return f"phase {name}"
+        v = ly.values[r, c]
+        return f"{ly.title} {v:.4g}" if ly.kind == "net" else f"{ly.title} {v:g}"
+
+    def _hover(self, key: str, x: float, y: float):
+        if not key or not np.isfinite(x):
+            self.canvas.set_cursor(None, None)
+            self.readout.emit("")
+            return
+        pix = self.pixel_at(x, y)
+        if pix is None:
+            self.canvas.set_cursor(None, None)
+            self.readout.emit(f"x {x:.2f} µm, y {y:.2f} µm: outside the map")
+            return
+        r, c = pix
+        self.canvas.set_cursor(x, y)
+        if self.mode == "grid":
+            shown = [ly for ly in self.layers if ly.key not in self.hidden and ly.kind != "electron"]
+        elif self.mode == "single":
+            shown = [self.layer(self.single_key)]
+        else:
+            shown = [self.layer(k) for k in self.rgb_keys if k]
+        vals = "  ·  ".join(self._value_text(ly, r, c) for ly in shown if ly is not None)
+        self.readout.emit(f"x {x:.2f} µm, y {y:.2f} µm  |  pixel row {r}, col {c}  |  {vals}")
+
+    def _clicked(self, key: str, x: float, y: float, ctrl: bool):
+        pix = self.pixel_at(x, y)
+        if pix is not None:
+            r, c = pix
+            self.select_box(r, r + 1, c, c + 1)
+
+    def _box(self, key, x0, y0, x1, y1):
+        xa, xb = sorted((x0, x1))
+        ya, yb = sorted((y0, y1))
+        c0, c1 = max(0, int(np.floor(xa / self.px))), min(self.m.n_points, int(np.floor(xb / self.px)) + 1)
+        r0, r1 = max(0, int(np.floor(ya / self.py))), min(self.m.n_lines, int(np.floor(yb / self.py)) + 1)
+        if r1 > r0 and c1 > c0:
+            self.select_box(r0, r1, c0, c1)
+
+    def lasso_mask(self, pts_um: np.ndarray) -> np.ndarray:
+        """Pixels whose centre lies inside the polygon (micrometre vertices)."""
+        cc, rr = np.meshgrid((np.arange(self.m.n_points) + 0.5) * self.px, (np.arange(self.m.n_lines) + 0.5) * self.py)
+        inside = MplPath(pts_um).contains_points(np.column_stack([cc.ravel(), rr.ravel()]))
+        return inside.reshape(self.m.n_lines, self.m.n_points)
+
+    def _lasso(self, key, pts):
+        mask = self.lasso_mask(pts)
+        if not mask.any():
+            self.message.emit("The lasso holds no pixel centre")
+            return
+        self.canvas.set_selection(("poly", pts))
+        self.select_mask(mask, "lasso")
+
+    def _line(self, key, x0, y0, x1, y1):
+        self.profile = (x0, y0, x1, y1)
+        self.canvas.set_selection(("line", x0, y0, x1, y1))
+        self.bottom.setCurrentIndex(1)
+        self._show_profile()
+        self.touched.emit()
+
+    # ================================================================== selections -> spectrum
+    def select_box(self, r0: int, r1: int, c0: int, c1: int, wait: bool = False):
+        self.canvas.set_selection(("box", c0 * self.px, r0 * self.py, c1 * self.px, r1 * self.py))
+        self.bottom.setCurrentIndex(0)
+        an = self.an
+
+        def work(progress, cancelled):
+            return map_region_spectrum(an, r0, r1, c0, c1)
+
+        self._run_selection(work, wait)
+        self.touched.emit()
+
+    def select_mask(self, mask: np.ndarray, what: str, wait: bool = False):
+        self.bottom.setCurrentIndex(0)
+        an, m = self.an, self.m
+
+        def work(progress, cancelled):
+            counts = maptools.mask_sum(m, mask, progress, cancelled)
+            return maptools.mask_spectrum(an, mask, what, counts)
+
+        self._run_selection(work, wait)
+        self.touched.emit()
+
+    def _run_selection(self, work, wait: bool):
+        self.sel_label.setText("summing the pixel spectra…")
+        if wait:
+            self._selection_done(self.ws.jobs.run_now(work))
+            return
+        self.ws.jobs.submit(f"sel:{self.key()}", "Summing pixel spectra", work, self._selection_done, self._job_error)
+
+    def _selection_done(self, sp):
+        self.sel_spec = sp
+        self.sel_what = sp.label.split(", ", 1)[-1]
+        self._show_spectrum(keep_view=True)
+
+    def whole_map(self):
+        self.sel_spec = self.an.spectrum
+        self.sel_what = "whole map (stored sum spectrum)"
+        self.canvas.set_selection(None if self.profile is None else ("line", *self.profile))
+        self._show_spectrum(keep_view=True)
+
+    def mask_brightest(self, key: str, fraction: float):
+        ly = self.layer(key)
+        if ly is None or ly.values is None or ly.values.ndim != 2:
+            return
+        thr = float(np.quantile(ly.values, 1 - fraction))
+        mask = ly.values >= thr
+        self.canvas.set_selection(None)
+        self.select_mask(mask, f"pixels of {ly.title} ≥ {thr:g} (brightest {100 * fraction:g} %)")
+
+    def mask_phase(self, i: int):
+        idx, _, _ = self.m.phase_index_map()
+        mask = idx == i
+        if not mask.any():
+            self.message.emit("No pixel of that phase")
+            return
+        self.canvas.set_selection(None)
+        self.select_mask(mask, f"phase {self.m.phases[i].label}")
+
+    def send_to_compare(self):
+        if self.sel_spec is not None:
+            self.ws.compare([self.sel_spec])
+
+    def _show_spectrum(self, keep_view: bool = False):
+        sp = self.sel_spec
+        if sp is None:
+            self.spec.show_empty("This map stores no sum spectrum")
+            return
+        whole = self.an.spectrum
+        curves = []
+        if sp is not whole and whole is not None and whole.live_time_s > 0:
+            k = sp.live_time_s / whole.live_time_s
+            curves.append(Curve("whole", f"whole map × {k:.3g} (live-time scaled)", edges_of(whole.energy_kev),
+                                whole.counts * k, theme.tokens().muted, "solid", True, 1.0))
+        curves.append(Curve("sel", self.sel_what, edges_of(sp.energy_kev), sp.counts, theme.series_color(0)))
+        beam = self.beam_kev() or float(sp.energy_kev[-1])
+        self.spec.set_curves(curves, x_max=min(beam, float(sp.energy_kev[-1])), keep_view=keep_view)
+        self.spec.set_markers(element_markers(self.ws.elements, beam, 0.0, beam))
+        lt = f"live time {sp.live_time_s:.4g} s{' (nominal)' if sp is not whole else ' (nominal, whole map)'}"
+        self.sel_label.setText(f"Spectrum: {self.sel_what}  ·  {int(sp.counts.sum()):,} counts  ·  {lt}")
+        self.sel_label.setToolTip(sp.header.get("derived", "stored sum spectrum of the map (SPC)"))
+        self.whole_button.setEnabled(sp is not whole)
+        self.context_changed.emit()
+
+    def _spec_hover(self, e: float):
+        sp = self.sel_spec
+        if sp is None or not np.isfinite(e):
+            self.readout.emit("")
+            return
+        i = int(round((e * 1000 - sp.offset_ev) / sp.ev_per_channel))
+        cnt = f"counts {int(sp.counts[i])}" if 0 <= i < sp.n_channels else "outside the spectrum"
+        near = xlines.nearest_lines(e, sp.hv_kv, fwhm_ev(sp, max(e, 0.1)) / 2000, limit=3)
+        self.readout.emit(f"E {e:.3f} keV: {cnt}   |   " + (", ".join(f"{ln.name} {1000 * d:+.0f} eV" for ln, d in near)
+                                                         or "no line within FWHM/2")
+                          + "   |   click: identify, Shift + drag: map this energy band")
+
+    def _band_from_window(self, lo: float, hi: float):
+        try:
+            ly = maptools.band_layer(self.m, lo, hi)
+        except ValueError as exc:
+            self.message.emit(str(exc))
+            return
+        if ly.key not in [b.key for b in self.bands]:
+            self.bands.append(ly)
+        self.single_key = ly.key
+        self.message.emit(f"mapping {ly.title} from the spectrum cube (shown in Single)…")
+        self.mode = "single"
+        for a in self.mode_group.actions():
+            a.setChecked(a.data() == "single")
+        self._mode_controls()
+        self.rebuild()
+        self.touched.emit()
+
+    # ================================================================== profile
+    def profile_layers(self) -> list[Layer]:
+        """The layers whose profiles are shown: the maps shown in the current mode (not the electron image)."""
+        if self.mode == "single":
+            shown = [self.layer(self.single_key)]
+        elif self.mode == "rgb":
+            shown = [self.layer(k) for k in self.rgb_keys]
+        else:
+            shown = [ly for ly in self.layers if ly.key not in self.hidden]
+        return [ly for ly in shown if ly is not None and ly.values is not None and ly.values.ndim == 2
+                and ly.kind not in ("electron", "phases")]
+
+    def profile_series(self, scheme: str | None = None) -> tuple[np.ndarray, list[ProfileLine]]:
+        """(distance µm, profiles) along the drawn line, summed over profile_width pixels across."""
+        if self.profile is None:
+            return np.zeros(0), []
+        x0, y0, x1, y1 = self.profile
+        p0, p1 = (x0 / self.px, y0 / self.py), (x1 / self.px, y1 / self.py)
+        length_um = float(np.hypot(x1 - x0, y1 - y0))
+        out, d = [], np.zeros(0)
+        for ly in self.profile_layers():
+            d_px, sums, n = maptools.line_profile(np.asarray(ly.values, dtype=np.float64), p0, p1, self.profile_width)
+            scale = length_um / d_px[-1] if d_px[-1] > 0 else 0.0
+            d = d_px * scale
+            col = (self._colour(ly, scheme) if ly.kind in ("stored", "window", "net", "band")
+                   else (theme.tokens().ink if scheme is None else "black"))
+            out.append(ProfileLine(ly.title, np.asarray(sums, dtype=np.float64), None, col,
+                                   f"{ly.note}; summed over {self.profile_width} px across the line"))
+        return d, out
+
+    def _show_profile(self):
+        d, lines = self.profile_series()
+        # short on screen (the panel is low; the long form clipped); the export keeps the full wording
+        self.profile_panel.set_data(d, lines, f"Counts ({self.profile_width} px wide)")
+
+    def _profile_hover(self, i: int):
+        if i < 0 or self.profile is None:
+            return
+        d, lines = self.profile_series()
+        if not 0 <= i < d.size:
+            return
+        x0, y0, x1, y1 = self.profile
+        f = d[i] / d[-1] if d[-1] > 0 else 0.0
+        self.canvas.set_cursor(x0 + f * (x1 - x0), y0 + f * (y1 - y0))
+        vals = "  ·  ".join(f"{p.label} {p.y[i]:.4g}" for p in lines)
+        self.readout.emit(f"{d[i]:.3f} µm along the line  |  {vals}")
+
+    def _profile_menu(self, gpos):
+        menu = QMenu(self)
+        wm = menu.addMenu("Width across the line")
+        for w in (1, 3, 5, 9, 15):
+            a = wm.addAction(f"{w} px", self._width_setter(w))
+            a.setCheckable(True)
+            a.setChecked(self.profile_width == w)
+        a = menu.addAction("Stacked", lambda: (self.profile_panel.set_stacked(not self.profile_panel.stacked)))
+        a.setCheckable(True)
+        a.setChecked(self.profile_panel.stacked)
+        a = menu.addAction("Each ÷ its maximum", lambda: self.profile_panel.set_per_max(not self.profile_panel.per_max))
+        a.setCheckable(True)
+        a.setChecked(self.profile_panel.per_max)
+        menu.addSeparator()
+        has = self.profile is not None
+        menu.addAction("Export profile figure (with the map)…", self._export_profile).setEnabled(has)
+        menu.addAction("Export profile data (CSV)…", self._export_profile_data).setEnabled(has)
+        menu.addAction("Copy profile as image", lambda: self.ws.copy_image(self.profile_panel.grab_image()))
+        menu.addSeparator()
+        menu.addAction("Clear the line", self._clear_profile).setEnabled(has)
+        menu.exec(gpos)
+
+    def _width_setter(self, w):
+        def slot(*_):
+            self.profile_width = w
+            self._show_profile()
+        return slot
+
+    def _clear_profile(self):
+        self.profile = None
+        self.canvas.set_selection(None)
+        self._show_profile()
+
+    def _export_profile(self):
+        if self.profile is not None:
+            self.ws.export_figure(self, self.profile_request())
+
+    def profile_request(self) -> FigureRequest:
+        from ...plot.layers import element_cmap
+        from ...plot.mapline import LineImage, ProfileSeries, draw_profiles
+        from ..profiles import normalized
+        n = len(self.profile_layers())
+        layers = self.profile_layers()
+        x0, y0, x1, y1 = self.profile
+
+        def image_for(s):
+            want = s.get("image_layer", "")
+            ly = next((x for x in self.layers if x.title == want), None) or (layers[0] if layers else None)
+            if ly is None or ly.values is None:
+                return None
+            name, col = self._cmap_for(ly, "light")
+            cmap = element_cmap(col) if (name == "element" and col) else name
+            return LineImage(ly.values, self.width_um, self.height_um, (x0, y0, x1, y1),
+                             cmap if ly.kind != "phases" else None, self.levels_of(ly),
+                             ly.title if s.get("image_title", True) else "", s.get("line_color", "white"), None,
+                             s.get("image_area", "whole map") == "around the line", bool(s.get("scale_bar", True)),
+                             self.m.source)
+
+        def draw(fig, s):
+            d, lines = self.profile_series("light")
+            per_max = s.get("scale", "counts") == "each ÷ its maximum"
+            if per_max:
+                lines = normalized(lines)
+            ser = [ProfileSeries(p.label, p.y, p.color, p.note, p.sigma) for p in lines]
+            ylabel = ("Fraction of each profile's maximum" if per_max
+                      else f"Counts (sum over {self.profile_width} px across)")
+            rec = draw_profiles(fig, d, ser, ylabel, s.get("layout", "overlaid") == "stacked", s["style"],
+                                s.get("title", ""), None, image=image_for(s) if s.get("with_image", True) else None,
+                                legend=s.get("legend", "outside right"))
+            rec["map"] = self.an.label
+            rec["line_um"] = list(self.profile)
+            rec["width_px"] = self.profile_width
+            return rec
+
+        def height_for(w, s):
+            stacked = s.get("layout", "overlaid") == "stacked"
+            prof = 14.0 + (16.0 * n if stacked else 55.0)
+            return max(prof, w * 0.36) if s.get("with_image", True) else prof
+
+        titles = [ly.title for ly in self.layers if ly.values is not None and ly.kind != "phases"]
+        first = layers[0].title if layers else (titles[0] if titles else "")
+        opts = [ExportOption("layout", "Profiles", ["stacked", "overlaid"] if self.profile_panel.stacked
+                             else ["overlaid", "stacked"], "All profiles on one axis, or one row each"),
+                ExportOption("scale", "Scale", ["each ÷ its maximum", "counts"] if self.profile_panel.per_max
+                             else ["counts", "each ÷ its maximum"], "Counts, or each profile divided by its maximum"),
+                ExportOption("legend", "Legend (overlaid)", ["outside right", "below", "best", "none"],
+                             "Where the profile names go when they share one axis"),
+                ExportOption("with_image", "The map with the line", True, "The map beside the profiles, the line "
+                             "drawn on it (start = dot)", group="Map"),
+                ExportOption("image_layer", "Map", [first] + [t for t in titles if t != first],
+                             "Which map is drawn beside the profiles"),
+                ExportOption("image_area", "Area", ["whole map", "around the line"], "The whole map, or zoomed on "
+                             "the line"),
+                ExportOption("line_color", "Line colour", "white", "Colour of the line on the map", kind="color"),
+                ExportOption("scale_bar", "Scale bar", True, "On the map"),
+                ExportOption("image_title", "Map title", True, "The map's name above it")]
+        return FigureRequest(what=f"Profile on {self.an.label}",
+                             suggested_name=f"{self.an.label.replace(' / ', '__')}_profile",
+                             folder=self.ws.default_dir(self.project), draw=draw, width_mm=175, height_for=height_for,
+                             options=opts, data_export=self.export_profile_data, kind="map_profile")
+
+    def export_profile_data(self, folder):
+        """CSV: distance and every profile shown (sums over the width across), with a JSON record."""
+        import csv
+        import json
+        from ...export.paths import safe_name
+        folder.mkdir(parents=True, exist_ok=True)
+        d, lines = self.profile_series("light")
+        stem = safe_name(self.an.label.replace(" / ", "__")) + "_profile"
+        path = folder / f"{stem}.csv"
+        with path.open("w", newline="", encoding="utf-8") as f:
+            w = csv.writer(f)
+            w.writerow(["distance_um"] + [p.label for p in lines])
+            for i in range(d.size):
+                w.writerow([f"{d[i]:.10g}"] + [f"{p.y[i]:.10g}" for p in lines])  # summed counts can pass 1e6
+        meta = folder / f"{stem}.json"
+        meta.write_text(json.dumps({"source": self.m.source, "map": self.an.label, "line_um": list(self.profile),
+                                    "width_px": self.profile_width,
+                                    "profiles": [{"label": p.label, "definition": p.note} for p in lines],
+                                    "values": "counts summed over the width across the line, per sample along it"},
+                                   indent=2), encoding="utf-8")
+        return [path, meta]
+
+    def _export_profile_data(self):
+        if self.profile is None:
+            return
+        folder = self.ws.ask_dir(self.project)
+        if folder is None:
+            return
+        files = self.ws.guarded_write(lambda: self.export_profile_data(folder), folder)
+        if files:
+            self.message.emit(f"wrote {files[0].name} → {folder}")
+
+    # ================================================================== menus
+    def _tile_menu(self, key: str, gpos, x: float, y: float):
+        menu = QMenu(self)
+        menu.setToolTipsVisible(True)
+        ly = self.layer(key)
+        if ly is not None:
+            if self.mode != "single":
+                menu.addAction(f"Show {ly.title} large", self._single_setter(ly.key))
+            if self.mode == "grid":
+                menu.addAction(f"Hide {ly.title} here", lambda: (self.hidden.add(key), self.redraw()))
+            if ly.z and ly.z in self.ws.elements:
+                menu.addAction(f"Unmark {symbol(ly.z)} (every view)", lambda: self.ws.elements.remove(ly.z))
+            if ly.values is not None and ly.values.ndim == 2 and ly.kind != "electron":
+                sub = menu.addMenu(f"Spectrum of the brightest pixels of {ly.title}")
+                for f in (0.05, 0.1, 0.25):
+                    sub.addAction(f"{100 * f:g} %", self._brightest(key, f))
+            if ly.kind == "phases":
+                pix = self.pixel_at(x, y)
+                if pix is not None:
+                    idx, _, _ = self.m.phase_index_map()
+                    i = int(idx[pix])
+                    if i >= 0:
+                        menu.addAction(f"Spectrum of phase {self.m.phases[i].label}", lambda: self.mask_phase(i))
+        if self.hidden and self.mode == "grid":
+            menu.addAction("Show all maps", lambda: (self.hidden.clear(), self.redraw()))
+        menu.addSeparator()
+        menu.addAction("Whole-map spectrum", self.whole_map).setEnabled(self.sel_spec is not self.an.spectrum)
+        menu.addAction("Spectrum → Compare", self.send_to_compare)
+        menu.addAction("View all", self.canvas.view_all)
+        menu.addSeparator()
+        menu.addAction("Export figure…", self._export)
+        menu.addAction("Export map data (TIFF + CSV)…", self.export_data_dialog)
+        menu.addAction("Copy view as image", lambda: self.ws.copy_image(self.canvas.grab_image()))
+        menu.exec(gpos)
+
+    def _brightest(self, key, f):
+        def slot(*_):
+            self.mask_brightest(key, f)
+        return slot
+
+    def _spec_menu(self, gpos, e: float):
+        from ..plotkit import add_curve_actions
+        menu = QMenu(self)
+        add_curve_actions(menu, self.spec, gpos, self)
+        menu.addAction("Identify peak here", lambda: self.peak_clicked.emit(e))
+        menu.addAction("View all", self.spec.view_all)
+        from ..plotkit import add_legend_toggle
+        add_legend_toggle(menu, self.spec)
+        menu.addAction("Whole-map spectrum", self.whole_map).setEnabled(self.sel_spec is not self.an.spectrum)
+        menu.addAction("Spectrum → Compare", self.send_to_compare)
+        a = menu.addAction("Log scale", lambda: self.spec.set_log(not self.spec.log_y))
+        a.setCheckable(True)
+        a.setChecked(self.spec.log_y)
+        band = menu.addAction("Map an energy band: Shift + drag here")
+        band.setEnabled(False)
+        menu.addSeparator()
+        menu.addAction("Export spectrum figure…", self._export_spectrum_figure)
+        menu.addAction("Export spectrum (CSV + MSA)…", self._export_spectrum)
+        menu.addAction("Copy spectrum as image", lambda: self.ws.copy_image(self.spec.grab_image()))
+        menu.exec(gpos)
+
+    def _note(self):
+        m = self.m
+        n_comp = sum(1 for ly in self.layers if ly.kind in ("window", "net", "band"))
+        parts = [f"{m.n_points} × {m.n_lines} px of {self.px:.4g} × {self.py:.4g} µm",
+                 f"{m.n_channels} channels per pixel to {m.energy_kev[-1]:.2f} keV",
+                 f"dwell {m.dwell_us:g} µs × {m.n_frames} frame(s)"]
+        if n_comp:
+            parts.append(f"{n_comp} map(s) recomputed from the cube")
+        if self.net:
+            parts.append("element maps background-subtracted (can be negative)")
+        if getattr(self, "_skipped", None):
+            parts.append("not mapped: " + "; ".join(self._skipped))
+        if self._hidden_stored:
+            parts.append(f"{len(self._hidden_stored)} stored map(s) of unmarked elements hidden "
+                         f"({', '.join(self._hidden_stored)}): mark them, or EDAX set")
+        self.note.setText(". ".join(parts) + ". Display levels and colours are display-only.")
+
+    # ================================================================== contract
+    def key(self) -> str:
+        return f"map:{self.project.path}::{self.an.h5path}"
+
+    def title(self) -> str:
+        return self.an.label
+
+    def tooltip(self) -> str:
+        return f"{self.project.path.name}: {self.an.label} (spectrum map)"
+
+    def edax_zs(self):
+        """EDAX's identified elements and every element with a stored map."""
+        zs = list(self.an.spectrum.z_identified) if self.an.spectrum else []
+        return zs + [z for z in self.stored_zs() if z not in zs]
+
+    def fwhm_at(self):
+        sp = self.an.spectrum
+        return (lambda e: fwhm_ev(sp, e)) if sp is not None else None
+
+    def details_nodes(self):
+        return [self.an]
+
+    def shutdown(self):
+        self.ws.jobs.cancel(f"layers:{self.key()}")
+        self.ws.jobs.cancel(f"sel:{self.key()}")
+
+    # ================================================================== export
+    def _export(self):
+        self.ws.export_figure(self)
+
+    def _panels(self, scheme="light"):
+        from ...plot.layers import Panel, element_cmap, rgb_composite
+        out = []
+        if self.mode == "rgb":
+            chans = [self.layer(k) for k in self.rgb_keys]
+            vals = [ly.values if ly is not None else None for ly in chans]
+            if not any(v is not None for v in vals):
+                return []
+            rgb = rgb_composite(vals, [self.levels_of(ly) if ly is not None else None for ly in chans])
+            title = "   ".join(f"{c}: {ly.title}" for c, ly in zip("RGB", chans) if ly is not None)
+            note = "; ".join(f"{c} = {ly.title} ({ly.note}), levels {self.levels_of(ly)}" for c, ly in zip("RGB", chans)
+                             if ly is not None)
+            return [Panel(title, rgb, None, None, "", note)]
+        lys = ([self.layer(self.single_key)] if self.mode == "single"
+               else [ly for ly in self.layers if ly.key not in self.hidden])
+        for ly in lys:
+            if ly is None or ly.values is None:
+                continue
+            name, col = self._cmap_for(ly, scheme)
+            cmap = element_cmap(col) if (name == "element" and col) else ("gray" if name == "gray" else name)
+            p = Panel(ly.title, ly.values, cmap if ly.kind != "phases" else None, self.levels_of(ly), ly.unit, ly.note,
+                      col if ly.kind in ("stored", "window", "net", "band") else "black")
+            if self.mode == "single" and self.overlay and self.m.electron_image is not None and ly.kind not in (
+                    "electron", "phases"):
+                p.underlay = self.m.electron_image
+                p.underlay_levels = minmax_levels(self.m.electron_image)
+            out.append(p)
+        return out
+
+    def figure_request(self) -> FigureRequest | None:
+        panels = self._panels()
+        if not panels:
+            return None
+        from ...plot.layers import draw_panels, grid_height_mm
+        n = len(panels)
+        aspect = self.height_um / self.width_um
+        single = self.mode != "grid"
+
+        def height_for(w, s):
+            cols = 1 if single else int(s.get("columns", "auto") if str(s.get("columns", "auto")).isdigit() else 0) or \
+                max(1, min(n, int(np.ceil(np.sqrt(n * 1.3)))))
+            return grid_height_mm(n, cols, w, aspect, colorbar=single and bool(s.get("colorbar", True)),
+                                  title=bool(s.get("title")), titles=bool(s.get("titles", True)))
+
+        def draw(fig, s):
+            cols = 1 if single else (int(s["columns"]) if str(s.get("columns", "auto")).isdigit() else 0)
+            rec = draw_panels(fig, panels, self.width_um, self.height_um, columns=cols,
+                              scale_bar=bool(s.get("scale_bar", True)),
+                              colorbar=single and bool(s.get("colorbar", True)), title=s.get("title", ""),
+                              style=s["style"], source=self.m.source, titles=bool(s.get("titles", True)),
+                              scale_color=s.get("scale_color", "white"))
+            rec["map"] = self.an.label
+            return rec
+
+        opts = [ExportOption("titles", "Map names" if self.mode != "rgb" else "Channel names", True,
+                             "The name above each map (element and line, or the energy band). Untick for the bare "
+                             "image"),
+                ExportOption("scale_bar", "Scale bar", True, "On the first map; every map has the same scale"),
+                ExportOption("scale_color", "Scale bar colour", "white", "Colour of the scale bar and its label",
+                             kind="color")]
+        if single and self.mode != "rgb":
+            opts.append(ExportOption("colorbar", "Colour bar", True, "Values of the colours (the display levels)"))
+        elif not single:
+            opts.append(ExportOption("columns", "Columns", ["auto", "1", "2", "3", "4", "5", "6"], "Maps per row"))
+        stem = f"{self.an.label.replace(' / ', '__')}_{self.mode}"
+        return FigureRequest(what=f"Map: {self.an.label} ({self.mode})", suggested_name=stem,
+                             folder=self.ws.default_dir(self.project), draw=draw, width_mm=175 if not single else 120,
+                             height_for=height_for, options=opts, data_export=self.export_data,
+                             kind=f"map_{self.mode}")
+
+    def export_data(self, folder):
+        from ...export.mapline import export_map, write_array_tiff
+        from ...export.paths import safe_name
+        stem = safe_name(self.an.label.replace(" / ", "__"))
+        files = export_map(self.m, folder, stem)
+        for ly in self.layers:
+            if ly.kind in ("window", "net", "band") and ly.values is not None:
+                arr = ly.values.astype(np.float32) if ly.kind == "net" else ly.values
+                files += write_array_tiff(arr, folder / f"{stem}_{safe_name(ly.title)}.tif", self.px, self.py,
+                                          {"source": self.m.source, "quantity": ly.unit, "definition": ly.note,
+                                           "origin": "recomputed from the spectrum cube"})
+        if self.sel_spec is not None and self.sel_spec is not self.an.spectrum:
+            from ...export.spectrum import write_msa, write_spectrum_csv
+            sp = self.sel_spec
+            files.append(write_spectrum_csv(sp, folder / f"{stem}_selection.csv",
+                                            processing=[sp.header.get("derived", "")]))
+            files.append(write_msa(sp, folder / f"{stem}_selection.msa"))
+        return files
+
+    def export_data_dialog(self):
+        folder = self.ws.ask_dir(self.project)
+        if folder is None:
+            return
+        files = self.ws.guarded_write(lambda: self.export_data(folder), folder)
+        if files:
+            self.message.emit(f"wrote {len(files)} files → {folder}")
+
+    def _export_spectrum_figure(self):
+        if self.sel_spec is not None:
+            self.ws.export_figure(self, self.spectrum_request())
+
+    def spectrum_request(self) -> FigureRequest:
+        from .spectra import spectrum_request
+        name = self.spec.shown_name("sel", self.sel_what)
+        return spectrum_request(self.ws, self.project, [self.sel_spec],
+                                [name if name != self.sel_what else f"{self.an.label}: {self.sel_what}"],
+                                [self.spec.shown_color("sel", theme.series_color(0, "light"))], ["solid"],
+                                log_y=self.spec.log_y,
+                                x_range=self.spec.x_range(), what=f"Spectrum: {self.an.label}, {self.sel_what}",
+                                stem=f"{self.an.label.replace(' / ', '__')}_spectrum")
+
+    def _export_spectrum(self):
+        sp = self.sel_spec
+        if sp is None:
+            return
+        from ...export.paths import safe_name
+        from ...export.spectrum import write_msa, write_spectrum_csv
+        base = self.ws.ask_save(self.project, "Spectrum (CSV + EMSA/MSA)", "CSV (*.csv)",
+                                f"{safe_name(sp.label.replace(' / ', '__').replace(', ', '__'))}.csv")
+        if base is None:
+            return
+        proc = [sp.header["derived"]] if "derived" in sp.header else None
+        files = self.ws.guarded_write(lambda: [write_spectrum_csv(sp, base.with_suffix(".csv"), processing=proc),
+                                               write_msa(sp, base.with_suffix(".msa"))], base.parent)
+        if files:
+            self.message.emit(f"wrote {files[0].name} and {files[1].name} → {base.parent}")

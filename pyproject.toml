@@ -19,10 +19,10 @@ dependencies = [
     "tifffile>=2023.7",
     "openpyxl>=3.1",
     "xraylib>=4.1",
+    "pyqtgraph>=0.13.7",  # interactive views (spectra, maps, images); exports stay matplotlib
 ]
 
 [project.optional-dependencies]
-fast = ["pyqtgraph>=0.13"]
 test = ["pytest>=7"]
 build = ["pyinstaller>=6.11"]  # frozen apps: packaging/ (pins in packaging/constraints.txt)
 
@@ -36,7 +36,7 @@ version = { attr = "edspresso.__version__" }
 include = ["edspresso*"]
 
 [tool.setuptools.package-data]
-edspresso = ["data/*.json", "data/*.mplstyle", "data/*.edaxh5", "data/*.png"]
+edspresso = ["data/*.json", "data/*.mplstyle", "data/*.edaxh5", "data/*.png", "data/*.md"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -176,32 +176,24 @@ def test_batch_and_cli_images(synth, tmp_path):
     assert (tmp_path / "c" / "FieldA" / "FieldA_SE1_raw.tif").is_file()
 
 
-def test_gui_image_panel(synth):
+def test_gui_field_view(synth):
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     pytest.importorskip("PySide6")
+    import numpy as np
     from PySide6.QtWidgets import QApplication
 
     from edspresso.gui.main_window import MainWindow
 
     app = QApplication.instance() or QApplication([])
     win = MainWindow()
-    win.open_file(FIXTURE)
-    field_item = win.tree.topLevelItem(0).child(0).child(0)
-    win.tree.setCurrentItem(field_item)
+    win.open_file(FIXTURE)  # the first field with an image opens by itself
     app.processEvents()
-    assert win._field is not None and win.tabs.currentWidget() in (win.table, win.image_scroll)
-    ip = win.image_panel
-    ip._rotate(1)
-    app.processEvents()
-    assert win._view.data.shape == (1024, 800)
-    ax = win.figure.axes[0]
-    ax.set_xlim(10 * win._view.pixel_um_x, 110 * win._view.pixel_um_x)
-    ax.set_ylim(250 * win._view.pixel_um_y, 50 * win._view.pixel_um_y)
-    win._crop_to_view()
-    app.processEvents()
-    assert win._view.data.shape == (200, 100) and ip.geometry().rotation_deg == 90
-    ip.black.setValue(200)
-    ip.white.setValue(100)  # impossible: reported, not drawn
-    app.processEvents()
-    assert win.viewer_note.text().startswith("Not drawn")
+    fv = win.current_view()
+    assert fv.kind == "field" and fv.img.data.shape == (800, 1024)
+    tile = fv.canvas.tiles["image"]
+    assert np.array_equal(tile.spec.values, fv.img.data)  # the stored pixels, unchanged
+    assert tile.spec.width_um == pytest.approx(1024 * fv.img.pixel_um_x)  # true size in µm, not pixels
+    assert tile.spec.height_um == pytest.approx(800 * fv.img.pixel_um_y)
+    fv._levels_setter("full")()
+    assert fv.levels == (0.0, 255.0)
     win.close()

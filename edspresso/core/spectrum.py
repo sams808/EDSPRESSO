@@ -197,7 +197,7 @@ def ratio(a: ROIResult, b: ROIResult, per_live_time: bool = False) -> tuple[floa
 # Energy dependence of the detector resolution (Fiori & Newbury 1978, Scanning Electron Microsc.
 # 1978/I, 401; as used in Goldstein et al., Scanning Electron Microscopy and X-Ray Microanalysis):
 #   FWHM(E)^2 = FWHM_ref^2 + 2.5 eV * (E - E_ref)/eV, energies in eV, reference line Mn Kα.
-# Checked on reference.edaxh5 (FORMAT.md 5): measured Na/S/Ca Kα FWHM within 3 % of this model with
+# Checked on the reference file (FORMAT.md 5): three measured Kα FWHM within 3 % of this model with
 # FWHM_ref = SPC.DetectorResoultion; O Kα is 11 % broader than the model.
 RESOLUTION_SLOPE_EV = 2.5
 RESOLUTION_SOURCE = "Fiori & Newbury (1978), FWHM^2 = FWHM_MnKa^2 + 2.5 (E - E_MnKa), eV; E_MnKa from " + xlines.SOURCE

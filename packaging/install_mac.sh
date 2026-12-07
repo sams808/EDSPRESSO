@@ -1,6 +1,9 @@
 #!/bin/bash
-# Install or update EDSPRESSO on a Mac from a disk image you already have (nothing is downloaded; a download-from-
-# GitHub mode is prepared at the end of this script, for when releases are published). In Terminal:
+# Install or update EDSPRESSO on a Mac. The one-line install (the latest release, downloaded and checked):
+#
+#     curl -fsSL https://raw.githubusercontent.com/sams808/EDSPRESSO/main/packaging/install_mac.sh | bash
+#
+# Or from a disk image you already have, in Terminal:
 #
 #     bash install_mac.sh                                   # the newest matching disk image next to this script,
 #                                                           # else in ~/Downloads, else the mounted image it sits in
@@ -62,11 +65,32 @@ mounted_at() {  # where disk image $1 is mounted when it is attached already (''
         inimg && /^\/dev\// && NF >= 3 && $NF ~ /^\// { print $NF; exit }'
 }
 DMG=""
+DL=""
+FROM_GITHUB=0
 SRC_DIR=""                       # a folder holding EDSPRESSO.app (an image mounted already)
+if [ "$#" -gt 0 ] && [ "$1" = "--from-github" ]; then
+    shift
+    FROM_GITHUB=1
+fi
+if [ "$#" -eq 0 ] && [ ! -f "$0" ]; then
+    FROM_GITHUB=1                # piped from curl (curl ... | bash): no folder of ours, fetch the latest release
+fi
+if [ "$FROM_GITHUB" = "1" ]; then
+    # github.com/<repo>/releases/latest redirects to .../releases/tag/v<version> (no API rate limit). Files that curl
+    # downloads carry no quarantine attribute; the checksum of the release is required in this mode.
+    REPO="sams808/EDSPRESSO"
+    URL="$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/$REPO/releases/latest" || true)"
+    V="${URL##*/tag/}"; V="${V#v}"
+    case "$V" in ''|*[!0-9.]*) fail "could not find the latest EDSPRESSO release on github.com/$REPO (is this Mac online?)." ;; esac
+    DL="$(mktemp -d "${TMPDIR:-/tmp}/edspresso-dl.XXXXXX")"
+    BASE="https://github.com/$REPO/releases/download/v$V"
+    say "Downloading EDSPRESSO $V for $CHIP ..."
+    curl -fL --retry 3 --progress-bar -o "$DL/EDSPRESSO-$V-macos-$ARCH.dmg" "$BASE/EDSPRESSO-$V-macos-$ARCH.dmg"         || fail "the download of $BASE/EDSPRESSO-$V-macos-$ARCH.dmg failed."
+    curl -fsSL --retry 3 -o "$DL/SHA256SUMS.txt" "$BASE/SHA256SUMS.txt" || fail "the download of SHA256SUMS.txt failed."
+    grep -q "EDSPRESSO-$V-macos-$ARCH.dmg" "$DL/SHA256SUMS.txt" || fail "SHA256SUMS.txt of the release does not list the disk image."
+    set -- "$DL/EDSPRESSO-$V-macos-$ARCH.dmg"
+fi
 if [ "$#" -gt 0 ] && [ -n "$1" ]; then
-    case "$1" in
-        --from-github) fail "--from-github needs a published GitHub release; see the commented section at the end of this script." ;;
-    esac
     [ -e "$1" ] || fail "no such file: $1"
     if [ -d "$1" ] && [ -d "$1/$APP_NAME" ]; then SRC_DIR="$(cd "$1" && pwd)"
     elif [ -d "$1" ] && [ "${1%.app}" != "$1" ]; then SRC_DIR="$(cd "$1/.." && pwd)"
@@ -92,6 +116,7 @@ cleanup() {
         hdiutil detach -quiet "$MNT" 2>/dev/null || hdiutil detach -force -quiet "$MNT" 2>/dev/null || true
     fi
     rm -rf "$TMP" 2>/dev/null || true
+    if [ -n "$DL" ]; then rm -rf "$DL" 2>/dev/null || true; fi
 }
 trap cleanup EXIT
 
@@ -184,22 +209,4 @@ fi
 say ""
 say "Done. EDSPRESSO $VERSION is in $DEST: open it from there, or with Spotlight (Command-Space, EDSPRESSO)."
 say "Double-click an .edaxh5 file in Finder to open it in EDSPRESSO."
-say "To update later, run this script again with the new disk image."
-
-# ---------------------------------------------------------------------------------------------- later: from GitHub
-# If the repository github.com/sams808/EDSPRESSO is made public, this script can fetch the disk image itself (curl sets
-# no quarantine attribute), as AURORA's installer does:
-#
-#     curl -fsSL https://raw.githubusercontent.com/sams808/EDSPRESSO/main/packaging/install_mac.sh | bash -s -- --from-github
-#
-# Replace the '--from-github) fail ...' line near the top by a block like this one:
-#
-#   REPO="sams808/EDSPRESSO"
-#   URL="$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/$REPO/releases/latest" || true)"
-#   V="${URL##*/tag/}"; V="${V#v}"
-#   case "$V" in ''|*[!0-9.]*) fail "could not find the latest EDSPRESSO release." ;; esac
-#   DL="$(mktemp -d "${TMPDIR:-/tmp}/edspresso-dl.XXXXXX")"
-#   BASE="https://github.com/$REPO/releases/download/v$V"
-#   curl -fL --retry 3 --progress-bar -o "$DL/EDSPRESSO-$V-macos-$ARCH.dmg" "$BASE/EDSPRESSO-$V-macos-$ARCH.dmg" || fail "download failed."
-#   curl -fsSL --retry 3 -o "$DL/SHA256SUMS.txt" "$BASE/SHA256SUMS.txt" || fail "download of SHA256SUMS.txt failed."
-#   set -- "$DL/EDSPRESSO-$V-macos-$ARCH.dmg"        # then continue as with a local disk image (checksum required)
+say "To update later, run the same install command again."

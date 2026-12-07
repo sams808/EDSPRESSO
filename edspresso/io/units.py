@@ -9,12 +9,12 @@ import numpy as np
 _NET_EPOCH = datetime(1, 1, 1)
 
 # What decoded timestamps mean (FORMAT.md 3). Stated by the instrument user on 2026-12-06 and consistent
-# with the copy of reference.edaxh5 (created on the laptop 23 min after the last scan). Shown next to every time.
+# with a copy of the reference file (created on the laptop 23 min after the last scan). Shown next to every time.
 CLOCK_UNIT = "instrument clock"
 CLOCK_NOTE = ("US Pacific wall time of an offline instrument PC, not synchronised (drift about ±5 min, per the "
               "instrument user); time zone not stored in the file, never converted")
 
-# SPCXML.Shells codes (FORMAT.md 5, verified against EDAX peak-ID line codes in reference.edaxh5)
+# SPCXML.Shells codes (FORMAT.md 5, verified against EDAX peak-ID line codes in the reference file)
 _SHELLS = {1: "K", 2: "L", 3: "M"}
 # SPC.LineNumberOfPeakIds codes
 _PEAKID_LINES = {100: "K", 200: "L", 300: "M"}

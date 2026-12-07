@@ -1,0 +1,379 @@
+# EDSPRESSO user manual
+
+EDSPRESSO opens EDAX APEX projects (`.edaxh5`) and shows everything they hold: electron images with every analysis
+outlined, spectra, spectrum maps and line scans. It is made to explore the data, compare spectra, identify elements
+and export figures for papers and slides.
+
+Three rules hold everywhere in the program:
+
+- **Raw files are only read.** A `.edaxh5` file is opened read-only and never changed. Exports go to a separate
+  folder (by default a `processed` or `figures` folder next to the `raw` folder).
+- **Nothing is changed silently.** Normalizations, background subtraction, sums over pixels and colour scales are
+  display choices or explicit steps. Each one is written in the JSON record saved with every export.
+- **Missing values stay missing.** A value that APEX left at zero because it was not measured (beam current, spot
+  size, dead time) is shown as "not recorded", never as 0.
+
+---
+
+## 1. Starting
+
+- **Windows**: run the setup program, then start EDSPRESSO from the Start menu. A portable zip is also available.
+- **macOS**: open the DMG, drag EDSPRESSO to Applications, or run `bash install_mac.sh` from the download folder (it
+  installs the app and clears the download quarantine).
+- **From the source code**: `pip install .` in the repository folder, then `edspresso gui` (or
+  `edspresso gui FILE.edaxh5`).
+
+The start page offers **Open…**, the quick start, this manual and the recent files.
+
+## 2. The window
+
+| Part | Where | What it holds |
+|---|---|---|
+| Project panel | left | Every open file: specimens, fields, and the analyses of each field (areas, spots, maps, line scans). |
+| Documents | centre | One tab per item you look at: a field, spectra, a map, a line scan, the Compare tab. |
+| Elements panel | right (or a tab beside Project on narrow windows) | The periodic table, the marked elements, and the peak identification list. |
+| Details panel | bottom, **hidden by default** | Metadata, the EDAX quant table, checks, and the log. Show it with View > Details panel (Ctrl+3). |
+| Status bar | bottom | The value under the mouse (stored counts or stored pixel values, never a display value) and any background work, with a Cancel button. |
+
+**Preview tabs.** A single click in the Project panel opens the item in a *preview* tab, with its title in grey.
+The next click replaces the preview. Working in a tab (zooming, selecting, marking) or double-clicking its title
+keeps it. To keep an item open from the start, double-click it in the Project panel or choose Open in a new tab
+from its right-click menu.
+
+**Panels** can be moved, floated or closed, and View > Reset layout puts them back. The window remembers its size,
+its panels, the colour scheme and the text size.
+
+## 3. Opening files
+
+- File > Open (Ctrl+O), File > Open recent, the start page, or drag one or more `.edaxh5` files onto the window.
+- Several files can be open at once. Spectra from different files can be compared in the Compare tab.
+- File > Close file closes the file of the active tab and its tabs.
+
+When a file opens, its first field with an image is shown.
+
+## 4. Fields (the electron image)
+
+A field shows its electron image with every analysis outlined where it was acquired: areas as dashed boxes, spots as
+crosses, line scans as lines with a dot at the start.
+
+- **Hover** an outline: its name appears and the status bar names it. **Click** it to open that analysis (its
+  spectrum, map or line scan). **Ctrl + click** adds its spectrum to the Compare tab.
+- **Labels ▾** chooses the text next to each outline: full names ("Selected Area 3"), short codes ("SA3", "LM1",
+  "L1", "S2"), numbers, or none.
+- **Outlines** shows or hides the outlines. Right-click > Outline whole-field analyses also outlines the Full Area
+  analyses that cover the whole field.
+- **Contrast ▾** sets the display levels: the 0.1 and 99.9 percentiles, the full stored range, or min–max. You can
+  also drag the ends of the grey bar. Display levels never change the stored values: the status bar always shows the
+  stored value under the mouse.
+- **Raw TIFF…** writes the stored image unchanged, with its pixel size in the TIFF resolution tags.
+
+Mouse: wheel = zoom, drag = pan, double-click = the whole image.
+
+## 5. Spectra
+
+Clicking an area or a spot opens its spectrum. **Ctrl/Shift + click** several analyses in the Project panel, then
+right-click > Overlay, to overlay them. **→ Compare** (in map and line-scan views) and Tools > Compare spectra
+(Ctrl+K) collect spectra from anywhere into one tab.
+
+### Mouse
+
+| Action | Effect |
+|---|---|
+| drag | zoom to the dragged energy range (the y axis follows the visible data) |
+| wheel | zoom the energy axis around the cursor |
+| Shift + drag | set an energy window (integrate it, normalize to it, or map it in a map view) |
+| Ctrl + drag, middle drag | pan |
+| click | identify the peak under the cursor (Elements panel) |
+| double-click | the whole spectrum |
+| right-click | the menu: identify, window, stack spectra, legend, export; on a curve, also rename it or change its colour |
+
+### Toolbar
+
+- **Linear / Log**: the counts axis. On a log axis, channels with 0 counts are not drawn.
+- **Y ▾**: what the y axis shows. The choices are counts as stored, counts per second (divided by the live time),
+  counts per second per keV, fraction of the total counts, or counts divided by the counts in the energy window.
+  These are display only, and the choice is recorded in every export.
+- **View all**: the whole energy range.
+
+Line labels stand in a row along the top, each centred on its line; when labels would touch, they move sideways
+and a slanted leader joins each one to its line. The legend sits under the labels (right-click > **Legend** hides it).
+
+Right-click > **Stack spectra** offsets each spectrum by 10, 25 or 50 % of the highest value (display only; the offset
+is written in the legend and in the export record).
+
+### Series table
+
+Below the plot, the **Series** tab lists every spectrum: tick to show or hide, double-click a name to rename it,
+right-click to show only one, move it up or down, remove it, **rename** it, or give it its own **colour**. A
+right-click on a curve of the plot offers the same Rename and Colour for that curve (in map and line-scan views too).
+A name or colour given to a stored spectrum is kept: it comes back when the file is opened again (an empty name
+restores the stored one; **Default colour** the automatic one). The name is used in the legend, in figure exports and
+in data exports. The **Net intensities**
+tab gives, for every marked element, the net counts per second of its main line in every spectrum. The window is the
+line ± 1 FWHM, the background is taken from line-free windows on both sides, and the uncertainty is the Poisson 1 σ.
+A "!" or "✗" in a cell means a check fired (hover the cell to read it).
+
+## 6. Identifying elements
+
+1. **Click a peak** in any spectrum. The Elements panel lists every line within one detector FWHM of that energy,
+   best match first. The list also shows the escape and sum peaks of the elements already marked.
+2. **Hover** a candidate: its lines are drawn dashed on the spectrum. **Click** it to mark the element.
+3. A marked element's lines appear on every spectrum. Its map is added to every map view, its profile to every line
+   scan, and its net intensity to the Net intensities table.
+
+Other ways to mark or unmark elements:
+
+- **Click a cell** of the periodic table to mark or unmark it. Dimmed cells have no line excited at the beam energy
+  of the active view; bold underlined cells are the elements EDAX identified.
+- **Right-click a cell** (or a row of the marked list): Mark / Unmark, **Mark only this element**, **Colour of …**
+  (any colour, kept between sessions, used on screen and in every figure), Default colour, Unmark all.
+- **Click a row** of the marked list to unmark that element. **Clear** unmarks everything.
+- **EDAX set** marks the elements EDAX identified in the active view. In a map or line scan it also marks every
+  element with a stored map or profile.
+- **Lines ▾**: draw all lines (default: the α line of each family, with the β line shorter), escape peaks, sum peaks,
+  or type symbols (Tools > Mark elements by symbol…).
+
+The marked list warns (amber "!") when two marked lines are closer than the detector FWHM. Those lines are not
+resolved, so their intensities should not be read separately.
+
+Line energies come from xraylib, and the detector resolution model is Fiori & Newbury (1978) with the Mn Kα FWHM
+stored in the file.
+
+## 7. Maps
+
+A spectrum map opens the map explorer. Its maps follow the marked elements: unmarking an element removes its map,
+and marking one adds it. Opening a map marks the elements of its stored maps (added to what is already marked). The note
+under the view lists any stored maps hidden because their element is not marked.
+
+### Modes
+
+- **Grid**: every map side by side, zooming together. Right-click a map: show it large, hide it here, unmark its
+  element everywhere, or get the spectrum of its brightest 5, 10 or 25 % of pixels.
+- **Single**: one map large with its colour bar. Drag the bar's ends to set the contrast. **Layer ▾** chooses the
+  map.
+- **RGB**: three maps as the red, green and blue of one image. **Channels ▾** chooses them.
+
+### Layers
+
+| Layer | Where it comes from |
+|---|---|
+| Element maps stored by APEX | the file (counts per pixel in APEX's window, background included) |
+| Marked elements without a stored map | recomputed from the spectrum cube: main line ± 1 FWHM |
+| Background-subtracted maps (Display ▾) | recomputed: window minus a background from line-free side windows, per pixel; can be negative |
+| Energy bands | Shift + drag on the map's spectrum: the counts in that band, per pixel |
+| Total counts, electron image, APEX phases | the file, as stored |
+
+Maps recomputed from the cube are made in the background, all in one pass, with progress in the status bar.
+
+### Display ▾
+
+The colour table (element colour, viridis, inferno, cividis, grey), the contrast (0.5–99.5 % or min–max), the reset
+of dragged levels, background subtraction, and in Single mode the map over the electron image.
+
+### Tools
+
+- **Pick**: click a pixel for its spectrum.
+- **Box**: drag a rectangle for the summed spectrum of its pixels.
+- **Lasso**: draw around a region for the summed spectrum of the pixels inside.
+- **Line**: draw a line for the profile of the shown maps along it (Profile tab).
+
+The spectrum of the selection appears under the maps, with the whole-map spectrum scaled to the same live time in
+grey. **Whole map** (Esc) returns to the stored sum spectrum. **→ Compare** sends the selection's spectrum to the
+Compare tab. Live times of summed pixels are nominal (from the dwell time), as APEX stores them. Right-click the spectrum's curve
+to rename it or change its colour for this view.
+
+### Profile tab
+
+After a line is drawn with the Line tool, the Profile tab shows the profile of every shown map along it. Right-click
+the tab for:
+
+- the width summed across the line (1–15 pixels);
+- stacked or overlaid profiles;
+- each profile divided by its own maximum, so profiles of very different intensity compare on one axis;
+- exporting the profile figure, with the map and the line beside it;
+- exporting the profile data as CSV.
+
+## 8. Line scans
+
+A line scan shows the field image with the line (start = dot), the element profiles, and a spectrum.
+
+The profiles follow the marked elements, like maps: opening a line scan marks the elements of its stored profiles,
+unmarking one hides its profile.
+
+- **Counts / Counts per second**: counts per point as stored, or divided by the dwell time.
+- **Stacked / Overlaid**: one row per element, or every profile on one axis with the legend at the right.
+- **÷ max**: each profile divided by its own maximum (display only).
+- **Ratio ▾**: the ratio of two profiles point by point, with its Poisson 1 σ band.
+- **Click** a point of a profile: its spectrum appears below and a cross marks it on the image. **Line sum** (Esc)
+  returns to the stored sum spectrum.
+
+Profiles follow the marked elements. For a marked element, the profile is the window APEX stored if there is one;
+otherwise its main line ± 1 FWHM is summed from the stored point spectra. All profiles are gross counts (background
+included), as APEX's are. Every profile has its own colour and its own symbol, so two similar colours can still be
+told apart; past twelve profiles the colours repeat, and the later profiles get a dashed line and another symbol.
+Symbols are drawn on about thirty points of a long profile; the line goes through every point.
+
+## 9. Exporting figures
+
+**File > Export figure…** (Ctrl+E), the **Export…** button of each view, or a right-click menu opens the export
+dialog. The right-click menus export the part you clicked:
+
+| Where you right-click | What is exported |
+|---|---|
+| a spectrum | that spectrum |
+| a map | the maps as shown (grid, single or RGB) |
+| a map's Profile tab | the profile figure, with the map and the line |
+| a line scan's profiles | the profiles, or the layout figure |
+| a line scan's image | the layout figure: image with the line, profiles, spectrum |
+| a field | the electron image with its outlines |
+
+### The dialog
+
+The left side is a preview of the exact figure the files will hold, drawn on white at the chosen size. The right
+side holds the settings.
+
+- **Size**: a journal column (85, 120 or 175 mm), a 16:9 slide, or a custom width. Figures with a fixed shape
+  (images, maps) take the height their content needs.
+- **Text**: the label size in points at the printed size (ticks and legend are one point smaller). Journals ask for
+  6–9 pt.
+- **Title**: optional.
+- The options of the figure (below).
+- **Formats**: PNG, PDF, SVG, TIFF. PDF and SVG keep text as text and embed images at their native resolution.
+- **Resolution**: of PNG and TIFF (600 dpi suits most journals).
+- **Also the data behind it**: CSV / MSA / TIFF of the numbers drawn, next to the figure.
+- **Folder** and **Name**.
+
+Every export also writes a JSON record. It lists the source file and HDF5 paths, every display choice, every
+processing step and the sizes. **Copy image** puts the figure on the clipboard at the chosen resolution. The dialog
+remembers its settings for each kind of figure.
+
+### Spectrum figures
+
+| Option | Choices |
+|---|---|
+| Element lines | on / off |
+| Lines | α lines; α and β lines; all lines |
+| Labels | **above the peaks**: each label above its peak; labels that would touch move sideways and a leader with an elbow joins each one to its line. **Top of the plot**: labels in a row along the top (a few staggered rows if they do not fit), joined to their lines the same way. **None**: lines only. In both label modes the y axis is extended once, by what the labels need, and an inside legend moves under the labels. |
+| Label text | line names (Si Kα) on every line, or element symbols (Si) once per element: much lighter on crowded spectra |
+| Line style | a leader from the peak to its label, full-height lines from the axis, or none (a label moved sideways keeps its slanted leader) |
+| Orientation | vertical or horizontal labels (horizontal labels that need more than one row are turned vertical, and the record says so) |
+| Colours (lines) | element colours (as on screen), or grey |
+| Spectra colours | as on screen (including colours set in the series table), black, greys, or the Okabe–Ito journal palette |
+| Names and colours | the name and colour of each of the first eight spectra, for this figure only (they start from the names on screen every time; "as chosen above" follows Spectra colours) |
+| Line width | 0.2–3 pt |
+| Legend | auto, upper right, upper left, outside right, below, none |
+| Log axis from | (log axis only) automatic, 10⁻² to 10⁻⁵ of the highest value, or all data |
+
+Labels sit on a white backing, so a line passing behind a label never crosses its text. Labels never overlap one
+another: the drawn text is checked after placement and any overlap is reported in the record. For a crowded spectrum,
+element symbols (one label per element) give the lightest figure.
+
+### Map figures
+
+Map names (or RGB channel names) on or off; untick them for the bare image. Also the scale bar and its colour, the
+colour bar (single map), and the columns of a grid. Maps are drawn at their true pixel aspect in micrometres and are
+never resampled.
+
+### Line-scan and profile figures
+
+- **Parts**: the image with the line, the profiles, and the spectrum (of the picked point or the whole line). Tick
+  any combination.
+- **Profiles**: stacked or overlaid; counts or each ÷ its maximum; legend position; mark the picked point.
+- **Image**: around the line or the whole field; line colour; scale bar; title.
+
+The map profile figure has the same choices, plus which map is drawn beside the profiles.
+
+### Field figures
+
+| Group | Options |
+|---|---|
+| Image | only the area on screen (when zoomed), rotation by exact 90° turns |
+| Analyses | outlines on/off; which analyses (tick list); labels (full names, short codes, numbers, none); preferred label place (inside, above, below, right; every place around the outline is tried, and the label goes where it overlaps no other label, stays on the image and crosses no outline; "inside" is used only when the label fits inside its area); text size; dark box behind labels; colours (one colour, by kind, each its own); outline colour; line style and width |
+| Scale bar | on/off; length (0 = automatic); corner; colour; box behind it |
+| Info bar | on/off; what it lists (detector, kV, working distance, field width, magnification, date) |
+
+## 10. Exporting data
+
+- **File > Export data of the view…**: the numbers behind the active view. Spectra are written as CSV and EMSA/MSA,
+  maps and recomputed maps as TIFF with their pixel size, line scans as CSV.
+- **File > Export project > Everything…** (Ctrl+Shift+E): metadata, every spectrum (CSV + MSA), quant tables and
+  images of the whole file, in one folder.
+- **File > Export project > Metadata…**: a summary CSV and one JSON file per analysis.
+- **Details panel > Quant**: the EDAX quant table (wt %, at %, oxides with the valences of Tools > Oxide valences…)
+  to Excel and CSV.
+- **Tools > Methods text…**: a methods paragraph written from the file's values only. Values that are not in the file
+  are left as bracketed blanks for you to fill in.
+
+## 11. Checks and flags
+
+Checks are calm. Red ("✗") is kept for what is physically impossible: weight fractions far from 100 %, negative net
+counts, a peak outside the acquired range. Amber ("!") marks something to check, such as two lines closer than the
+detector resolution, a saturated image or a phase overlay that disagrees with its list. A value that was not
+recorded raises nothing: it is shown as "not recorded".
+
+## 12. Appearance and settings
+
+- **View > Appearance**: follow the system, light, or dark. **View > Text size**: small to larger.
+- **Element colours**: right-click an element in the periodic table.
+- **Spectrum names and colours**: right-click a spectrum in the series table, or its curve in the plot. They are
+  kept for each file.
+- **Plot style of exported figures**: a `user.mplstyle` file in the settings folder overrides the default
+  matplotlib style (Tools > Open settings folder).
+- **Oxide valences**: Tools > Oxide valences….
+
+The settings folder is `%APPDATA%\edspresso` on Windows, `~/Library/Application Support/edspresso` on macOS and
+`$XDG_CONFIG_HOME/edspresso` on Linux.
+
+## 13. Keyboard and mouse
+
+| Keys | Action |
+|---|---|
+| Ctrl+O | open files |
+| Ctrl+E | export the active view as a figure |
+| Ctrl+Shift+E | export everything of the file |
+| Ctrl+K | the Compare tab |
+| Ctrl+M | methods text |
+| Ctrl+W | close the tab |
+| Ctrl+1 / Ctrl+2 / Ctrl+3 | show or hide the Project / Elements / Details panel |
+| Esc | back to the whole-map or line-sum spectrum |
+| F1 | this manual |
+| Ctrl+Q | quit |
+
+On macOS, Ctrl is ⌘.
+
+| Where | Mouse |
+|---|---|
+| images and maps | wheel = zoom (when the grid scrolls: wheel = scroll, Ctrl + wheel = zoom), drag = pan (Pick tool), double-click = everything |
+| spectra | drag = zoom, wheel = zoom, Shift + drag = energy window, Ctrl + drag = pan, click = identify, double-click = everything |
+| profiles | click = the spectrum of that point, wheel = zoom along the line |
+| everywhere | right-click = the menu of what is under the mouse |
+
+The mouse wheel never changes the value of a field in a panel: it scrolls the panel.
+
+## 14. Questions
+
+**A map or a profile disappeared.** Its element was unmarked. Mark it again (periodic table, or EDAX set).
+
+**The labels of my spectrum are far from their peaks.** Crowded labels are moved sideways and joined to their lines
+by slanted leaders. For fewer labels, choose element symbols, or α lines only, in the export dialog. On screen, labels that do not fit are left out, and the lines stay named in the status bar when hovered.
+
+**The legend hides part of the spectrum.** Right-click the plot > Legend hides it on screen; the export dialog has
+its own legend position.
+
+**Outline labels of a field sit away from the corner.** When two outlines are close, their labels go to the free
+corner of each outline (they never cover one another); zooming in moves them back.
+
+**Two profiles have similar colours.** Right-click the element in the periodic table and give it another colour.
+Profiles also differ by symbol.
+
+**Where are the metadata?** In the Details panel (View > Details panel, Ctrl+3).
+
+**The live time of a map region looks too small.** Map and line-point spectra have a nominal live time (dwell time
+× frames), as APEX stores it. Compare them with "Counts" or "Fraction of total" rather than per second across
+different acquisitions.
+
+**Can EDSPRESSO change my file?** No. Files are opened read-only, and every output goes to another folder.
+
+---
+
+EDSPRESSO, by Sami Soudani. MIT licence. Line energies: xraylib.

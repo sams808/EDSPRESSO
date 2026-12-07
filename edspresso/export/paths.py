@@ -9,8 +9,8 @@ from pathlib import Path
 def default_output_dir(raw_path: Path, kind: str = "processed") -> Path:
     """Sibling output folder for a raw file, one subfolder per source file.
 
-    .../SEM/raw/reference.edaxh5 -> .../SEM/<kind>/reference   (raw/ folder kept clean)
-    .../data/reference.edaxh5    -> .../data/<kind>/reference
+    .../SEM/raw/sample.edaxh5 -> .../SEM/<kind>/sample   (raw/ folder kept clean)
+    .../data/sample.edaxh5    -> .../data/<kind>/sample
     """
     raw_path = Path(raw_path).resolve()
     base = raw_path.parent.parent if raw_path.parent.name.lower() == "raw" else raw_path.parent

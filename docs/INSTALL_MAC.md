@@ -2,6 +2,19 @@
 
 EDSPRESSO runs on macOS 15 Sequoia or later (macOS 26 included), on Apple silicon (M1 and later) and on Intel Macs.
 
+## Install in one line (recommended)
+
+Open **Terminal** (Command-Space, type Terminal, Return), paste this line, press Return:
+
+```
+curl -fsSL https://raw.githubusercontent.com/sams808/EDSPRESSO/main/packaging/install_mac.sh | bash
+```
+
+It downloads the latest release for your Mac (Apple silicon or Intel), checks it against the release checksums,
+installs EDSPRESSO in Applications and opens it, with no security warning. Run the same line again to update.
+
+## Install from the disk images
+
 ## What you need
 
 From the person who sent you EDSPRESSO, or from the release page:

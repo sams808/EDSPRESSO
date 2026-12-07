@@ -89,14 +89,16 @@ def test_gui_smoke(synth):
     app = QApplication.instance() or QApplication([])
     win = MainWindow()
     win.open_file(FIXTURE)
-    it = win.tree.topLevelItem(0)
-    field_item = it.child(0).child(0)
-    win.tree.setCurrentItem(field_item)
     app.processEvents()
-    assert win.table.rowCount() > 10
-    win.tree.setCurrentItem(field_item.child(0))
+    p = win.projects[0]
+    fld = next(f for _, f in p.iter_fields())
+    win.open_node(p, fld)
     app.processEvents()
-    assert any(win.table.item(r, 1).text() == "Live time" for r in range(win.table.rowCount()))
+    assert win.details.table.rowCount() > 10  # the Details dock follows the active tab
+    win.open_node(p, fld.analyses[0])
+    app.processEvents()
+    t = win.details.table
+    assert any(t.item(r, 1).text() == "Live time" for r in range(t.rowCount()))
     win.close()
 
 
@@ -117,7 +119,7 @@ def test_batch_exports(synth, tmp_path):
     assert all(float(r["net_counts"]) > 0 for r in roi_rows)
 
 
-def test_gui_spectra_rois_quant(synth):
+def test_gui_spectra_net_and_quant(synth):
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     from PySide6.QtWidgets import QApplication
 
@@ -126,17 +128,18 @@ def test_gui_spectra_rois_quant(synth):
     app = QApplication.instance() or QApplication([])
     win = MainWindow()
     win.open_file(FIXTURE)
-    spec_item = win.tree.topLevelItem(0).child(0)  # specimen: all analyses below it
-    win.tree.setCurrentItem(spec_item)
+    p = win.projects[0]
+    ans = [a for _, _, a in p.iter_analyses() if a.spectrum is not None]
+    v = win.open_node(p, ans, pin=True)
     app.processEvents()
-    assert len(win._spectra) == 2
-    assert win.spec_panel.elements == [8, 11, 14, 34]  # EDAX-identified, preselected
-    win._make_rois()
-    win._integrate()
-    assert win.spec_panel.roi_table.rowCount() == 4 and win.spec_panel.results.rowCount() == 8
-    assert win.quant_panel.table.rowCount() == 8
-    win.spec_panel.norm.setCurrentIndex(1)  # per live time
+    assert len(v.entries) == 2
+    assert v.edax_zs() == [8, 11, 14, 34]  # EDAX-identified, offered as the "EDAX set"
+    win._mark_edax()
     app.processEvents()
-    assert win.figure.axes[0].get_ylabel() == "Counts s$^{-1}$"
-    assert win.tabs.tabText(win.tabs.indexOf(win.table)) == "Metadata"
+    assert win.elements.zs == [8, 11, 14, 34]
+    assert v.net.rowCount() == 2 and v.net.columnCount() == 5
+    assert win.details.quant.table.rowCount() == 8
+    v.set_norm("live_time")
+    app.processEvents()
+    assert v.plot.plot.getAxis("left").labelText == "Counts s⁻¹"
     win.close()

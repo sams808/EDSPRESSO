@@ -66,7 +66,8 @@ a = Analysis(
     hookspath=[],
     hooksconfig={"matplotlib": {"backends": ["Agg", "QtAgg", "pdf", "svg"]}},
     excludes=["tkinter", "_tkinter", "PyQt5", "PyQt6", "PySide2", "matplotlib.tests", "numpy.tests", "scipy.tests",
-              "pandas", "IPython", "jupyter", "notebook", "pytest", "pyqtgraph", "OpenGL", "torch", "sklearn",
+              "pandas", "IPython", "jupyter", "notebook", "pytest", "OpenGL", "pyqtgraph.opengl", "pyqtgraph.examples",
+              "pyqtgraph.jupyter", "torch", "sklearn",
               "tensorflow", "cv2", *BUILD_TOOLS],
     noarchive=False,
 )

@@ -50,6 +50,47 @@ DARK = Tokens("dark", paper="#0F1626", card="#172033", alt="#1F2A42", ink="#E7ED
 # glyph + word: a tone is never carried by colour alone
 TONE_GLYPH = {"error": "✗", "warning": "!", "info": "·"}
 
+# On-screen plot colours (interactive views; exported figures use plot/style.py, always on white).
+# Series: the first spectrum in the ink colour, then Okabe-Ito-like hues; curves also differ by dash after 6.
+_SERIES = {"light": ["#2A6CCA", "#DB4A12", "#0FA175", "#B74898", "#BE881D", "#1393B4"],
+           "dark": ["#6FA8F5", "#F2804F", "#3CCB9E", "#DD86C8", "#E4B451", "#4CC6E4"]}
+# Element colours: one per marked element, the same in every view (markers, map tiles, chips, RGB channels)
+_ELEMENTS = {"light": ["#1F5FBF", "#D55E00", "#0B8A62", "#B0359E", "#9A7000", "#00838F", "#C62828", "#6A3FC4",
+                       "#5F7F00", "#8A5A2B", "#D81B60", "#6B6B6B"],
+             "dark": ["#6FA8FF", "#FF9640", "#4CD97A", "#F07BE0", "#F2D649", "#3FD4E6", "#FF5C5C", "#B08CFF",
+                      "#B5E655", "#D9A066", "#FF8FB8", "#C8CCD4"]}
+# Twelve hues spread round the colour wheel (blue, orange, green, magenta, yellow, cyan, red, violet, olive, brown,
+# pink, grey): neighbours in marking order never look alike. Any element can take a colour of its own (right-click
+# it in the periodic table); profiles and series also differ by symbol or dash, never by colour alone.
+# The three channels of an RGB composite (pure primaries by definition of the composite)
+RGB_PRIMARIES = ("#FF0000", "#00FF00", "#0000FF")
+# Electron images are drawn on black whatever the scheme (a grey image on a light page reads as washed out)
+IMAGE_BG = "#000000"
+IMAGE_INK = "#FFFFFF"
+
+
+def series_color(i: int, scheme: str | None = None) -> str:
+    """Colour of spectrum i: 0 = ink (black in a figure), then the series hues. scheme None = the window's."""
+    name = scheme or _current.name
+    if i == 0:
+        return (LIGHT if name == "light" else DARK).ink if scheme is None else ("#000000" if name == "light"
+                                                                                 else DARK.ink)
+    s = _SERIES[name]
+    return s[(i - 1) % len(s)]
+
+
+def element_color(i: int) -> str:
+    e = _ELEMENTS[_current.name]
+    return e[i % len(e)]
+
+
+def element_palette(name: str | None = None) -> list[str]:
+    return list(_ELEMENTS[name or _current.name])
+
+
+def marker_color() -> str:
+    return _current.muted
+
 _current: Tokens = LIGHT
 _applied = False  # module state, never a Python attribute on the QApplication wrapper (see apply)
 
@@ -122,9 +163,24 @@ QTabWidget::pane {{ border: 1px solid {t.line}; }}
 QTableWidget, QTreeWidget, QListWidget, QPlainTextEdit {{ gridline-color: {t.line}; }}
 QHeaderView::section {{ background: {t.alt}; color: {t.ink}; border: 0; border-right: 1px solid {t.line};
                         border-bottom: 1px solid {t.line}; padding: 3px 6px; }}
-#viewer_note, #hint {{ color: {t.muted}; }}
+#viewer_note, #hint, #muted {{ color: {t.muted}; }}
 #cursor_readout {{ color: {t.ink}; }}
 QToolBar#main_toolbar {{ spacing: 6px; border: 0; }}
+QToolBar#view_toolbar {{ spacing: 4px; border: 0; border-bottom: 1px solid {t.line}; padding: 2px 4px; }}
+QToolBar#view_toolbar QToolButton {{ padding: 3px 8px; border-radius: 4px; }}
+QToolBar#view_toolbar QToolButton:checked {{ background: {t.select}; color: {t.select_ink}; }}
+QToolBar#view_toolbar QToolButton:hover {{ background: {t.alt}; }}
+QTabWidget#documents::pane {{ border: 0; border-top: 1px solid {t.line}; }}
+QTabBar::tab {{ padding: 5px 12px; }}
+QToolButton#tab_close {{ border: none; color: {t.muted}; padding: 0px 3px; }}
+QToolButton#tab_close:hover {{ color: {t.ink}; background: {t.line}; border-radius: 3px; }}
+QDockWidget::title {{ padding: 4px 6px; background: {t.paper}; color: {t.muted}; }}
+QToolButton#pt_cell {{ border: 1px solid {t.line}; border-radius: 3px; padding: 0; background: {t.card}; }}
+QToolButton#pt_cell:disabled {{ color: {_blend(t.muted, t.card, 0.45).name()}; background: {t.paper}; }}
+QToolButton#pt_cell:hover {{ border-color: {t.action}; }}
+QFrame#chip {{ border: 1px solid {t.line}; border-radius: 9px; background: {t.card}; }}
+QLabel#section {{ color: {t.muted}; font-weight: 600; padding-top: 6px; }}
+QLabel#empty_hint {{ color: {t.muted}; }}
 """
 
 

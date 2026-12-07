@@ -1,7 +1,14 @@
-"""Main window: project tree (left), viewer (centre), tool tabs (right), log dock (bottom).
+"""Main window: Project navigator (left), document tabs (centre), Elements panel (right), Details (bottom, hidden
+until asked for: View > Details panel, Ctrl+3).
+
+The centre holds one tab per opened item: a field (image with its analyses), a spectrum map (map explorer), a line
+scan, or spectra (one or many, overlaid). Clicking in the navigator opens a preview tab that the next click replaces;
+working in a tab (or double-clicking) keeps it. The Elements panel is shared: marking an element draws its lines on
+every spectrum, adds its map to every map view and its profile to every line scan.
 
 House style: sami-desktop-gui skill (Fusion + full palette, scannable menus, right-click menus, wheel-safe fields,
-non-modal read-only windows, remembered window state, drag-and-drop)."""
+non-modal read-only windows, remembered window state, drag-and-drop).
+"""
 
 from __future__ import annotations
 
@@ -9,88 +16,34 @@ import logging
 import sys
 from pathlib import Path
 
-import numpy as np
-from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg, NavigationToolbar2QT
-from matplotlib.figure import Figure
-from PySide6.QtCore import QObject, QSize, Qt, Signal
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QAction, QActionGroup, QColor, QGuiApplication, QKeySequence
-from PySide6.QtWidgets import (QAbstractItemView, QApplication, QDialog, QDialogButtonBox, QDockWidget, QFileDialog,
-                               QHeaderView, QLabel, QListWidget, QListWidgetItem, QMainWindow, QMenu, QMessageBox,
-                               QPlainTextEdit, QScrollArea, QSizePolicy, QSplitter, QTableWidget, QTableWidgetItem, QTabWidget,
-                               QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QApplication, QDialog, QDialogButtonBox, QDockWidget, QFileDialog, QHBoxLayout,
+                               QLabel, QListWidget, QListWidgetItem, QMainWindow, QMenu, QMessageBox, QPlainTextEdit,
+                               QProgressBar, QPushButton, QScrollArea, QSizePolicy, QStackedWidget, QTabBar,
+                               QTabWidget, QToolButton, QVBoxLayout, QWidget)
 
-from .. import APP_NAME, __version__, batch
-from ..core import lines as xlines
-from ..core.quant import quant_table
-from ..core.spectrum import fwhm_ev, integrate_roi, normalize
-from ..export.figures import save_figure
-from ..export.spectrum import write_msa, write_spectrum_csv
-from ..export.tables import write_quant_csv, write_quant_xlsx, write_roi_csv
-from ..io.elements import atomic_number
-from ..plot.spectrum import draw_spectra, new_figure
-from ..core.image import apply_geometry, crop_from_view_rect, view_to_raw_xy
-from ..export.image import export_micrograph, write_raw_tiff
-from ..plot.image import draw_micrograph
-from matplotlib.patches import Rectangle
-from ..core.mapline import line_point_spectrum, map_region_spectrum
-from ..export.mapline import export_line, export_map
-from ..io.mapline import UNALLOCATED_ARGB
-from ..plot.mapline import (LineFigureOptions, MapFigureOptions, draw_line_view, draw_map_view, layer_values,
-                            map_layers)
-from .image_panel import ImagePanel, value_at
-from .mapline_panel import LinePanel, MapPanel
-from .periodic_table import PeriodicTableDialog
-from .quant_panel import QuantPanel
-from .spectrum_panel import SpectrumPanel
-from .valence_dialog import ValenceDialog
-from ..core.checks import check_analysis, check_field
-from ..core.metadata import jsonable, methods_text, node_entries, raw_metadata
+from .. import APP_NAME, __version__
+from ..core.metadata import methods_text
 from ..export.metadata import export_metadata, write_analysis_json
 from ..export.paths import default_output_dir, safe_name
 from ..io import open_project
-from ..io.model import Analysis, Field, Project, Specimen
-from ..plot.style import DEFAULT
+from ..io.model import Analysis, Field, Project
 from . import theme
+from .details import DetailsPanel, QtLogHandler
+from .elements_panel import ElementSet, ElementsPanel
+from .jobs import Jobs
+from .navigator import Navigator
 from .shortcuts import key_text, native_text
-from .widgets import copy_menu, enable_copy_menu, install_no_wheel, open_folder, settings, wrapping_label
+from .views.base import DocumentView
+from .widgets import copy_menu, install_no_wheel, open_folder, settings
 
 log = logging.getLogger("edspresso.gui")
-ROLE_PATH = Qt.ItemDataRole.UserRole
 MAX_RECENT = 10
 MIN_SIZE = (1200, 760)
+WIDE_PX = 1450  # narrower windows: Elements tabbed with Project (left) by default
 EMPTY_HINT = "Open an .edaxh5 file: File > Open (Ctrl+O), or drop it on this window"
-
-
-class _LogBridge(QObject):
-    message = Signal(str)
-
-
-class _LogFormatter(logging.Formatter):
-    def format(self, record):
-        level = "" if record.levelno == logging.INFO else f"{record.levelname.lower()}: "
-        return f"{self.formatTime(record, '%H:%M:%S')}  {level}{record.getMessage()}"
-
-
-class QtLogHandler(logging.Handler):
-    def __init__(self):
-        super().__init__(level=logging.INFO)
-        self.bridge = _LogBridge()
-        self.setFormatter(_LogFormatter())
-
-    def emit(self, record):
-        self.bridge.message.emit(self.format(record))
-
-
-def fmt(v) -> str:
-    v = jsonable(v)
-    if v is None:
-        return ""
-    if isinstance(v, float):
-        return f"{v:.6g}"
-    if isinstance(v, list):
-        s = ", ".join(fmt(x) for x in v[:16])
-        return f"[{s}{', …' if len(v) > 16 else ''}] ({len(v)})" if len(v) > 4 else f"[{s}]"
-    return str(v)
+COMPARE_KEY = "compare"
 
 
 def menu_actions(widget) -> list[QAction]:
@@ -103,198 +56,180 @@ def menu_actions(widget) -> list[QAction]:
     return out
 
 
+QUICK_START = """<h3>EDSPRESSO in one minute</h3>
+<p><b>Open</b> one or more .edaxh5 files (File &gt; Open, or drop them on the window). They are never modified.</p>
+<p><b>Click</b> an item on the left to look at it: a field shows its image with every analysis outlined (click an
+outline to open it); a map opens the map explorer; a line scan its profiles; an area or spot its spectrum.
+<b>Ctrl/Shift-click</b> several analyses to overlay their spectra. A click opens a preview tab; working in it, or a
+double-click, keeps it.</p>
+<p><b>Identify elements</b>: click a peak in any spectrum. The Elements panel lists the lines within one detector
+FWHM. Click a candidate, or a cell of the periodic table, to mark or unmark it: its lines appear on every spectrum,
+its map in every map view, its profile in every line scan. <b>Right-click</b> an element for its colour.</p>
+<p><b>Spectra</b>: drag to zoom, wheel to zoom, Shift + drag for an energy window, double-click for everything.
+<b>Maps</b>: Grid / Single / RGB; Pick, Box, Lasso or Line give the spectrum of a pixel or a region, or a profile.
+<b>→ Compare</b> collects spectra from anywhere into one tab.</p>
+<p><b>Export</b> (Ctrl+E, or right-click the part you want) shows the exact figure it will write, with its options:
+labels, colours, parts, scale bar. Metadata and checks: View &gt; Details panel (Ctrl+3). Everything else: Help &gt;
+User manual (F1).</p>
+"""
+
+
 class MainWindow(QMainWindow):
+    """Also the workspace the views talk to (elements, jobs, compare, open, export, file dialogs)."""
+
     def __init__(self):
         super().__init__()
-        self.project: Project | None = None
-        # Qt appends the application display name (" - EDSPRESSO") to every title on Windows and Linux: the title
-        # itself is only the open file (empty = the bare application name); the version is in Help > About
-        self.setWindowTitle("")
+        self.projects: list[Project] = []
+        self.setWindowTitle("")  # Qt appends " - EDSPRESSO"; the title itself is the active file
         self.setMinimumSize(*MIN_SIZE)
         self.resize(1500, 940)
         self.setAcceptDrops(True)
+        self.setDockNestingEnabled(True)
         app = QApplication.instance()
         self._settings = settings()
         if not theme.applied():
             theme.apply(app, self._settings.value("scheme", "system"), self._settings.value("text_size", "normal"))
         install_no_wheel(app)
+        self._tool_windows: list = []
 
-        self.tree = QTreeWidget()
-        self.tree.setHeaderLabels(["Name", "Type", "Acquired", "kV", "Mag", "LT (s)"])
-        for c, tip in enumerate(["Project > specimen > field > analysis", "Kind of node (image detector in brackets)",
-                                 "Acquisition time (instrument clock, US Pacific, ±5 min)", "Accelerating voltage (kV)",
-                                 "Magnification as stored by APEX", "Live time of the spectrum (s)"]):
-            self.tree.headerItem().setToolTip(c, tip)
-        self.tree.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
-        self.tree.setToolTip(native_text("Click a field for its image, an analysis for its spectrum; "
-                                         "Ctrl/Shift-click to overlay several spectra; right-click for more"))
-        self.tree.itemSelectionChanged.connect(self._on_select)
-        self.tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-        self.tree.customContextMenuRequested.connect(self._tree_menu_at)
-        hdr = self.tree.header()
-        hdr.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-        hdr.customContextMenuRequested.connect(lambda pos: self.tree_columns_menu().exec(hdr.mapToGlobal(pos)))
-        hdr.setToolTip("Right-click to show or hide columns")
-        self._spectra = []  # spectra currently drawn
-        self._field: Field | None = None  # field whose image is drawn
-        self._view = None  # ImageView currently drawn
-        self._roi_results = []
+        self.elements = ElementSet(self)
+        self.jobs = Jobs(self)
 
-        self.figure = Figure(figsize=(6, 5), layout="constrained")
-        self.canvas = FigureCanvasQTAgg(self.figure)
-        self.canvas.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-        self.canvas.customContextMenuRequested.connect(self._canvas_menu_at)
-        self.viewer = viewer = QWidget()
-        vl = QVBoxLayout(viewer)
-        vl.setContentsMargins(4, 0, 4, 4)
-        self._viewer_layout = vl
-        self.mpl_toolbar = self._make_mpl_toolbar()
-        vl.addWidget(self.mpl_toolbar)
-        vl.addWidget(self.canvas, 1)
-        self.viewer_note = wrapping_label("", "viewer_note")
-        self.viewer_note.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        vl.addWidget(self.viewer_note)
-        self.cursor_label = QLabel("")
-        self.cursor_label.setObjectName("cursor_readout")
-        self.cursor_label.setFont(theme.mono_font())
-        self.cursor_label.setToolTip("Value under the mouse: stored counts or stored pixel value, never a display value")
-        self.cursor_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        vl.addWidget(self.cursor_label)
-        self.canvas.mpl_connect("motion_notify_event", self._on_motion)
-        self.canvas.mpl_connect("motion_notify_event", self._on_drag)
-        self.canvas.mpl_connect("button_press_event", self._on_press)
-        self.canvas.mpl_connect("button_release_event", self._on_release)
+        # centre: start page / documents
+        self.docs = QTabWidget()
+        self.docs.setObjectName("documents")
+        self.docs.setDocumentMode(True)
+        self.docs.setTabsClosable(False)  # own close buttons (quiet, themed): see _add_view
+        self.docs.setMovable(True)
+        self.docs.currentChanged.connect(self._tab_changed)
+        self.docs.tabBar().tabBarDoubleClicked.connect(self._pin_index)
+        self.docs.tabBar().setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.docs.tabBar().customContextMenuRequested.connect(self._tab_menu)
+        self._preview: DocumentView | None = None
+        self.start = self._start_page()
+        self.stack = QStackedWidget()
+        self.stack.addWidget(self.start)
+        self.stack.addWidget(self.docs)
+        self.setCentralWidget(self.stack)
 
-        self.table = QTableWidget(0, 6)
-        self.table.setHorizontalHeaderLabels(["Section", "Quantity", "Value", "Unit", "Status", "Source"])
-        self.table.horizontalHeaderItem(4).setToolTip("V = verified in docs/FORMAT.md, H = hypothesis, raw = shown as stored")
-        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
-        self.table.verticalHeader().setVisible(False)
-        self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
-        self.table.setAlternatingRowColors(True)
-        enable_copy_menu(self.table)
-        self.raw_tree = QTreeWidget()
-        self.raw_tree.setHeaderLabels(["Key", "Value", "Type"])
-        self.raw_tree.setToolTip("Every stored attribute and record of the selected node, as read from the file")
-        enable_copy_menu(self.raw_tree)
-        self.flags = QListWidget()
-        self.flags.setWordWrap(True)
-        self.flags.setSpacing(2)
-        self.flags.setToolTip("Checks on the selection: ✗ impossible value, ! worth a look, · note")
-        enable_copy_menu(self.flags)
-        self.tabs = QTabWidget()
-        self.tabs.addTab(self.table, "Metadata")
-        self.tabs.addTab(self.raw_tree, "Raw")
-        self.tabs.addTab(self.flags, "Flags")
-        self.spec_panel = SpectrumPanel()
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setWidget(self.spec_panel)
-        self.tabs.insertTab(0, scroll, "Spectrum")
-        self.quant_panel = QuantPanel()
-        self.tabs.insertTab(1, self.quant_panel, "Quant")
-        self.image_panel = ImagePanel()
-        self.image_scroll = QScrollArea()
-        self.image_scroll.setWidgetResizable(True)
-        self.image_scroll.setWidget(self.image_panel)
-        self.tabs.insertTab(0, self.image_scroll, "Image")
-        self.spec_scroll = scroll
-        self.map_panel = MapPanel()
-        self.map_scroll = QScrollArea()
-        self.map_scroll.setWidgetResizable(True)
-        self.map_scroll.setWidget(self.map_panel)
-        self.tabs.insertTab(0, self.map_scroll, "Map")
-        self.line_panel = LinePanel()
-        self.line_scroll = QScrollArea()
-        self.line_scroll.setWidgetResizable(True)
-        self.line_scroll.setWidget(self.line_panel)
-        self.tabs.insertTab(1, self.line_scroll, "Line")
-        for w in (self.map_scroll, self.line_scroll):
-            self.tabs.setTabVisible(self.tabs.indexOf(w), False)
-        self.tabs.setCurrentWidget(self.table)
-        mp = self.map_panel
-        mp.changed.connect(self._draw_map)
-        mp.whole_map_requested.connect(self._map_whole)
-        mp.export_spectrum_requested.connect(self._export_view_spectrum)
-        mp.export_map_requested.connect(self._export_map_set)
-        lp = self.line_panel
-        lp.changed.connect(self._draw_line)
-        lp.export_line_requested.connect(self._export_line)
-        lp.export_spectrum_requested.connect(self._export_view_spectrum)
-        self._map_an = None  # map analysis drawn, its region (r0, r1, c0, c1) or None = whole map, its spectrum
-        self._map_region = None
-        self._map_spec = None
-        self._line_an = None  # line scan drawn, the spectrum shown
-        self._line_spec = None
-        self._view_axes = {}
-        self._selector = None
-        ip = self.image_panel
-        ip.changed.connect(self._draw_image)
-        ip.crop_to_view_requested.connect(self._crop_to_view)
-        ip.export_tiff_requested.connect(self._export_tiff)
-        ip.export_figure_requested.connect(self._export_micrograph)
-        sp = self.spec_panel
-        sp.changed.connect(self._redraw)
-        sp.elements_requested.connect(self._pick_elements)
-        sp.rois_requested.connect(self._make_rois)
-        sp.integrate_requested.connect(self._integrate)
-        sp.export_figure_requested.connect(self._export_spectrum_figure)
-        sp.export_data_requested.connect(self._export_spectrum_data)
-        sp.export_roi_requested.connect(self._export_roi_table)
-        self.quant_panel.export_requested.connect(self._export_quant)
-        self.quant_panel.valences_requested.connect(self._edit_valences)
+        # docks
+        self.navigator = Navigator()
+        self.navigator.open_requested.connect(self.open_node)
+        self.navigator.current_changed.connect(self._navigator_current)
+        self.navigator.context_requested.connect(self._navigator_menu)
+        self.nav_dock = self._dock("Project", "nav_dock", self.navigator, Qt.DockWidgetArea.LeftDockWidgetArea)
+        self.elements_panel = ElementsPanel(self.elements)
+        self.elements_panel.mark_all_requested.connect(self._mark_edax)
+        el_scroll = QScrollArea()
+        el_scroll.setWidgetResizable(True)
+        el_scroll.setWidget(self.elements_panel)
+        el_scroll.setMinimumWidth(self.elements_panel.minimumSizeHint().width() + 20)
+        self.el_dock = self._dock("Elements", "elements_dock", el_scroll, Qt.DockWidgetArea.RightDockWidgetArea)
+        self.details = DetailsPanel()
+        self.details.quant.export_requested.connect(self._export_quant)
+        self.details.quant.valences_requested.connect(self._edit_valences)
+        self.det_dock = self._dock("Details", "details_dock", self.details, Qt.DockWidgetArea.BottomDockWidgetArea)
+        # the side docks run the full height; Details sits under the documents only
+        self.setCorner(Qt.Corner.BottomLeftCorner, Qt.DockWidgetArea.LeftDockWidgetArea)
+        self.setCorner(Qt.Corner.BottomRightCorner, Qt.DockWidgetArea.RightDockWidgetArea)
+        self._default_layout_pending = False
 
-        self.log_view = QPlainTextEdit()
-        self.log_view.setReadOnly(True)
-        self.log_view.setFont(theme.mono_font())
-        self.log_view.setMaximumBlockCount(20000)
+        # log into the Details dock
         self._log_handler = QtLogHandler()
-        self._log_handler.bridge.message.connect(self.log_view.appendPlainText)
+        self._log_handler.bridge.message.connect(self.details.log_view.appendPlainText)
         logging.getLogger("edspresso").addHandler(self._log_handler)
         logging.getLogger("edspresso").setLevel(logging.INFO)
-        self.log_dock = QDockWidget("Log: every file read and written", self)
-        self.log_dock.setObjectName("log_dock")
-        self.log_dock.setWidget(self.log_view)
-        self.log_dock.setFeatures(QDockWidget.DockWidgetFeature.DockWidgetClosable
-                                  | QDockWidget.DockWidgetFeature.DockWidgetMovable)
-        self.addDockWidget(Qt.DockWidgetArea.BottomDockWidgetArea, self.log_dock)
-        self.resizeDocks([self.log_dock], [110], Qt.Orientation.Vertical)
 
-        # side panels must never be squeezed until their controls clip
-        panel_w = max(w.minimumSizeHint().width() for w in (self.spec_panel, self.image_panel, self.map_panel,
-                                                            self.line_panel)) + 24
-        self.tabs.setMinimumWidth(panel_w)
-        self.tree.setMinimumWidth(260)
-        self.hsplit = h = QSplitter(Qt.Orientation.Horizontal)
-        h.setChildrenCollapsible(False)
-        h.addWidget(self.tree)
-        h.addWidget(viewer)
-        h.addWidget(self.tabs)
-        h.setStretchFactor(1, 1)
-        h.setSizes([340, 640, max(panel_w, 500)])
-        self.setCentralWidget(h)
+        # status bar: readout + background work
+        self.readout = QLabel("")
+        self.readout.setObjectName("cursor_readout")
+        self.readout.setFont(theme.mono_font())
+        self.readout.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.readout.setToolTip("Value under the mouse: stored counts or stored pixel values, never a display value")
+        self.statusBar().addWidget(self.readout, 1)
+        self.progress = QProgressBar()
+        self.progress.setMaximumWidth(160)
+        self.progress.setRange(0, 100)
+        self.progress.setTextVisible(False)
+        self.progress.setToolTip("Background work (a pass over a spectrum cube)")
+        self.progress_label = QLabel("")
+        self.progress_label.setObjectName("muted")
+        self.cancel_button = QToolButton()
+        self.cancel_button.setText("Cancel")
+        self.cancel_button.setToolTip("Stop the background work")
+        self.cancel_button.clicked.connect(lambda: self.jobs.cancel_all(0.2))
+        for w in (self.progress_label, self.progress, self.cancel_button):
+            self.statusBar().addPermanentWidget(w)
+            w.hide()
+        self.jobs.activity.connect(self._activity)
+
+        self.elements.changed.connect(self._elements_changed)
+        self.elements.preview_changed.connect(self._preview_changed)
         self._build_actions()
         self._restore_state()
-        self._show_empty()
+        self._update_actions()
         self.statusBar().showMessage(native_text(EMPTY_HINT), 8000)
 
-    # ---------------------------------------------------------------- actions
-    # Small slot factories: a closure per action, accepting and ignoring whatever the signal sends.
+    # ================================================================== layout pieces
+    def _dock(self, title, name, widget, area) -> QDockWidget:
+        d = QDockWidget(title, self)
+        d.setObjectName(name)
+        d.setWidget(widget)
+        d.setFeatures(QDockWidget.DockWidgetFeature.DockWidgetClosable | QDockWidget.DockWidgetFeature.DockWidgetMovable
+                      | QDockWidget.DockWidgetFeature.DockWidgetFloatable)
+        self.addDockWidget(area, d)
+        return d
+
+    def _start_page(self) -> QWidget:
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        lay.addStretch(2)
+        title = QLabel(f"<h2>{APP_NAME}</h2>")
+        title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        lay.addWidget(title)
+        hint = QLabel(native_text(EMPTY_HINT))
+        hint.setObjectName("empty_hint")
+        hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        hint.setWordWrap(True)
+        lay.addWidget(hint)
+        row = QHBoxLayout()
+        row.addStretch(1)
+        b = QPushButton("Open…")
+        b.setToolTip("Open an EDAX APEX project (.edaxh5), read-only")
+        b.clicked.connect(self._open_dialog)
+        row.addWidget(b)
+        q = QPushButton("Quick start")
+        q.setToolTip("How to use EDSPRESSO, in one minute")
+        q.clicked.connect(self._show_quick_start)
+        row.addWidget(q)
+        man = QPushButton("User manual")
+        man.setToolTip("Every view, tool and export option explained (F1)")
+        man.clicked.connect(self.show_manual)
+        row.addWidget(man)
+        row.addStretch(1)
+        lay.addLayout(row)
+        rec = QLabel("Recent files")
+        rec.setObjectName("section")
+        rec.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        lay.addWidget(rec)
+        self.start_recent = QListWidget()
+        self.start_recent.setMaximumWidth(560)
+        self.start_recent.setMaximumHeight(220)
+        self.start_recent.setToolTip("Click to open")
+        self.start_recent.itemClicked.connect(lambda it: self.open_file(Path(it.data(Qt.ItemDataRole.UserRole))))
+        row2 = QHBoxLayout()
+        row2.addStretch(1)
+        row2.addWidget(self.start_recent, 3)
+        row2.addStretch(1)
+        lay.addLayout(row2)
+        lay.addStretch(3)
+        return w
+
+    # ================================================================== actions
     @staticmethod
     def _call(fn, *args):
         def slot(*_):
             fn(*args)
-        return slot
-
-    @staticmethod
-    def _mirror_enabled(src, dst):
-        def slot(*_):
-            dst.setEnabled(src.isEnabled())
-        return slot
-
-    def _column_toggler(self, col):
-        def slot(on):
-            self._toggle_tree_column(col, bool(on))
         return slot
 
     def _act(self, menu, text, slot, tip, shortcut=None, role=QAction.MenuRole.NoRole):
@@ -304,33 +239,32 @@ class MainWindow(QMainWindow):
         a.setStatusTip(tip)
         if shortcut:
             a.setShortcut(QKeySequence(shortcut))
-        # macOS: only Quit and About go to the application menu. Qt's default text heuristic would also move any
-        # entry whose text starts with 'settings', 'options', 'setup' or 'quit' (e.g. 'Open settings folder')
         a.setMenuRole(role)
         menu.addAction(a)
         return a
 
     def _build_actions(self):
         mb = self.menuBar()
-        # File
         m = mb.addMenu("&File")
         m.setToolTipsVisible(True)
-        self.act_open = self._act(m, "Open…", self._open_dialog, "Open an EDAX APEX project (.edaxh5), read-only", "Ctrl+O")
+        self.act_open = self._act(m, "Open…", self._open_dialog, "Open EDAX APEX projects (.edaxh5), read-only", "Ctrl+O")
         self.recent_menu = m.addMenu("Open recent")
+        self.act_close_file = self._act(m, "Close file", self._close_current_file, "Close the file of the active tab")
         m.addSeparator()
-        ex = m.addMenu("Export")
+        self.act_export_fig = self._act(m, "Export figure…", self._export_current,
+                                        "The active view as a figure, with a live preview", "Ctrl+E")
+        self.act_export_data = self._act(m, "Export data of the view…", self._export_current_data,
+                                         "The numbers behind the active view (CSV, MSA, TIFF)")
+        ex = m.addMenu("Export project")
         ex.setToolTipsVisible(True)
-        self.act_export_everything = self._act(
-            ex, "Everything…", self._export_everything,
-            "Metadata, spectra (CSV + MSA), quant tables and images of the whole project, into one folder", "Ctrl+E")
-        ex.addSeparator()
-        self.act_export_sel = self._act(ex, "Metadata of the selection…", self._export_selection,
-                                        "One JSON file per analysis under the selected node")
-        self.act_export_all = self._act(ex, "Metadata of the project…", self._export_project,
-                                        "Summary CSV + one JSON file per analysis")
+        self.act_export_everything = self._act(ex, "Everything…", self._export_everything,
+                                               "Metadata, spectra (CSV + MSA), quant tables and images of the whole "
+                                               "file, into one folder", "Ctrl+Shift+E")
+        self.act_export_meta = self._act(ex, "Metadata…", self._export_project_metadata,
+                                         "Summary CSV + one JSON file per analysis")
         m.addSeparator()
         self.act_quit = self._act(m, "Quit", self.close, f"Close {APP_NAME}", "Ctrl+Q", QAction.MenuRole.QuitRole)
-        # View
+
         v = mb.addMenu("&View")
         v.setToolTipsVisible(True)
         ap = v.addMenu("Appearance")
@@ -350,27 +284,42 @@ class MainWindow(QMainWindow):
             a.setData(key)
             self._size_group.addAction(a)
         v.addSeparator()
-        self.act_log = self.log_dock.toggleViewAction()
-        self.act_log.setText("Log panel")
-        self.act_log.setShortcut(QKeySequence("Ctrl+L"))
-        self.act_log.setMenuRole(QAction.MenuRole.NoRole)
-        v.addAction(self.act_log)
+        for dock, short, text, tip in (
+                (self.nav_dock, "Ctrl+1", "Project panel", "The files and their fields and analyses"),
+                (self.el_dock, "Ctrl+2", "Elements panel", "Periodic table, marked elements, peak identification"),
+                (self.det_dock, "Ctrl+3", "Details panel", "Metadata, quant table, checks and the log of the active "
+                                                           "item (hidden by default)")):
+            a = dock.toggleViewAction()
+            a.setText(text)
+            a.setToolTip(tip)
+            a.setStatusTip(tip)
+            a.setShortcut(QKeySequence(short))
+            a.setMenuRole(QAction.MenuRole.NoRole)
+            v.addAction(a)
         self._act(v, "Reset layout", self._reset_layout, "Default panel sizes and positions")
-        # Tools
+        v.addSeparator()
+        self.act_close_tab = self._act(v, "Close tab", self._close_current_tab, "Close the active tab", "Ctrl+W")
+        self._act(v, "Close all tabs", self._close_all_tabs, "Close every tab")
+
         t = mb.addMenu("&Tools")
         t.setToolTipsVisible(True)
+        self.act_compare = self._act(t, "Compare spectra", self.show_compare,
+                                     "The Compare tab: spectra sent from anywhere (→ Compare), overlaid, with their "
+                                     "net intensities", "Ctrl+K")
         self.act_methods = self._act(t, "Methods text…", self._show_methods,
                                      "A methods paragraph written from the file's values only", "Ctrl+M")
-        self.act_elements = self._act(t, "Mark elements…", self._pick_elements,
-                                      "Periodic table: elements whose lines are drawn on the spectra")
+        self._act(t, "Mark elements by symbol…", self.elements_panel._type_symbols,
+                  "Type element symbols to mark (e.g. Si Na O Fe)")
         self._act(t, "Oxide valences…", self._edit_valences, "Valences used to write elements as oxides")
         t.addSeparator()
         self._act(t, "Open settings folder", self._open_config_dir,
-                  "Folder holding your style, valence and window settings")
-        # Help
+                  "Folder holding your plot style, valences and window settings")
+
         hm = mb.addMenu("&Help")
         hm.setToolTipsVisible(True)
-        self._act(hm, "Keyboard shortcuts", self._show_shortcuts, "List of keyboard shortcuts", "F1")
+        self._act(hm, "User manual", self.show_manual, "Every view, tool and export option explained", "F1")
+        self._act(hm, "Quick start", self._show_quick_start, "How to use EDSPRESSO, in one minute")
+        self._act(hm, "Keyboard shortcuts", self._show_shortcuts, "Every keyboard shortcut")
         self.act_about = self._act(hm, f"About {APP_NAME}", self._show_about, "Version, author, licence and libraries",
                                    role=QAction.MenuRole.AboutRole)
 
@@ -378,26 +327,41 @@ class MainWindow(QMainWindow):
         tb.setObjectName("main_toolbar")
         tb.setMovable(False)
         tb.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
-        self._toolbar_mirrors = []
-        for a, short in ((self.act_open, "Open"), (self.act_export_everything, "Export all"),
+        for a, short in ((self.act_open, "Open"), (self.act_compare, "Compare"), (self.act_export_fig, "Export figure"),
                          (self.act_methods, "Methods text")):
-            m_ = QAction(short, self)
-            m_.setToolTip(f"{a.toolTip()} ({key_text(a.shortcut())})" if not a.shortcut().isEmpty() else a.toolTip())
-            m_.triggered.connect(a.trigger)
-            a.changed.connect(self._mirror_enabled(a, m_))
-            m_.setEnabled(a.isEnabled())
-            tb.addAction(m_)
-            self._toolbar_mirrors.append(m_)
-        self._project_actions = (self.act_export_sel, self.act_export_all, self.act_export_everything, self.act_methods,
-                                 self.act_elements)
-        for a in self._project_actions:
-            a.setEnabled(False)
+            mirror = QAction(short, self)
+            mirror.setToolTip(f"{a.toolTip()} ({key_text(a.shortcut())})" if not a.shortcut().isEmpty() else a.toolTip())
+            mirror.triggered.connect(a.trigger)
+            a.changed.connect(self._mirror(a, mirror))
+            mirror.setEnabled(a.isEnabled())
+            tb.addAction(mirror)
         self._refresh_recent()
-        for a in menu_actions(self.menuBar()):  # submenus and Qt's own actions too: no heuristic moves on macOS
+        for a in menu_actions(self.menuBar()):
             if a.menuRole() == QAction.MenuRole.TextHeuristicRole:
                 a.setMenuRole(QAction.MenuRole.NoRole)
 
-    # ------------------------------------------------------- window state
+    @staticmethod
+    def _mirror(src, dst):
+        def slot(*_):
+            dst.setEnabled(src.isEnabled())
+            dst.setToolTip(src.toolTip())
+        return slot
+
+    def _update_actions(self):
+        v = self.current_view()
+        has_p = bool(self.projects)
+        for a, ok, why in ((self.act_export_fig, v is not None, "open a view first"),
+                           (self.act_export_data, v is not None and hasattr(v, "export_data"), "open a view first"),
+                           (self.act_export_everything, has_p, "open a file first"),
+                           (self.act_export_meta, has_p, "open a file first"),
+                           (self.act_methods, has_p, "open a file first"),
+                           (self.act_close_file, has_p, "no file is open"),
+                           (self.act_close_tab, v is not None, "no tab is open")):
+            a.setEnabled(ok)
+            base = a.statusTip()
+            a.setToolTip(base if ok else f"Not available: {why}")
+
+    # ================================================================== window state
     def _restore_state(self):
         st = self._settings
         geo = st.value("geometry")
@@ -405,39 +369,56 @@ class MainWindow(QMainWindow):
             self.restoreGeometry(geo)
         else:
             self._fit_to_screen()
-        state = st.value("window_state")
-        if state is not None:
-            self.restoreState(state)
-        split = st.value("splitter")
-        if split is not None:
-            self.hsplit.restoreState(split)
+        state = st.value("window_state_v3")
+        if state is None or not self.restoreState(state):
+            self._reset_layout()
+            self._default_layout_pending = True  # sizes again once the window has its real size
         for g, key, default in ((self._scheme_group, "scheme", "system"), (self._size_group, "text_size", "normal")):
             val = st.value(key, default)
             for a in g.actions():
                 a.setChecked(a.data() == val)
-        self._apply_tree_columns()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if self._default_layout_pending:
+            self._default_layout_pending = False
+            QTimer.singleShot(0, self._reset_layout)
 
     def _fit_to_screen(self):
         scr = QGuiApplication.primaryScreen()
         if scr is None:
             return
         av = scr.availableGeometry()
-        w, h = min(1500, av.width() - 40), min(940, av.height() - 40)
+        w, h = min(1600, av.width() - 40), min(980, av.height() - 40)
         self.resize(max(w, MIN_SIZE[0]), max(h, MIN_SIZE[1]))
         self.move(av.x() + (av.width() - self.width()) // 2, av.y() + (av.height() - self.height()) // 2)
 
     def _save_state(self):
         st = self._settings
         st.setValue("geometry", self.saveGeometry())
-        st.setValue("window_state", self.saveState())
-        st.setValue("splitter", self.hsplit.saveState())
+        st.setValue("window_state_v3", self.saveState())
         st.sync()
 
     def _reset_layout(self):
-        self.log_dock.show()
-        self.addDockWidget(Qt.DockWidgetArea.BottomDockWidgetArea, self.log_dock)
-        self.resizeDocks([self.log_dock], [110], Qt.Orientation.Vertical)
-        self.hsplit.setSizes([340, 640, max(self.tabs.minimumWidth(), 500)])
+        """Default docks: Project left, Elements right, Details below but hidden (opt-in: View > Details panel). On a
+        window narrower than WIDE_PX the Elements panel shares the left side with Project (tabs) so the maps and
+        spectra keep most of the width."""
+        wide = self.width() >= WIDE_PX
+        for d, area in ((self.nav_dock, Qt.DockWidgetArea.LeftDockWidgetArea),
+                        (self.el_dock, Qt.DockWidgetArea.RightDockWidgetArea if wide
+                         else Qt.DockWidgetArea.LeftDockWidgetArea),
+                        (self.det_dock, Qt.DockWidgetArea.BottomDockWidgetArea)):
+            d.setFloating(False)
+            self.addDockWidget(area, d)
+            d.show()
+        if wide:
+            self.resizeDocks([self.nav_dock, self.el_dock], [240, 380], Qt.Orientation.Horizontal)
+        else:
+            self.tabifyDockWidget(self.nav_dock, self.el_dock)
+            self.nav_dock.raise_()
+            self.resizeDocks([self.nav_dock], [self.el_dock.widget().minimumWidth() + 8], Qt.Orientation.Horizontal)
+        self.resizeDocks([self.det_dock], [170], Qt.Orientation.Vertical)
+        self.det_dock.hide()  # opt-in: metadata, quant, checks and the log are one shortcut away (Ctrl+3)
 
     def set_scheme(self, scheme: str):
         self._settings.setValue("scheme", scheme)
@@ -450,28 +431,17 @@ class MainWindow(QMainWindow):
     def _restyle(self):
         theme.apply(QApplication.instance(), self._settings.value("scheme", "system"),
                     self._settings.value("text_size", "normal"))
-        # matplotlib's toolbar picks dark or light icons when it is built
-        old = self.mpl_toolbar
-        self.mpl_toolbar = self._make_mpl_toolbar()
-        self._viewer_layout.replaceWidget(old, self.mpl_toolbar)
-        old.deleteLater()
-        self.cursor_label.setFont(theme.mono_font())
-        self.log_view.setFont(theme.mono_font())
-        node = self._selected_node()
-        if node is not None:
-            self._show_flags(node)
-            self._on_select()
-        else:
-            self._show_empty()
+        self.readout.setFont(theme.mono_font())
+        self.details.restyle()
+        self.navigator.restyle()
+        self.elements_panel.restyle()
+        self.el_dock.widget().setMinimumWidth(self.elements_panel.minimumSizeHint().width() + 20)
+        for v in self.views():
+            v.restyle()
+        self._style_tabs()
         log.info("appearance: %s, text %s", theme.tokens().name, self._settings.value("text_size", "normal"))
 
-    def _make_mpl_toolbar(self):
-        tb = NavigationToolbar2QT(self.canvas, None)
-        tb.setIconSize(QSize(20, 20))
-        tb.setToolTip("Zoom and pan the view; Home resets it to the whole data")
-        return tb
-
-    # ------------------------------------------------------- recent files
+    # ================================================================== recent files, drag and drop
     def _recent(self) -> list[str]:
         v = self._settings.value("recent", [])
         return [v] if isinstance(v, str) else list(v or [])
@@ -485,801 +455,530 @@ class MainWindow(QMainWindow):
     def _refresh_recent(self):
         self.recent_menu.clear()
         items = self._recent()
+        self.start_recent.clear()
         for p in items:
             a = self.recent_menu.addAction(Path(p).name)
             a.setToolTip(p)
             a.setStatusTip(p)
             a.setEnabled(Path(p).is_file())
             a.triggered.connect(self._call(self.open_file, Path(p)))
+            it = QListWidgetItem(f"{Path(p).name}    {Path(p).parent}")
+            it.setData(Qt.ItemDataRole.UserRole, p)
+            it.setToolTip(p)
+            if not Path(p).is_file():
+                it.setFlags(Qt.ItemFlag.NoItemFlags)
+            self.start_recent.addItem(it)
         if items:
             self.recent_menu.addSeparator()
             self.recent_menu.addAction("Clear list", lambda: (self._settings.setValue("recent", []),
                                                               self._refresh_recent()))
-        for a in self.recent_menu.actions():  # a file named 'settings…' must stay in this menu on macOS
+        else:
+            it = QListWidgetItem("No recent file yet")
+            it.setFlags(Qt.ItemFlag.NoItemFlags)
+            self.start_recent.addItem(it)
+        for a in self.recent_menu.actions():
             a.setMenuRole(QAction.MenuRole.NoRole)
         self.recent_menu.setEnabled(bool(items))
 
-    # -------------------------------------------------------- drag & drop
     def dragEnterEvent(self, event):
         urls = event.mimeData().urls() if event.mimeData().hasUrls() else []
         if any(u.toLocalFile().lower().endswith(".edaxh5") for u in urls):
             event.acceptProposedAction()
 
     def dropEvent(self, event):
+        hit = False
         for u in event.mimeData().urls():
             if u.toLocalFile().lower().endswith(".edaxh5"):
                 self.open_file(Path(u.toLocalFile()))
-                event.acceptProposedAction()
-                return
+                hit = True
+        if hit:
+            event.acceptProposedAction()
 
+    # ================================================================== files
     def _open_dialog(self):
-        path, _ = QFileDialog.getOpenFileName(self, "Open EDAX APEX project", self._settings.value("last_dir", ""),
-                                              "EDAX APEX (*.edaxh5);;All files (*)")
-        if path:
-            self.open_file(Path(path))
+        paths, _ = QFileDialog.getOpenFileNames(self, "Open EDAX APEX projects", self._settings.value("last_dir", ""),
+                                                "EDAX APEX (*.edaxh5);;All files (*)")
+        for p in paths:
+            self.open_file(Path(p))
+
+    @property
+    def project(self) -> Project | None:
+        """The file of the active tab, else the last opened file."""
+        v = self.current_view()
+        if v is not None and v.project in self.projects:
+            return v.project
+        return self.projects[-1] if self.projects else None
 
     def open_file(self, path: Path):
+        path = Path(path)
+        for p in self.projects:
+            if p.path.resolve() == path.resolve():
+                self.navigator.select(p, p, open_now=False)
+                self.statusBar().showMessage(f"{path.name} is already open", 5000)
+                return
         try:
             project = open_project(path)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001  shown to the user, never a traceback
             log.error("could not open %s: %s", path, exc)
-            QMessageBox.warning(self, APP_NAME, f"Could not open {Path(path).name}.\n\n{exc}\n\n{path}")
+            QMessageBox.warning(self, APP_NAME, f"Could not open {path.name}.\n\n{exc}\n\n{path}")
             return
-        if self.project is not None:
-            self.project.close()
-        self.project = project
-        self.setWindowTitle(project.path.name)
-        self._field = None
-        self._view = None
-        self._spectra = []
-        self._map_an = self._line_an = None
-        self._populate_tree()
-        for a in self._project_actions:
-            a.setEnabled(True)
+        self.projects.append(project)
+        self.navigator.add_project(project)
         self._add_recent(project.path)
+        self.stack.setCurrentWidget(self.docs)
+        self.setWindowTitle(project.path.name)
+        self.details.show_nodes(project, [project])
+        self._update_actions()
         self.statusBar().showMessage(f"opened {project.path} (read-only)", 8000)
+        # show something straight away: the first field with an image
+        first = next((f for _, f in project.iter_fields() if f.image_shape is not None), None)
+        if first is not None:
+            self.navigator.select(project, first, open_now=True)
+
+    def close_file(self, project: Project):
+        for i in reversed(range(self.docs.count())):
+            v = self.docs.widget(i)
+            if v.project is project:
+                self.close_tab(i)
+        cmp_ = self.find_view(COMPARE_KEY)
+        if cmp_ is not None:
+            for j in reversed(range(len(cmp_.entries))):
+                if str(project.path) in cmp_.entries[j].spectrum.source:
+                    cmp_.remove_entry(j)
+        self.navigator.remove_project(project)
+        self.projects = [p for p in self.projects if p is not project]
+        project.close()
+        if not self.projects and self.docs.count() == 0:
+            self.stack.setCurrentWidget(self.start)
+        self._update_actions()
+
+    def _close_current_file(self):
+        p = self.project
+        if p is not None:
+            self.close_file(p)
 
     def closeEvent(self, event):
         self._save_state()
-        if self.project is not None:
-            self.project.close()
+        self.jobs.cancel_all()
+        for v in self.views():
+            v.shutdown()
+        for p in self.projects:
+            p.close()
         logging.getLogger("edspresso").removeHandler(self._log_handler)
         super().closeEvent(event)
 
-    # ------------------------------------------------------------------ tree
-    def _populate_tree(self):
-        p = self.project
-        self.tree.clear()
-        root = QTreeWidgetItem([p.name, "project", f"{p.timestamp:%Y-%m-%d %H:%M}" if p.timestamp else "", "", "", ""])
-        root.setData(0, ROLE_PATH, p.h5path)
-        self.tree.addTopLevelItem(root)
-        for s in p.specimens:
-            si = QTreeWidgetItem([s.name, "specimen", "", "", "", ""])
-            si.setData(0, ROLE_PATH, s.h5path)
-            root.addChild(si)
-            for f in s.fields:
-                ipr = f.ipr or {}
-                det = (f.image_params or {}).get("DetectorLabel", b"").decode("latin-1")
-                fi = QTreeWidgetItem([f.name, f"field ({det})" if det else "field",
-                                      f"{f.timestamp:%Y-%m-%d %H:%M}" if f.timestamp else "",
-                                      f"{ipr['KVolt'] / 10:g}" if "KVolt" in ipr else "",
-                                      f"{ipr.get('Magnification', '')}", ""])
-                fi.setData(0, ROLE_PATH, f.h5path)
-                si.addChild(fi)
-                for a in f.analyses:
-                    sp = a.spectrum
-                    ai = QTreeWidgetItem([a.name, a.kind, f"{sp.collect_time:%Y-%m-%d %H:%M}" if sp and sp.collect_time else "",
-                                          f"{sp.hv_kv:g}" if sp else "", f"{(a.host or {}).get('Magnification', ''):g}",
-                                          f"{sp.live_time_s:.3f}" if sp else ""])
-                    ai.setData(0, ROLE_PATH, a.h5path)
-                    if a.is_map:
-                        ai.setToolTip(0, "Spectrum map: click for the map view (element maps, pixel and region spectra)")
-                        ai.setToolTip(5, "Nominal live time: pixels × dwell × frames (APEX stores no measured value)")
-                    elif a.is_line:
-                        ai.setToolTip(0, "Line scan: click for the line on the image, its profiles and point spectra")
-                    fi.addChild(ai)
-        self.tree.expandAll()
-        for c in range(self.tree.columnCount()):
-            self.tree.resizeColumnToContents(c)
-        self._apply_tree_columns()
-        self.tree.setCurrentItem(root)
+    # ================================================================== views and tabs
+    def views(self) -> list[DocumentView]:
+        return [self.docs.widget(i) for i in range(self.docs.count())]
 
-    def _selected_nodes(self):
-        if self.project is None:
-            return []
-        return [n for n in (self.project.find(i.data(0, ROLE_PATH)) for i in self.tree.selectedItems()) if n is not None]
+    def current_view(self) -> DocumentView | None:
+        w = self.docs.currentWidget()
+        return w if isinstance(w, DocumentView) else None
 
-    def _selected_node(self):
-        nodes = self._selected_nodes()
-        return nodes[0] if nodes else None
+    def find_view(self, key: str) -> DocumentView | None:
+        return next((v for v in self.views() if v.key() == key), None)
 
-    def _selected_analyses(self) -> list[Analysis]:
-        """Analyses with a spectrum under the selection (an analysis itself, or everything below a node)."""
-        nodes = self._selected_nodes()
-        out = []
-        for s, f, a in self.project.iter_analyses() if self.project else []:
-            if a.spectrum is not None and any(n is a or n is f or n is s or n is self.project for n in nodes):
-                out.append(a)
-        return out
-
-    def _on_select(self):
-        node = self._selected_node()
-        if node is None:
-            return
-        self._show_metadata(node)
-        self._show_raw(node)
-        self._show_flags(node)
-        ans = self._selected_analyses()
-        if not self.spec_panel.elements_user_set:
-            self.spec_panel.blockSignals(True)
-            self.spec_panel.set_elements(sorted({z for a in ans for z in a.spectrum.z_identified}))
-            self.spec_panel.blockSignals(False)
-        self.quant_panel.show_tables([quant_table(a.quant, a.label) for a in ans if a.quant is not None])
-        self._show_viewer(node)
-
-    # -------------------------------------------------------------- panels
-    def _show_metadata(self, node):
-        entries = node_entries(node)
-        self.table.setRowCount(len(entries))
-        for r, e in enumerate(entries):
-            full = fmt(e.value)
-            shown = full if len(full) <= 40 else full[:38] + "…"
-            vals = [e.section, e.quantity, shown, e.unit, e.status, e.source]
-            for c, text in enumerate(vals):
-                it = QTableWidgetItem(text)
-                tip = "\n".join(x for x in (full if c == 2 and shown != full else "", e.note) if x)
-                if tip:
-                    it.setToolTip(tip)
-                self.table.setItem(r, c, it)
-
-    def _show_raw(self, node):
-        self.raw_tree.clear()
-
-        def add(parent, key, value):
-            if isinstance(value, dict):
-                it = QTreeWidgetItem([str(key), "", f"{len(value)} entries"])
-                for k, v in value.items():
-                    add(it, k, v)
-            else:
-                typ = type(value).__name__
-                if isinstance(value, np.ndarray):
-                    typ = f"{value.dtype} {value.shape}"
-                it = QTreeWidgetItem([str(key), fmt(value) if not isinstance(value, bytes) else repr(value), typ])
-                it.setToolTip(1, repr(jsonable(value))[:4000])
-            parent.addChild(it) if isinstance(parent, QTreeWidgetItem) else parent.addTopLevelItem(it)
-
-        for k, v in raw_metadata(node).items():
-            add(self.raw_tree, k, v)
-        self.raw_tree.expandToDepth(0)
-        self.raw_tree.resizeColumnToContents(0)
-
-    def _show_flags(self, node):
-        self.flags.clear()
-        flags = []
+    def _make_view(self, project: Project, node) -> DocumentView | None:
+        from .views.field import FieldView
+        from .views.line import LineView
+        from .views.map import MapView
+        from .views.spectra import SpectraView
+        if isinstance(node, list):
+            ans = [a for a in node if a.spectrum is not None]
+            if not ans:
+                return None
+            key = "spectra:" + str(project.path) + "::" + "|".join(a.h5path for a in ans)
+            return SpectraView(self, project, [a.spectrum for a in ans], key)
         if isinstance(node, Field):
-            flags = check_field(node)
-        elif isinstance(node, Analysis):
-            flags = check_analysis(node)
-        elif isinstance(node, (Project, Specimen)):
-            for _, f in self.project.iter_fields():
-                if isinstance(node, Project) or f in node.fields:
-                    flags += check_field(f) + [fl for a in f.analyses for fl in check_analysis(a)]
-        word = {"error": "impossible", "warning": "check", "info": "note"}
-        order = {"error": 0, "warning": 1}
-        flags = sorted(flags, key=lambda fl: order.get(fl.level, 2))
-        for fl in flags:
-            it = QListWidgetItem(f"{theme.TONE_GLYPH.get(fl.level, '·')} {word.get(fl.level, fl.level)}   "
-                                 f"{fl.where}: {fl.message}")
-            it.setForeground(QColor(theme.tone_color(fl.level)))
-            it.setToolTip(f"{fl.where}: {fl.message}")
-            self.flags.addItem(it)
-        if not flags:
-            self.flags.addItem(QListWidgetItem("✓ nothing to check"))
-        n_bad = sum(fl.level != "info" for fl in flags)
-        self.tabs.setTabText(self.tabs.indexOf(self.flags), f"Flags ({n_bad})" if n_bad else "Flags")
-
-    def _show_viewer(self, node):
-        nodes = self._selected_nodes()
-        single = len(nodes) == 1 and isinstance(node, Analysis)
-        is_map = single and node.is_map
-        is_line = single and node.is_line
-        self.tabs.setTabVisible(self.tabs.indexOf(self.map_scroll), is_map)
-        self.tabs.setTabVisible(self.tabs.indexOf(self.line_scroll), is_line)
-        if is_map or is_line:
-            self._field = None
-            self._view = None
-            self._spectra = []
-            if is_map:
-                self._line_an = None
-                self._open_map(node)
-            else:
-                self._map_an = None
-                self._open_line(node)
-            return
-        self._map_an = self._line_an = None
-        self._clear_view_state()
-        if len(nodes) == 1 and isinstance(node, Field) and node.image is not None:
-            self._spectra = []
-            if node is not self._field:
-                self.image_panel.set_image(node.image)
-            self._field = node
-            if self.tabs.currentWidget() in (self.spec_scroll, self.quant_panel):
-                self.tabs.setCurrentWidget(self.image_scroll)
-            self._draw_image()
-            return
-        self._field = None
-        self._view = None
-        self._spectra = [a.spectrum for a in self._selected_analyses()]
-        if self._spectra and self.tabs.currentWidget() is self.image_scroll:
-            self.tabs.setCurrentWidget(self.spec_scroll)
-        self._redraw()
-
-    def _draw_image(self):
-        fld = self._field
-        if fld is None:
-            return
-        self.figure.clear()
-        self.figure.set_layout_engine("none")
-        try:
-            opts = self.image_panel.options()
-            rec = draw_micrograph(self.figure, fld, opts, DEFAULT)
-            # margins around the micrograph take the window colour; the image itself is untouched
-            self.figure.set_facecolor(theme.tokens().paper)
-            self._view = apply_geometry(fld.image, opts.geometry)
-        except ValueError as exc:
-            self.figure.clear()
-            self.figure.text(0.5, 0.5, str(exc), ha="center", va="center", wrap=True)
-            self.viewer_note.setText(f"Not drawn: {exc}")
-            log.warning("image view: %s", exc)
-            self._view = None
-            self.canvas.draw_idle()
-            return
-        img = fld.image
-        steps = [p["step"] for p in rec["processing"] if p["step"] != "display_levels"]
-        lv = rec["processing"][-1]
-        sb = rec.get("scale_bar")
-        self.viewer_note.setText(
-            f"{fld.name} ({img.detector}): stored {img.data.dtype} {img.data.shape}, pixel {img.pixel_um_x:.7g} × "
-            f"{img.pixel_um_y:.7g} µm (non-square, drawn at true aspect, not resampled). "
-            f"Shown {rec['displayed']['shape'][1]} × {rec['displayed']['shape'][0]} px = "
-            f"{rec['displayed']['width_um']:.4g} × {rec['displayed']['height_um']:.4g} µm"
-            f"{'; geometry: ' + ', '.join(steps) if steps else ''}. Display levels {lv['black']:g}–{lv['white']:g}, "
-            f"γ {lv['gamma']:g}{' (identity)' if lv['identity'] else ' (display only)'}"
-            f"{'; scale bar ' + sb['label'] if sb else ''}"
-            f"{'. ' + '; '.join(rec['notes'][1:]) if len(rec['notes']) > 1 else ''}.")
-        self.canvas.draw_idle()
-
-    # ------------------------------------------------------ maps and line scans
-    def _field_of(self, an: Analysis) -> Field | None:
-        for _, f, a in self.project.iter_analyses() if self.project else []:
-            if a is an:
-                return f
+            if node.image_shape is None:
+                ans = [a for a in node.analyses if a.spectrum is not None]
+                return self._make_view(project, ans) if ans else None
+            return FieldView(self, project, node)
+        if isinstance(node, Analysis):
+            if node.is_map and node.map_data is not None:
+                return MapView(self, project, node)
+            if node.is_line and node.line_data is not None:
+                fld = next((f for _, f, a in project.iter_analyses() if a is node), None)
+                return LineView(self, project, node, fld)
+            if node.spectrum is not None:
+                return SpectraView(self, project, [node.spectrum], f"spectra:{project.path}::{node.h5path}")
         return None
 
-    def _switch_to(self, tab):
-        """Show the map / line controls unless the user is reading Quant, Raw or Flags."""
-        if self.tabs.currentWidget() in (self.spec_scroll, self.image_scroll, self.map_scroll, self.line_scroll,
-                                         self.table):
-            self.tabs.setCurrentWidget(tab)
+    def open_node(self, project: Project, node, pin: bool = False) -> DocumentView | None:
+        """Open a field, an analysis or a list of analyses in a tab (the preview tab unless pin)."""
+        if isinstance(node, list) and len(node) == 1:
+            node = node[0]
+        key_guess = None
+        if isinstance(node, Field):
+            key_guess = f"field:{project.path}::{node.h5path}"
+        elif isinstance(node, Analysis):
+            key_guess = (f"map:{project.path}::{node.h5path}" if node.is_map else
+                         f"line:{project.path}::{node.h5path}" if node.is_line else
+                         f"spectra:{project.path}::{node.h5path}")
+        elif isinstance(node, list):
+            key_guess = "spectra:" + str(project.path) + "::" + "|".join(a.h5path for a in node if a.spectrum)
+        existing = self.find_view(key_guess) if key_guess else None
+        if existing is not None:
+            self.docs.setCurrentWidget(existing)
+            if pin:
+                self.pin(existing)
+            return existing
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            view = self._make_view(project, node)
+        except Exception as exc:  # noqa: BLE001  shown to the user, never a traceback
+            log.exception("could not open the view")
+            QMessageBox.warning(self, APP_NAME, f"Could not show this item:\n{type(exc).__name__}: {exc}")
+            return None
+        finally:
+            QApplication.restoreOverrideCursor()
+        if view is None:
+            self.statusBar().showMessage("nothing to show for this item (no image, no spectrum)", 6000)
+            return None
+        self._add_view(view, pin)
+        return view
 
-    def _open_map(self, an: Analysis):
-        if an is not self._map_an:
-            self._map_an = an
-            self._map_region = None
-            self._map_spec = an.spectrum
-            m = an.map_data
-            self.map_panel.set_layers(map_layers(m))
-            cube_mb = m.n_lines * m.n_points * m.n_channels * m.spd.dtype.base.itemsize / 1e6
-            self.map_panel.info.setText(
-                f"{m.n_points} × {m.n_lines} pixels of {m.pixel_um_x:.4g} × {m.pixel_um_y:.4g} µm; {m.n_channels} "
-                f"channels per pixel (to {m.energy_kev[-1]:.2f} keV); dwell {m.dwell_us:g} µs × {m.n_frames} "
-                f"frame(s); live time {m.nominal_live_time_s:g} s (nominal). The {cube_mb:,.0f} MB spectrum cube "
-                f"stays in the file: pixel and box spectra are read from it on demand.")
-            self._map_region_label()
-        self._switch_to(self.map_scroll)
-        self._draw_map()
-
-    def _map_region_label(self):
-        if self._map_region is None:
-            self.map_panel.region_label.setText("Showing: whole map (stored sum spectrum).")
+    def _add_view(self, view: DocumentView, pin: bool):
+        view.readout.connect(self.readout.setText)
+        view.message.connect(lambda t: self.statusBar().showMessage(t, 10000))
+        view.context_changed.connect(self._context_from_view)
+        view.peak_clicked.connect(self._peak_clicked)
+        view.title_changed.connect(self._retitle)
+        view.touched.connect(self._touched)
+        old = self._preview
+        index = None
+        if old is not None and not pin and self.docs.indexOf(old) >= 0:
+            index = self.docs.indexOf(old)
+        if index is not None:
+            self.docs.insertTab(index, view, view.title())
+            self._remove_view(old)
         else:
-            self.map_panel.region_label.setText(f"Showing: {self._map_spec.label.split(', ', 1)[-1]} "
-                                                f"(sum of the stored pixel spectra).")
+            self.docs.addTab(view, view.title())
+        close = QToolButton()
+        close.setObjectName("tab_close")
+        close.setText("✕")
+        close.setAutoRaise(True)
+        close.setToolTip("Close this tab (Ctrl+W)")
+        close.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        close.clicked.connect(lambda *_, v=view: self.close_tab(self.docs.indexOf(v)))
+        self.docs.tabBar().setTabButton(self.docs.indexOf(view), QTabBar.ButtonPosition.RightSide, close)
+        self._preview = None if pin else view
+        self.stack.setCurrentWidget(self.docs)
+        self.docs.setCurrentWidget(view)
+        self._retitle()
+        self._context_from_view()
+        self._update_actions()
 
-    def _draw_map(self):
-        an = self._map_an
-        if an is None:
-            return
-        m = an.map_data
-        layer = self.map_panel.current_layer()
-        if layer is None:
-            self._show_empty("This map stores no layer to draw")
-            return
-        self.figure.clear()
-        self.figure.set_facecolor("white")
-        self.figure.set_layout_engine("constrained")
-        try:
-            rec = draw_map_view(self.figure, m, layer, self.map_panel.cmap.currentText(), self._map_spec,
-                                self._map_region, self.map_panel.log_y.isChecked(), DEFAULT)
-        except ValueError as exc:
-            self.figure.clear()
-            self.figure.text(0.5, 0.5, str(exc), ha="center", va="center", wrap=True)
-            self.viewer_note.setText(f"Not drawn: {exc}")
-            log.warning("map view: %s", exc)
-            self.canvas.draw_idle()
-            return
-        self._view_axes = rec["axes"]
-        scale = ("stored colours" if layer == "phases" else
-                 f"colour scale {rec['vmin']:g}–{rec['vmax']:g} {rec['unit']} (min–max)")
-        whole = ("stored sum spectrum of the whole map" if self._map_region is None else
-                 f"sum of {self._map_spec.label.split(', ', 1)[-1]}, nominal live time {self._map_spec.live_time_s:g} s")
-        self.viewer_note.setText(f"{an.label}: {scale}; spectrum = {whole}"
-                                 f"{'; log counts (display)' if self.map_panel.log_y.isChecked() else ''}. "
-                                 f"Click a pixel or drag a box on the map. Data are not modified.")
-        self.canvas.draw_idle()
+    def _remove_view(self, view: DocumentView):
+        i = self.docs.indexOf(view)
+        if i >= 0:
+            self.docs.removeTab(i)
+        view.shutdown()
+        if self._preview is view:
+            self._preview = None
+        view.deleteLater()
 
-    def _map_whole(self):
-        if self._map_an is None:
-            return
-        self._map_region = None
-        self._map_spec = self._map_an.spectrum
-        self._map_region_label()
-        self._draw_map()
+    def close_tab(self, index: int):
+        v = self.docs.widget(index)
+        if v is not None:
+            self._remove_view(v)
+        if self.docs.count() == 0:
+            self.readout.setText("")
+            if not self.projects:
+                self.stack.setCurrentWidget(self.start)
+            self._context_from_view()
+        self._update_actions()
 
-    def map_select(self, r0: int, r1: int, c0: int, c1: int):
-        """Spectrum of rows r0..r1-1, cols c0..c1-1 of the current map (a pixel when the box is 1 × 1)."""
-        an = self._map_an
-        m = an.map_data
-        r0, r1 = max(0, r0), min(m.n_lines, r1)
-        c0, c1 = max(0, c0), min(m.n_points, c1)
-        if r1 <= r0 or c1 <= c0:
-            return
-        n_mb = (r1 - r0) * (c1 - c0) * m.n_channels / 1e6
-        if n_mb > 50:
-            self.statusBar().showMessage(f"summing {(r1 - r0) * (c1 - c0)} pixel spectra ({n_mb:,.0f} MB of the cube)…")
-        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
-        try:
-            self._map_spec = map_region_spectrum(an, r0, r1, c0, c1)
-        finally:
-            QApplication.restoreOverrideCursor()
-        self._map_region = (r0, r1, c0, c1)
-        self.statusBar().clearMessage()
-        self._map_region_label()
-        self._draw_map()
+    def _close_current_tab(self):
+        i = self.docs.currentIndex()
+        if i >= 0:
+            self.close_tab(i)
 
-    def _map_pixel_at(self, x_um: float, y_um: float) -> tuple[int, int]:
-        m = self._map_an.map_data
-        return int(np.floor(y_um / m.pixel_um_y)), int(np.floor(x_um / m.pixel_um_x))
+    def _close_all_tabs(self):
+        for i in reversed(range(self.docs.count())):
+            self.close_tab(i)
 
-    def _on_press(self, event):
-        self._press = None
-        if event.button != 1 or self.mpl_toolbar.mode or event.inaxes is None or event.xdata is None:
-            return
-        if self._map_an is not None and event.inaxes is self._view_axes.get("map"):
-            self._press = (event.xdata, event.ydata)
-            self._drag = Rectangle((event.xdata, event.ydata), 0, 0, fill=False, lw=1.0, ls="--",
-                                   ec=DEFAULT.series(1)["color"])
-            event.inaxes.add_patch(self._drag)
+    def pin(self, view: DocumentView):
+        if self._preview is view:
+            self._preview = None
+            self._style_tabs()
 
-    def _on_drag(self, event):
-        if getattr(self, "_press", None) is None or event.xdata is None or event.inaxes is not self._view_axes.get("map"):
-            return
-        x0, y0 = self._press
-        self._drag.set_bounds(min(x0, event.xdata), min(y0, event.ydata), abs(event.xdata - x0), abs(event.ydata - y0))
-        self._last_drag = (event.xdata, event.ydata)
-        self.canvas.draw_idle()
+    def _pin_index(self, i):
+        v = self.docs.widget(i)
+        if v is not None:
+            self.pin(v)
 
-    def _on_release(self, event):
-        press, self._press = getattr(self, "_press", None), None
-        if press is not None and self._map_an is not None:
-            end = (event.xdata, event.ydata) if (event.inaxes is self._view_axes.get("map") and event.xdata is not None) \
-                else getattr(self, "_last_drag", press)
-            (ra, ca), (rb, cb) = self._map_pixel_at(*press), self._map_pixel_at(*end)
-            self._last_drag = None
-            self.map_select(min(ra, rb), max(ra, rb) + 1, min(ca, cb), max(ca, cb) + 1)
-            return
-        if (self._line_an is not None and event.button == 1 and not self.mpl_toolbar.mode and event.xdata is not None
-                and event.inaxes in self._view_axes.get("profiles", [])):
-            d = np.asarray(self._line_an.line_data.distance_um, dtype=np.float64)
-            self.line_panel.set_point(int(np.argmin(np.abs(d - event.xdata))))
+    def _touched(self):
+        v = self.sender()
+        if isinstance(v, DocumentView):
+            self.pin(v)
 
-    def _open_line(self, an: Analysis):
-        if an is not self._line_an:
-            self._line_an = an
-            ln = an.line_data
-            self.line_panel.set_line([p.label for p in ln.profiles], ln.n_points)
-            self.line_panel.info.setText(
-                f"{ln.n_points} points over {ln.length_um:.4g} µm (step {ln.step_um:.4g} µm), dwell {ln.dwell_s:g} s "
-                f"per point; {ln.n_channels} channels per point (to {ln.energy_kev[-1]:.2f} keV). The image is the "
-                f"field's stored image (identical to LINEIMAGE in the verified file).")
-        self._switch_to(self.line_scroll)
-        self._draw_line()
+    def _retitle(self):
+        self._style_tabs()
+        v = self.current_view()
+        self.setWindowTitle(v.project.path.name if v is not None and v.project is not None else
+                            (self.projects[-1].path.name if self.projects else ""))
 
-    def _draw_line(self):
-        an = self._line_an
-        if an is None:
-            return
-        ln = an.line_data
-        lp = self.line_panel
-        i = lp.current_point()
-        self._line_spec = an.spectrum if i is None else line_point_spectrum(an, i)
-        fld = self._field_of(an)
-        self.figure.clear()
-        self.figure.set_facecolor("white")
-        self.figure.set_layout_engine("constrained")
-        rec = draw_line_view(self.figure, ln, fld.image if fld is not None else None, lp.selected_labels(),
-                             lp.per_second.isChecked(), i, self._line_spec, lp.log_y.isChecked(), DEFAULT)
-        self._view_axes = rec["axes"]
-        what = "stored sum spectrum of the line" if i is None else f"point {i} at {float(ln.distance_um[i]):.3f} µm"
-        self.viewer_note.setText(f"{an.label}: profiles in {rec['unit']}"
-                                 f"{' (' + '; '.join(rec['processing']) + ')' if rec['processing'] else ' (as stored)'}; "
-                                 f"spectrum = {what}. Click a profile to pick a point. Data are not modified.")
-        self.canvas.draw_idle()
-
-    def _spectrum_readout(self, sp, e: float) -> str:
-        i = int(round((e * 1000 - sp.offset_ev) / sp.ev_per_channel))
-        if not 0 <= i < sp.n_channels:
-            return f"E = {e:.3f} keV (outside the acquired range)"
-        return f"E = {sp.energy_kev[i]:.3f} keV (ch {i}): counts {int(sp.counts[i])}"
-
-    def _mapline_motion(self, event) -> bool:
-        ax = event.inaxes
-        if ax is None or event.xdata is None:
-            return False
-        if self._map_an is not None:
-            if ax is self._view_axes.get("map"):
-                m = self._map_an.map_data
-                r, c = self._map_pixel_at(event.xdata, event.ydata)
-                if 0 <= r < m.n_lines and 0 <= c < m.n_points:
-                    layer = self.map_panel.current_layer()
-                    if layer == "phases":
-                        v = int(m.phase_colors[r, c])
-                        name = next((p.label for p in m.phases if p.color_argb == v), "unallocated"
-                                    if v == UNALLOCATED_ARGB else "no listed phase")
-                        val = f"phase colour 0x{v:08X} ({name})"
-                    else:
-                        arr, unit, _ = layer_values(m, layer)
-                        val = f"{arr[r, c]:g} {unit}"
-                    self.cursor_label.setText(f"x {event.xdata:.3f} µm, y {event.ydata:.3f} µm  |  pixel row {r}, "
-                                              f"col {c}: {val}")
-                return True
-            if ax is self._view_axes.get("spectrum"):
-                self.cursor_label.setText(self._spectrum_readout(self._map_spec, event.xdata))
-                return True
-            return True
-        if self._line_an is not None:
-            ln = self._line_an.line_data
-            if ax is self._view_axes.get("spectrum"):
-                self.cursor_label.setText(self._spectrum_readout(self._line_spec, event.xdata))
-            elif ax in self._view_axes.get("profiles", []):
-                d = np.asarray(ln.distance_um, dtype=np.float64)
-                i = int(np.argmin(np.abs(d - event.xdata)))
-                vals = ", ".join(f"{p.label} {int(p.counts[i])}" for p in ln.profiles
-                                 if p.label in self.line_panel.selected_labels())
-                self.cursor_label.setText(f"point {i} at {d[i]:.3f} µm: {vals} counts (click to show its spectrum)")
-            else:
-                self.cursor_label.setText(f"x {event.xdata:.3f} µm, y {event.ydata:.3f} µm")
-            return True
-        return False
-
-    def _export_view_spectrum(self):
-        sp = self._map_spec if self._map_an is not None else self._line_spec if self._line_an is not None else None
-        if sp is None or self.project is None:
-            return
-        base = self._ask_save("Spectrum (CSV + EMSA/MSA)", "CSV (*.csv)",
-                              f"{safe_name(sp.label.replace(' / ', '__').replace(', ', '__'))}.csv")
-        if base is None:
-            return
-        proc = [sp.header["derived"]] if "derived" in sp.header else None
-        files = [write_spectrum_csv(sp, base.with_suffix(".csv"), processing=proc),
-                 write_msa(sp, base.with_suffix(".msa"))]
-        self.statusBar().showMessage(f"wrote {files[0].name} and {files[1].name} → {base.parent}")
-
-    def _export_map_set(self):
-        an = self._map_an
-        if an is None:
-            return
-        out = self._ask_dir()
-        if out is None:
-            return
-        stem = f"{safe_name(an.h5path.rsplit('/', 2)[-2])}__{safe_name(an.name)}"
-        self.statusBar().showMessage(f"exporting {an.label}…")
-        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
-        try:
-            files = export_map(an.map_data, out, stem, MapFigureOptions(title=an.label),
-                               cube_npy=self.map_panel.cube.isChecked())
-        except OSError as exc:
-            QMessageBox.warning(self, APP_NAME, f"Could not write to {out}: {exc}")
-            return
-        finally:
-            QApplication.restoreOverrideCursor()
-        self.statusBar().showMessage(f"wrote {len(files)} files ({stem}_*) → {out}")
-
-    def _export_line(self):
-        an = self._line_an
-        if an is None:
-            return
-        out = self._ask_dir()
-        if out is None:
-            return
-        stem = f"{safe_name(an.h5path.rsplit('/', 2)[-2])}__{safe_name(an.name)}"
-        try:
-            files = export_line(an.line_data, out, stem, LineFigureOptions(title=an.label,
-                                                                           labels=self.line_panel.selected_labels(),
-                                                                           per_second=self.line_panel.per_second.isChecked()))
-        except OSError as exc:
-            QMessageBox.warning(self, APP_NAME, f"Could not write to {out}: {exc}")
-            return
-        self.statusBar().showMessage(f"wrote {len(files)} files ({stem}_*) → {out}")
-
-    def _clear_view_state(self):
-        self._view_axes = {}
-        self._press = None
-
-    def _crop_to_view(self):
-        if self._field is None or self._view is None or not self.figure.axes:
-            return
-        ax = self.figure.axes[0]
-        try:
-            geom = crop_from_view_rect(ax.get_xlim(), ax.get_ylim(), self._view)
-        except ValueError as exc:
-            self.viewer_note.setText(str(exc))
-            return
-        log.info("crop to zoom: rows %d:%d, cols %d:%d (raw pixels)", *geom.crop)
-        self.image_panel.set_geometry(geom)
-
-    def _current_rois(self):
-        try:
-            return self.spec_panel.rois()
-        except ValueError as exc:
-            self.viewer_note.setText(f"ROI table: {exc}")
-            return []
-
-    def _show_empty(self, text: str | None = None):
-        """Empty view: a muted hint on the window colour, never bare axes."""
+    def _style_tabs(self):
         t = theme.tokens()
-        self.figure.clear()
-        self.figure.set_layout_engine("none")
-        self.figure.set_facecolor(t.paper)
-        self.figure.text(0.5, 0.5, text or (native_text(EMPTY_HINT) if self.project is None else
-                                            "Select a field for its image, or one or more analyses for their spectra"),
-                         ha="center", va="center", color=t.muted, fontsize=11, wrap=True)
-        self.viewer_note.setText("")
-        self.canvas.draw_idle()
+        bar = self.docs.tabBar()
+        for i in range(self.docs.count()):
+            v = self.docs.widget(i)
+            prev = v is self._preview
+            text = v.title()
+            bar.setTabText(i, text if len(text) <= 38 else text[:36] + "…")
+            bar.setTabToolTip(i, v.tooltip() + ("\n\nPreview: the next item you open replaces it. Work in it, or "
+                                                "double-click this tab, to keep it." if prev else ""))
+            bar.setTabTextColor(i, QColor(t.muted if prev else t.ink))
 
-    def _redraw(self):
-        if self._map_an is not None or self._line_an is not None:
-            return  # the map / line view has its own spectrum; spectrum-tab settings do not apply
-        if not self._spectra:
-            if not any(isinstance(n, Field) for n in self._selected_nodes()):
-                self._show_empty()
+    def _tab_changed(self, i):
+        v = self.current_view()
+        self.readout.setText("")
+        self._retitle()
+        self._context_from_view()
+        self._update_actions()
+        if v is not None:
+            nodes = v.details_nodes()
+            self.details.show_nodes(v.project, nodes)
+            if nodes and v.project is not None:  # the project list follows the active tab (nothing opens)
+                self.navigator.select(v.project, nodes[0], open_now=False)
+
+    def _tab_menu(self, pos):
+        bar = self.docs.tabBar()
+        i = bar.tabAt(pos)
+        menu = QMenu(self)
+        if i >= 0:
+            v = self.docs.widget(i)
+            if v is self._preview:
+                menu.addAction("Keep this tab", lambda: self.pin(v))
+            menu.addAction("Close", lambda: self.close_tab(self.docs.indexOf(v)))
+            menu.addAction("Close the others", lambda: [self.close_tab(self.docs.indexOf(w)) for w in self.views()
+                                                        if w is not v])
+        menu.addAction("Close all", self._close_all_tabs)
+        menu.exec(bar.mapToGlobal(pos))
+
+    # ================================================================== elements
+    def _context_from_view(self):
+        v = self.current_view()
+        if v is None:
+            self.elements_panel.set_context(None, [], None)
             return
-        self.figure.clear()
-        self.figure.set_facecolor("white")  # the spectrum view is a WYSIWYG page of the exported figure
-        self.figure.set_layout_engine("constrained")
-        opts = self.spec_panel.options(self._current_rois())
+        self.elements_panel.set_context(v.beam_kev(), v.edax_zs(), v.fwhm_at())
+
+    def _peak_clicked(self, e: float):
+        self.el_dock.show()
+        self.el_dock.raise_()  # in front when it shares the side with Project
+        self.elements_panel.show_peak(e)
+
+    def _elements_changed(self):
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         try:
-            rec = draw_spectra(self.figure, self._spectra, opts, DEFAULT)
-        except ValueError as exc:
-            self.figure.clear()
-            self.figure.text(0.5, 0.5, str(exc), ha="center", va="center", wrap=True)
-            self.viewer_note.setText(f"Not drawn: {exc}")
-            log.warning("spectrum view: %s", exc)
-            self.canvas.draw_idle()
-            return
-        procs = {p["mode"] for sr in rec["series"] for p in sr["processing"] if p.get("step") == "normalize"}
-        n = len(self._spectra)
-        self.viewer_note.setText(f"{n} spectr{'a' if n > 1 else 'um'}; normalization: {', '.join(sorted(procs))}"
-                                 f"{'; offset ' + format(opts.stack_offset, 'g') + ' per series (display)' if opts.stack_offset else ''}"
-                                 f"{'; ' + '; '.join(rec['display_notes']) if rec['display_notes'] else ''}. Data are not modified.")
-        self.canvas.draw_idle()
+            for v in self.views():
+                v.on_elements_changed()
+        finally:
+            QApplication.restoreOverrideCursor()
 
-    def _on_motion(self, event):
-        if self._mapline_motion(event):
-            return
-        if self._field is not None and self._view is not None and event.inaxes is not None and event.xdata is not None:
-            v = self._view
-            xr, yr = view_to_raw_xy(event.xdata / v.pixel_um_x, event.ydata / v.pixel_um_y, v.raw_shape, v.geometry)
-            hit = value_at(self._field.image.data, float(xr), float(yr))
-            if hit:
-                r, c, val = hit
-                self.cursor_label.setText(f"x {event.xdata:.2f} µm, y {event.ydata:.2f} µm (shown)  |  raw pixel row {r}, "
-                                          f"col {c}: stored value {val}")
-            return
-        if not self._spectra or event.inaxes is None or event.xdata is None:
-            return
-        sp = self._spectra[0]
-        e = float(event.xdata)
-        i = int(round((e * 1000 - sp.offset_ev) / sp.ev_per_channel))
-        if not 0 <= i < sp.n_channels:
-            self.cursor_label.setText(f"E = {e:.3f} keV (outside acquired range)")
-            return
-        opts = self.spec_panel.options()
-        try:
-            y, _, _ = normalize(sp, opts.normalization, opts.norm_window_kev)
-            val = f"{y[i]:.5g}"
-        except ValueError:
-            val = "—"
-        tol = fwhm_ev(sp, max(e, 0.1)) / 2000
-        marked = set(self.spec_panel.elements) | set(sp.z_identified)
-        near = sorted(xlines.nearest_lines(e, sp.hv_kv, tol, limit=50), key=lambda t: (t[0].z not in marked, abs(t[1])))[:4]
-        lines = ", ".join(f"{ln.name} {ln.energy_kev:.3f} ({1000 * d:+.0f} eV)" for ln, d in near) or "no line within FWHM/2"
-        self.cursor_label.setText(f"E = {sp.energy_kev[i]:.3f} keV (ch {i})  {sp.label}: counts {int(sp.counts[i])}"
-                                  f"{'' if opts.normalization == 'none' else ', shown ' + val}  |  {lines}")
+    def _preview_changed(self):
+        v = self.current_view()
+        if v is not None:
+            v.on_preview_changed()
 
-    # --------------------------------------------------------- spectrum tools
-    def _pick_elements(self):
-        ans = self._selected_analyses()
-        edax = {z for a in ans for z in a.spectrum.z_identified}
-        beam = max((a.spectrum.hv_kv for a in ans), default=None)
-        dlg = PeriodicTableDialog(set(self.spec_panel.elements), edax, beam, self)
-        if dlg.exec():
-            self.spec_panel.set_elements(dlg.selected(), user=True)
-            log.info("line markers: %s", " ".join(map(str, dlg.selected())))
+    def _mark_edax(self):
+        v = self.current_view()
+        if v is not None and v.edax_zs():
+            self.elements.set(list(self.elements.zs) + [z for z in v.edax_zs() if z not in self.elements])
 
-    def _make_rois(self):
-        ans = self._selected_analyses()
-        if not ans or not self.spec_panel.elements:
-            self.viewer_note.setText("Select spectra and mark elements first.")
-            return
-        from ..io.elements import symbol
-        specs = [symbol(z) for z in self.spec_panel.elements]
-        rois, flags = batch.series_rois(ans, specs)
-        for f in flags:
-            log.warning("%s: %s", f.where, f.message)
-        self.spec_panel.set_rois(rois)
-        log.info("ROIs for %s (main line ± 1 FWHM, background windows clear of other lines):", " ".join(specs))
-        for r in rois:
-            bg = "; ".join(f"{side} {w[0]:.3f}–{w[1]:.3f}" for side, w in (("bg L", r.bg_left_kev), ("bg R", r.bg_right_kev)) if w)
-            log.info("  %-8s %.3f–%.3f keV%s%s", r.name, r.lo_kev, r.hi_kev, f"; {bg}" if bg else "",
-                     f" ({r.note})" if r.note else "")
+    # ================================================================== workspace API (used by the views)
+    def compare(self, spectra):
+        from .views.spectra import SpectraView
+        v = self.find_view(COMPARE_KEY)
+        if v is None:
+            v = SpectraView(self, self.project, [], COMPARE_KEY, title="Compare")
+            self._add_view(v, pin=True)
+        n = v.add_spectra(list(spectra))
+        self.docs.setCurrentWidget(v)
+        self.statusBar().showMessage(f"added {n} spectrum(a) to Compare ({len(v.entries)} in all)" if n else
+                                     "already in Compare", 6000)
 
-    def _integrate(self):
-        ans = self._selected_analyses()
-        rois = self._current_rois()
-        if not ans or not rois:
-            return
-        res = []
-        for a in ans:
-            z_check = sorted(set(a.spectrum.z_identified) | set(self.spec_panel.elements))
-            for r in rois:
-                own = None
-                try:
-                    own = atomic_number(r.name.split()[0])
-                except ValueError:
-                    pass
-                try:
-                    res.append(integrate_roi(a.spectrum, r, check_z=z_check, own_z=own))
-                except ValueError as exc:
-                    log.error("%s, %s: %s", a.label, r.name, exc)
-        self._roi_results = res
-        self.spec_panel.show_results(res)
-        log.info("integrated %d ROI(s) on %d spectrum(s)", len(rois), len(ans))
+    def show_compare(self):
+        from .views.spectra import SpectraView
+        v = self.find_view(COMPARE_KEY)
+        if v is None:
+            p, ans = self.navigator.selected_analyses()
+            v = SpectraView(self, self.project, [a.spectrum for a in ans], COMPARE_KEY, title="Compare")
+            self._add_view(v, pin=True)
+        self.docs.setCurrentWidget(v)
 
-    # ------------------------------------------------------------- exports
-    def _ask_dir(self) -> Path | None:
-        default = default_output_dir(self.project.path)
+    def default_dir(self, project: Project | None) -> Path:
+        last = self._settings.value("export_dir", "")
+        if last and Path(last).is_dir():
+            return Path(last)
+        if project is not None:
+            return default_output_dir(project.path, "figures")
+        return Path.home()
+
+    def ask_dir(self, project: Project | None) -> Path | None:
+        default = default_output_dir(project.path) if project is not None else Path.home()
         d = QFileDialog.getExistingDirectory(self, "Output folder", str(default if default.exists() else default.parent))
         return Path(d) if d else None
 
-    def _export_selection(self):
-        node = self._selected_node()
-        if node is None:
-            return
-        targets = [(s, f, a) for s, f, a in self.project.iter_analyses()
-                   if node is self.project or node is s or node is f or node is a]
-        out = self._ask_dir()
-        if out is None:
-            return
-        written = [write_analysis_json(self.project, s, f, a, out / safe_name(f.name)) for s, f, a in targets]
-        self.statusBar().showMessage(f"wrote {len(written)} file(s) to {out}")
-
-    def _export_project(self):
-        out = self._ask_dir()
-        if out is None:
-            return
-        written = export_metadata(self.project, out)
-        self.statusBar().showMessage(f"wrote {len(written)} file(s) to {out}")
-
-    def _ask_save(self, title, filt, suggested):
-        default = default_output_dir(self.project.path)
+    def ask_save(self, project, title, filt, suggested) -> Path | None:
+        default = default_output_dir(project.path) if project is not None else Path.home()
         path, _ = QFileDialog.getSaveFileName(self, title, str(default / suggested), filt)
         return Path(path) if path else None
 
-    def _export_spectrum_figure(self):
-        if not self._spectra:
-            return
-        base = self._ask_save("Figure base name (PDF + SVG + PNG + JSON)", "PDF (*.pdf)", "spectra.pdf")
-        if base is None:
-            return
-        opts = self.spec_panel.options(self._current_rois())
-        fig = new_figure(opts.width_mm, opts.height_mm)
-        rec = draw_spectra(fig, self._spectra, opts, DEFAULT)
-        files = save_figure(fig, base.with_suffix(""), rec)
-        self.statusBar().showMessage(f"wrote {len(files)} files: {base.with_suffix('')}.*")
+    def guarded_write(self, fn, folder):
+        """Run a writer; a failed write is a plain sentence, never a traceback."""
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            return fn()
+        except OSError as exc:
+            QMessageBox.warning(self, APP_NAME, f"Could not write to {folder}:\n{exc.strerror or exc}\n\n"
+                                                f"Is a file open in another program, or the folder read-only?")
+            return None
+        finally:
+            QApplication.restoreOverrideCursor()
 
-    def _export_spectrum_data(self):
-        if not self._spectra:
+    def copy_image(self, pixmap):
+        QApplication.clipboard().setPixmap(pixmap)
+        self.statusBar().showMessage("view copied to the clipboard (a screen copy; Export gives the figure files)", 6000)
+
+    def export_figure(self, view: DocumentView | None = None, request=None):
+        """The export dialog for a view's figure, or for a given request (a part of a view: its spectrum, its
+        profile...)."""
+        view = view or self.current_view()
+        if view is None and request is None:
             return
-        out = self._ask_dir()
+        req = request if request is not None else view.figure_request()
+        if req is None:
+            self.statusBar().showMessage("nothing to export in this view yet", 6000)
+            return
+        from .export_dialog import ExportDialog
+        dlg = ExportDialog(req, self)
+        if dlg.exec() and dlg.written:
+            self._settings.setValue("export_dir", str(dlg.written[0].parent))
+            self.statusBar().showMessage(f"wrote {len(dlg.written)} files → {dlg.written[0].parent}", 12000)
+
+    # ================================================================== menus
+    def _export_current(self):
+        self.export_figure()
+
+    def _export_current_data(self):
+        v = self.current_view()
+        if v is not None and hasattr(v, "export_data_dialog"):
+            v.export_data_dialog()
+
+    def _export_everything(self):
+        from .. import batch
+        p = self.project
+        if p is None:
+            return
+        out = self.ask_dir(p)
         if out is None:
             return
-        n = 0
-        for sp in self._spectra:
-            stem = safe_name(sp.label.replace(" / ", "__"))
-            write_spectrum_csv(sp, out / f"{stem}.csv")
-            write_msa(sp, out / f"{stem}.msa")
-            n += 2
-        self.statusBar().showMessage(f"wrote {n} files to {out}")
+        files = self.guarded_write(lambda: export_metadata(p, out) + batch.export_spectra(p, out)
+                                   + batch.export_quant(p, out) + batch.export_images(p, out), out)
+        if files:
+            self.statusBar().showMessage(f"wrote {len(files)} files to {out}", 12000)
 
-    def _export_roi_table(self):
-        if not self._roi_results:
-            self.viewer_note.setText("Integrate ROIs first.")
+    def _export_project_metadata(self):
+        p = self.project
+        if p is None:
             return
-        path = self._ask_save("ROI table", "CSV (*.csv)", f"{safe_name(self.project.name)}_roi.csv")
-        if path:
-            write_roi_csv(self._roi_results, path)
-            self.statusBar().showMessage(f"wrote {path}")
+        out = self.ask_dir(p)
+        if out is None:
+            return
+        files = self.guarded_write(lambda: export_metadata(p, out), out)
+        if files:
+            self.statusBar().showMessage(f"wrote {len(files)} files to {out}", 12000)
+
+    def _export_node_metadata(self, project, node):
+        targets = [(s, f, a) for s, f, a in project.iter_analyses()
+                   if node is project or node is s or node is f or node is a]
+        out = self.ask_dir(project)
+        if out is None:
+            return
+        files = self.guarded_write(lambda: [write_analysis_json(project, s, f, a, out / safe_name(f.name))
+                                            for s, f, a in targets], out)
+        if files:
+            self.statusBar().showMessage(f"wrote {len(files)} file(s) to {out}", 12000)
 
     def _export_quant(self):
-        tabs = [quant_table(a.quant, a.label) for a in self._selected_analyses() if a.quant is not None]
-        if not tabs:
+        from ..export.tables import write_quant_csv, write_quant_xlsx
+        tabs = self.details.quant_tables()
+        p = self.details.project or self.project
+        if not tabs or p is None:
             return
-        path = self._ask_save("Quant table", "Excel (*.xlsx)", f"{safe_name(self.project.name)}_quant.xlsx")
+        path = self.ask_save(p, "Quant table", "Excel (*.xlsx)", f"{safe_name(p.name)}_quant.xlsx")
         if path:
-            write_quant_xlsx(tabs, path.with_suffix(".xlsx"))
-            write_quant_csv(tabs, path.with_name(path.stem + "_long.csv"))
-            self.statusBar().showMessage(f"wrote {path.with_suffix('.xlsx')} and the long CSV")
+            files = self.guarded_write(lambda: [write_quant_xlsx(tabs, path.with_suffix(".xlsx")),
+                                                write_quant_csv(tabs, path.with_name(path.stem + "_long.csv"))],
+                                       path.parent)
+            if files:
+                self.statusBar().showMessage(f"wrote {files[0].name} and {files[1].name}", 10000)
 
     def _edit_valences(self):
+        from .valence_dialog import ValenceDialog
         dlg = ValenceDialog(self)
         try:
             if dlg.exec():
                 log.info("oxide valences saved to the user config folder")
-                self._on_select()
+                self.details.show_nodes(self.details.project, self.details.nodes)
         except ValueError as exc:
             QMessageBox.warning(self, APP_NAME, str(exc))
 
-    def _export_tiff(self):
-        fld = self._field
-        if fld is None:
-            return
-        path = self._ask_save("Raw TIFF (stored array, unchanged)", "TIFF (*.tif)",
-                              f"{safe_name(fld.name)}/{safe_name(fld.name)}_{safe_name(fld.image.detector)}_raw.tif")
-        if path:
-            files = write_raw_tiff(fld.image, path.with_suffix(".tif"))
-            self.statusBar().showMessage(f"wrote {files[0]} (+ JSON)")
+    def _navigator_current(self, project, node):
+        if node is not None:
+            self.details.show_nodes(project, [node])
 
-    def _export_micrograph(self):
-        fld = self._field
-        if fld is None:
-            return
-        try:
-            opts = self.image_panel.options()
-        except ValueError as exc:
-            QMessageBox.warning(self, APP_NAME, str(exc))
-            return
-        base = self._ask_save("Figure base name (PDF + SVG + PNG + JSON)", "PDF (*.pdf)",
-                              f"{safe_name(fld.name)}/{safe_name(fld.name)}_{safe_name(fld.image.detector)}.pdf")
-        if base:
-            files = export_micrograph(fld, base.with_suffix(""), opts)
-            self.statusBar().showMessage(f"wrote {len(files)} files: {base.with_suffix('')}.*")
+    def navigator_menu(self, item) -> QMenu:
+        """Right-click menu of a navigator item (built separately so tests can inspect it)."""
+        menu = QMenu(self)
+        menu.setToolTipsVisible(True)
+        p, node = self.navigator.node_of(item) if item is not None else (None, None)
+        if p is not None and node is p:
+            menu.addAction("Close file", lambda: self.close_file(p))
+            menu.addAction("Show in folder", lambda: open_folder(p.path.parent))
+            menu.addAction("Export everything…", self._export_everything)
+            menu.addSeparator()
+        if isinstance(node, (Field, Analysis)):
+            menu.addAction("Open in a new tab", lambda: self.open_node(p, node, pin=True))
+        _, ans = self.navigator.selected_analyses()
+        if ans:
+            menu.addAction(f"Overlay {len(ans)} spectr{'a' if len(ans) > 1 else 'um'}",
+                           lambda: self.open_node(p, ans, pin=True))
+            menu.addAction("Add to Compare", lambda: self.compare([a.spectrum for a in ans]))
+        if node is not None:
+            menu.addAction("Export metadata (JSON)…", lambda: self._export_node_metadata(p, node))
+            menu.addSeparator()
+            menu.addAction("Copy name", lambda: QApplication.clipboard().setText(item.text(0)))
+            menu.addAction("Copy HDF5 path", lambda: QApplication.clipboard().setText(node.h5path))
+        menu.addSeparator()
+        copy_menu(self.navigator.tree, menu)
+        return menu
 
-    def _export_everything(self):
-        out = self._ask_dir()
-        if out is None:
-            return
-        files = (export_metadata(self.project, out) + batch.export_spectra(self.project, out)
-                 + batch.export_quant(self.project, out) + batch.export_images(self.project, out))
-        self.statusBar().showMessage(f"wrote {len(files)} files to {out}")
+    def _navigator_menu(self, item, gpos):
+        self.navigator_menu(item).exec(gpos)
 
+    def _activity(self, text: str, f: float):
+        busy = bool(text)
+        for w in (self.progress_label, self.progress, self.cancel_button):
+            w.setVisible(busy)
+        if busy:
+            self.progress_label.setText(text)
+            self.progress.setValue(int(100 * f))
+
+    # ================================================================== help
     def _show_methods(self):
-        text = methods_text(self.project)
-        log.info("methods text generated from %s", self.project.path)
+        p = self.project
+        if p is None:
+            return
+        text = methods_text(p)
+        log.info("methods text generated from %s", p.path)
         dlg = QDialog(self)
         dlg.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
         dlg.setModal(False)
-        dlg.setWindowTitle("Methods text (values from the file only)")
+        dlg.setWindowTitle(f"Methods text: {p.path.name} (values from the file only)")
         lay = QVBoxLayout(dlg)
         ed = QPlainTextEdit(text)
         lay.addWidget(QLabel("Bracketed blanks are not in the file. Edit freely; nothing here is saved automatically."))
@@ -1290,102 +989,70 @@ class MainWindow(QMainWindow):
         bb.rejected.connect(dlg.reject)
         lay.addWidget(bb)
         dlg.resize(700, 320)
-        self._tool_windows = [w for w in getattr(self, "_tool_windows", []) if w.isVisible()] + [dlg]
-        dlg.show()  # non-modal: work continues while the text is open
+        self._tool_windows = [w for w in self._tool_windows if w.isVisible()] + [dlg]
+        dlg.show()
 
-    # ------------------------------------------------------------- context menus
-    def tree_menu(self, item) -> QMenu:
-        """Right-click menu of a tree item (built separately so tests can inspect it)."""
-        menu = QMenu(self)
-        menu.setToolTipsVisible(True)
-        node = self.project.find(item.data(0, ROLE_PATH)) if (self.project and item) else None
-        if isinstance(node, Field) and node.image is not None:
-            menu.addAction("Show image", lambda: self.tree.setCurrentItem(item))
-            menu.addAction("Export raw TIFF…", lambda: (self.tree.setCurrentItem(item), self._export_tiff()))
-            menu.addAction("Export annotated figure…", lambda: (self.tree.setCurrentItem(item), self._export_micrograph()))
-        if isinstance(node, Analysis) and node.is_map:
-            menu.addAction("Export map set…", lambda: (self.tree.setCurrentItem(item), self._export_map_set()))
-        elif isinstance(node, Analysis) and node.is_line:
-            menu.addAction("Export line…", lambda: (self.tree.setCurrentItem(item), self._export_line()))
-        if self._selected_analyses():
-            menu.addAction("Show spectra of the selection", lambda: self._show_viewer(self._selected_node()))
-            menu.addAction("Export spectra CSV + MSA…", self._export_spectrum_data)
-        if node is not None:
-            menu.addAction("Export metadata…", self._export_selection)
-            menu.addSeparator()
-            menu.addAction("Copy name", lambda: QApplication.clipboard().setText(item.text(0)))
-            menu.addAction("Copy HDF5 path", lambda: QApplication.clipboard().setText(str(item.data(0, ROLE_PATH))))
-        menu.addSeparator()
-        copy_menu(self.tree, menu)
-        return menu
+    def _show_quick_start(self):
+        dlg = QDialog(self)
+        dlg.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        dlg.setModal(False)
+        dlg.setWindowTitle("Quick start")
+        lay = QVBoxLayout(dlg)
+        lab = QLabel(native_text(QUICK_START))
+        lab.setWordWrap(True)
+        lab.setTextFormat(Qt.TextFormat.RichText)
+        lay.addWidget(lab)
+        bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        bb.rejected.connect(dlg.reject)
+        lay.addWidget(bb)
+        dlg.resize(640, 520)
+        self._tool_windows = [w for w in self._tool_windows if w.isVisible()] + [dlg]
+        dlg.show()
 
-    TREE_OPTIONAL = {1: "Type", 4: "Mag"}  # hidden by default; the rest always shown
+    def show_manual(self):
+        """The user manual (edspresso/data/USER_MANUAL.md) in a non-modal window with search and text size."""
+        from PySide6.QtWidgets import QLineEdit, QTextBrowser
+        from ..config import package_data
+        try:
+            text = package_data("USER_MANUAL.md").read_text(encoding="utf-8")
+        except OSError as exc:
+            QMessageBox.warning(self, APP_NAME, f"The manual could not be read: {exc}")
+            return
+        dlg = QDialog(self)
+        dlg.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        dlg.setModal(False)
+        dlg.setWindowTitle(f"{APP_NAME} user manual")
+        lay = QVBoxLayout(dlg)
+        top = QHBoxLayout()
+        find = QLineEdit()
+        find.setPlaceholderText("Find in the manual (Enter: next)")
+        find.setToolTip("Type a word and press Enter to jump to it; Enter again for the next one")
+        top.addWidget(find, 1)
+        browser = QTextBrowser()
+        browser.setOpenExternalLinks(True)
+        browser.setMarkdown(text)
+        for label, step, tip in (("A−", -1, "Smaller text"), ("A+", 1, "Larger text")):
+            b = QToolButton()
+            b.setText(label)
+            b.setToolTip(tip)
+            b.clicked.connect(lambda *_, s=step: browser.zoomIn(s) if s > 0 else browser.zoomOut(-s))
+            top.addWidget(b)
+        lay.addLayout(top)
+        lay.addWidget(browser, 1)
 
-    def _tree_hidden(self) -> set[int]:
-        v = self._settings.value("tree_hidden_columns", None)
-        if v is None:
-            return set(self.TREE_OPTIONAL)
-        v = [v] if isinstance(v, str) else list(v)
-        return {int(x) for x in v if str(x).strip().lstrip("-").isdigit()}
+        def find_next():
+            if find.text() and not browser.find(find.text()):
+                browser.moveCursor(browser.textCursor().MoveOperation.Start)
+                browser.find(find.text())
+        find.returnPressed.connect(find_next)
+        bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        bb.rejected.connect(dlg.reject)
+        lay.addWidget(bb)
+        dlg.resize(820, 760)
+        self._tool_windows = [w for w in self._tool_windows if w.isVisible()] + [dlg]
+        dlg.show()
+        self.manual_browser = browser
 
-    def _apply_tree_columns(self):
-        hidden = self._tree_hidden()
-        for c in range(self.tree.columnCount()):
-            self.tree.setColumnHidden(c, c in hidden)
-
-    def tree_columns_menu(self) -> QMenu:
-        menu = QMenu(self)
-        hidden = self._tree_hidden()
-        for c in range(1, self.tree.columnCount()):
-            a = menu.addAction(self.tree.headerItem().text(c))
-            a.setCheckable(True)
-            a.setChecked(c not in hidden)
-            a.toggled.connect(self._column_toggler(c))
-        return menu
-
-    def _toggle_tree_column(self, col: int, on: bool):
-        hidden = self._tree_hidden()
-        hidden.discard(col) if on else hidden.add(col)
-        self._settings.setValue("tree_hidden_columns", [str(c) for c in sorted(hidden)] or ["-1"])
-        self._apply_tree_columns()
-        self.tree.resizeColumnToContents(col)
-
-    def _tree_menu_at(self, pos):
-        item = self.tree.itemAt(pos)
-        if item is not None and not item.isSelected():
-            self.tree.setCurrentItem(item)
-        self.tree_menu(item).exec(self.tree.viewport().mapToGlobal(pos))
-
-    def canvas_menu(self) -> QMenu:
-        menu = QMenu(self)
-        menu.setToolTipsVisible(True)
-        if self._map_an is not None:
-            menu.addAction("Whole-map spectrum", self._map_whole)
-            menu.addAction("Export spectrum (CSV + MSA)…", self._export_view_spectrum)
-            menu.addAction("Export map set…", self._export_map_set)
-        elif self._line_an is not None:
-            menu.addAction("Line sum spectrum", lambda: self.line_panel.set_point(None))
-            menu.addAction("Export spectrum (CSV + MSA)…", self._export_view_spectrum)
-            menu.addAction("Export line…", self._export_line)
-        elif self._field is not None:
-            menu.addAction("Export figure…", self._export_micrograph)
-            menu.addAction("Export raw TIFF…", self._export_tiff)
-            menu.addAction("Crop to zoom", self._crop_to_view)
-        elif self._spectra:
-            menu.addAction("Export figure…", self._export_spectrum_figure)
-            menu.addAction("Export spectra CSV + MSA…", self._export_spectrum_data)
-        menu.addAction("Copy view as image", self._copy_view)
-        menu.addAction("Reset zoom", lambda: self.mpl_toolbar.home())
-        return menu
-
-    def _canvas_menu_at(self, pos):
-        self.canvas_menu().exec(self.canvas.mapToGlobal(pos))
-
-    def _copy_view(self):
-        QApplication.clipboard().setPixmap(self.canvas.grab())
-        self.statusBar().showMessage("view copied to the clipboard (screen copy; use Export for the figure files)", 6000)
-
-    # ------------------------------------------------------------------- help
     def _open_config_dir(self):
         from ..config import user_dir
         d = user_dir()
@@ -1394,17 +1061,19 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(f"could not open the folder: {d}", 10000)
 
     def shortcuts_text(self, platform: str | None = None) -> str:
-        """Help > Keyboard shortcuts: every action with a shortcut, keys as this platform writes them (⌘ on macOS)."""
         rows = [(a.text().replace("&", ""), key_text(a.shortcut(), platform)) for a in self.findChildren(QAction)
                 if not a.shortcut().isEmpty()]
-        rows.sort(key=lambda r: r[1])
+        rows = sorted(set(rows), key=lambda r: r[1])
         return "\n".join(f"{k:<14}{t}" for t, k in rows)
 
     def _show_shortcuts(self):
         box = QMessageBox(self)
         box.setWindowTitle("Keyboard shortcuts")
-        box.setText(f"<pre>{self.shortcuts_text()}</pre>The mouse wheel scrolls the side panels and never changes a "
-                    f"value: type it, use the arrows, or the Up/Down keys.")
+        box.setText(f"<pre>{self.shortcuts_text()}</pre>"
+                    + native_text("Mouse on a spectrum: drag = zoom, wheel = zoom, Shift + drag = energy window, "
+                                  "Ctrl + drag = pan, double-click = all, click = identify. On a map: wheel = zoom, "
+                                  "Ctrl + drag = pan, Esc = whole-map spectrum. The wheel never changes a field's "
+                                  "value."))
         box.setModal(False)
         box.show()
 
@@ -1412,6 +1081,7 @@ class MainWindow(QMainWindow):
         import h5py
         import matplotlib
         import PySide6
+        import pyqtgraph
         try:
             import xraylib
             xl = xraylib.__version__
@@ -1419,8 +1089,9 @@ class MainWindow(QMainWindow):
             xl = "?"
         QMessageBox.about(self, f"About {APP_NAME}",
                           f"<h3>{APP_NAME} {__version__}</h3>"
-                          f"<p>Browse, process and export EDAX APEX <code>.edaxh5</code> SEM-EDS projects. "
-                          f"Raw files are opened read-only.</p>"
+                          f"<p>Explore, compare and export EDAX APEX <code>.edaxh5</code> SEM-EDS data: images, "
+                          f"spectra, maps and line scans. Raw files are opened read-only.</p>"
                           f"<p>Sami Soudani, MIT licence.</p>"
-                          f"<p>Line energies and atomic weights: xraylib {xl}. "
-                          f"h5py {h5py.__version__}, matplotlib {matplotlib.__version__}, PySide6 {PySide6.__version__}.</p>")
+                          f"<p>Line energies and atomic weights: xraylib {xl}. h5py {h5py.__version__}, "
+                          f"matplotlib {matplotlib.__version__}, pyqtgraph {pyqtgraph.__version__}, "
+                          f"PySide6 {PySide6.__version__}.</p>")
