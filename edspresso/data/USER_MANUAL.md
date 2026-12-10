@@ -58,6 +58,9 @@ crosses, line scans as lines with a dot at the start.
 
 - **Hover** an outline: its name appears and the status bar names it. **Click** it to open that analysis (its
   spectrum, map or line scan). **Ctrl + click** adds its spectrum to the Compare tab.
+- **Image ▾** (when the field holds more than one electron image, e.g. SE and BSE acquired together) switches
+  between them, or shows them **side by side**, zoomed together with the outlines on each. The image last chosen opens
+  first in the next field. Export and Raw TIFF use the image on screen; the export dialog can pick another one.
 - **Labels ▾** chooses the text next to each outline: full names ("Selected Area 3"), short codes ("SA3", "LM1",
   "L1", "S2"), numbers, or none.
 - **Outlines** shows or hides the outlines. Right-click > Outline whole-field analyses also outlines the Full Area

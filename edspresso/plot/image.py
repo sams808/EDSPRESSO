@@ -69,6 +69,7 @@ class MicrographOptions:
     region_color_mode: str = "one colour"  # REGION_COLOR_MODES
     title: str = ""
     width_mm: float = 85.0
+    detector: str | None = None  # which electron image (Field.images label, e.g. "SE1", "BSE"); None = the first
 
     def to_dict(self) -> dict:
         d = asdict(self)
@@ -76,8 +77,8 @@ class MicrographOptions:
         return d
 
 
-def _info_text(fld: Field, view, items) -> tuple[str, list[dict]]:
-    img = fld.image
+def _info_text(fld: Field, view, items, img=None) -> tuple[str, list[dict]]:
+    img = img if img is not None else fld.image
     ipr, host = fld.ipr or {}, fld.host or {}
     parts, src = [], []
 
@@ -102,7 +103,7 @@ def _info_text(fld: Field, view, items) -> tuple[str, list[dict]]:
 
 
 def figure_height_mm(fld: Field, opts: MicrographOptions) -> float:
-    view = apply_geometry(fld.image, opts.geometry)
+    view = apply_geometry(fld.image_for(opts.detector), opts.geometry)
     h = opts.width_mm * view.height_um / view.width_um
     if opts.info_bar:
         h += _info_bar_mm(opts)
@@ -123,7 +124,7 @@ def new_micrograph_figure(fld: Field, opts: MicrographOptions) -> Figure:
 
 def draw_micrograph(fig: Figure, fld: Field, opts: MicrographOptions, style: Style = DEFAULT, analyses=None) -> dict:
     """Draw the field image with scale bar, info bar and analysis outlines. Returns the record."""
-    img = fld.image
+    img = fld.image_for(opts.detector)
     if img is None:
         raise ValueError(f"{fld.name}: no FOVIMAGE")
     view = apply_geometry(img, opts.geometry)
@@ -156,7 +157,7 @@ def draw_micrograph(fig: Figure, fld: Field, opts: MicrographOptions, style: Sty
             _draw_scale_bar(ax, view, opts, record)
         div = make_axes_locatable(ax)
         if opts.info_bar:
-            text, src = _info_text(fld, view, opts.info_items)
+            text, src = _info_text(fld, view, opts.info_items, img)
             bar = div.append_axes("bottom", size=Fixed(_info_bar_mm(opts) / MM_PER_INCH), pad=0)
             bar.set_facecolor("black")
             bar.set_xticks([])

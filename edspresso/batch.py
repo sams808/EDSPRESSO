@@ -55,14 +55,13 @@ def export_spectra(project: Project, out: Path, overlay: bool = True) -> list[Pa
 def export_images(project: Project, out: Path, opts: MicrographOptions | None = None) -> list[Path]:
     """Per field: raw TIFF (stored array, pixel size in resolution tags) + annotated figure (PDF/SVG/PNG/JSON)."""
     written = []
+    from dataclasses import replace
     for _, f in project.iter_fields():
-        img = f.image
-        if img is None:
-            continue
-        d = Path(out) / safe_name(f.name)
-        stem = f"{safe_name(f.name)}_{safe_name(img.detector) or 'image'}"
-        written += write_raw_tiff(img, d / f"{stem}_raw.tif")
-        written += export_micrograph(f, d / stem, opts)
+        for img in f.images:  # every detector (SE, BSE, ...)
+            d = Path(out) / safe_name(f.name)
+            stem = f"{safe_name(f.name)}_{safe_name(img.detector) or 'image'}"
+            written += write_raw_tiff(img, d / f"{stem}_raw.tif")
+            written += export_micrograph(f, d / stem, replace(opts or MicrographOptions(), detector=img.detector))
     return written
 
 

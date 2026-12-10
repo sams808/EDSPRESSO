@@ -46,8 +46,7 @@ def check_field(fld: Field) -> list[Flag]:
             and int(ipr["TiltCorrected"]) != int(params["TiltCorrected"]):
         out.append(Flag("info", w, f"TiltCorrected differs: FOVIPR={ipr['TiltCorrected']}, "
                                    f"FOVIMAGECOLLECTIONPARAMS={params['TiltCorrected']}"))
-    img = fld.image
-    if img is not None:
+    for img in fld.images:
         from .image import saturation
         sat = saturation(img.data)
         for key, lim in (("n_at_max", "dtype_max"), ("n_at_min", "dtype_min")):

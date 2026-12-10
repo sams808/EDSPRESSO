@@ -97,6 +97,8 @@ def field_entries(f: Field) -> list[Entry]:
             Entry("Image", "Detector", det.decode("latin-1") if isinstance(det, bytes) else det, "",
                   "FOVIMAGECOLLECTIONPARAMS.DetectorLabel"),
             Entry("Image", "Size (rows x cols)", "x".join(map(str, f.image_shape)), "px", "FOVIMAGE.shape"),
+            Entry("Image", "Images (detectors)", ", ".join(i.detector for i in f.images), "",
+                  "every electron image of the field (Field.images)"),
             Entry("Image", "Pixel size X", ipr.get("MicronsPerPixelX"), "um/px", "FOVIPR.MicronsPerPixelX"),
             Entry("Image", "Pixel size Y", ipr.get("MicronsPerPixelY"), "um/px", "FOVIPR.MicronsPerPixelY"),
             Entry("Image", "Field width", ip.get("mmFieldWidth", np.nan) * 1000, "um", "FOVIMAGECOLLECTIONPARAMS.mmFieldWidth x 1000"),
@@ -311,7 +313,7 @@ def methods_text(p: Project, analyses: list[tuple[Specimen, Field, Analysis]] | 
     items = list(analyses) if analyses is not None else list(p.iter_analyses())
     fields = {f.h5path: f for _, f, _ in items}.values()
     specs = [a.spectrum for _, _, a in items if a.spectrum is not None]
-    dets = sorted({(f.image_params or {}).get("DetectorLabel", b"").decode("latin-1") for f in fields} - {""})
+    dets = sorted({i.detector for f in fields for i in f.images} - {""})
     kv = _rng([s.hv_kv for s in specs] or [(f.host or {}).get("KV") for f in fields], ".1f", " kV")
     wd = _rng([s.wd_mm for s in specs] or [(f.host or {}).get("WD") for f in fields], ".2f", " mm")
     mag = _rng([(f.ipr or {}).get("Magnification") for f in fields], ".0f", "×")

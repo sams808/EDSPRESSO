@@ -11,7 +11,7 @@ they stay with the data, outside the repository (`docs/dumps/` is ignored).
 Second sample (2026-12-06): `MapsSample.edaxh5`, a user's project
 (APEX V3.0.0601.0001; 13 fields, 30 Selected Area, 1 Full Area, 11 Live Map, 1 LineScan) and `SpotSample.edaxh5`
 (1 EDS Spot, 1 Selected Area); neither is in the repository. Cross-checks: `tools/survey_maps_lines.py`.
-Sections 7-9 below. Not covered yet: BSE images, multi-detector data.
+Sections 7-9 below. Not verified yet: BSE images, multi-detector data (read by name, see `FOVIMAGE`).
 
 ## 1. Container
 
@@ -50,6 +50,11 @@ Sections 7-9 below. Not covered yet: BSE images, multi-detector data.
 ### `FOVIMAGE`
 - `uint8 (800, 1024)` = (rows, cols); attrs `PixelWidth` 1024, `PixelHeight` 800, `BytesPerPixel` 1, `DpiX/DpiY` 96.012 (screen DPI, not physical). **V**
 - Detector of this image = `FOVIMAGECOLLECTIONPARAMS.DetectorLabel` = `b'SE1'` in all 8 fields. **V**
+- More than one detector (SE + BSE acquired together): **not seen in any file yet** (every field of every file so far
+  holds one `FOVIMAGE`, SE1). The reader (`Field.images`) takes every integer dataset of the field group whose name
+  contains `IMAGE` (not `*PARAMS*`/`*IPR*`), 2-D, or 3-D with one plane per record of its
+  `<name with IMAGE -> IMAGECOLLECTIONPARAMS>` dataset; detector label = that record's `DetectorLabel`. **H** until a
+  real two-detector file is checked.
 - Row 0 = top of the displayed image, column 0 = left. **H** (standard raster order; not checked against an APEX screenshot).
 - In the reference file no pixel is 0 and every field has a small fraction of its pixels at 255, the uint8 maximum: possibly clipped at acquisition. Flagged per field (`core/checks.py`). **V**
 

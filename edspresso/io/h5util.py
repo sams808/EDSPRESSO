@@ -70,6 +70,31 @@ def read_record(ds: h5py.Dataset) -> dict[str, Any]:
     return rec
 
 
+def read_records(ds: h5py.Dataset) -> list[dict[str, Any]]:
+    """Every record of a compound dataset of shape (), (1,) or (n,), as {field_name: value} by field NAME."""
+    if ds.dtype.names is None:
+        raise TypeError(f"{ds.name} is not a compound dataset (dtype {ds.dtype})")
+    if ds.shape in ((), (1,)):
+        return [read_record(ds)]
+    data = ds[()]
+    out = []
+    for row in np.atleast_1d(data).reshape(-1):
+        rec = {}
+        for name in ds.dtype.names:
+            v = row[name]
+            if isinstance(v, np.bytes_):
+                rec[name] = bytes(v)
+            elif isinstance(v, np.float32):
+                rec[name] = f32_to_float(v)
+            elif isinstance(v, np.generic):
+                rec[name] = v.item()
+            else:
+                rec[name] = v
+        out.append(rec)
+    log.info("read %s: %d compound records", ds.name, len(out))
+    return out
+
+
 @dataclass
 class RawNode:
     """Description of any HDF5 object, used for the 'raw' views and for unknown content."""

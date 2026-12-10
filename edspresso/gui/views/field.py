@@ -26,13 +26,17 @@ class FieldView(DocumentView):
     def __init__(self, workspace, project, field: Field):
         super().__init__(workspace, project)
         self.field = field
-        self.img = field.image
+        self.images = field.images  # one per detector (SE, BSE, ...)
+        from ..widgets import settings
+        liked = str(settings().value("field_detector", "") or "")  # the image last chosen (e.g. BSE) opens first
+        self.detector = liked if liked in {i.detector for i in self.images} else self.images[0].detector
+        self.side_by_side = False
         im = self.img
         self.px = im.pixel_um_x if np.isfinite(im.pixel_um_x) else 1.0
         self.py = im.pixel_um_y if np.isfinite(im.pixel_um_y) else 1.0
         rows, cols = im.data.shape[:2]
         self.width_um, self.height_um = cols * self.px, rows * self.py
-        self.levels = auto_levels(im.data, (0.1, 99.9))
+        self._levels = {i.detector: auto_levels(i.data, (0.1, 99.9)) for i in self.images}
         self.show_outlines = True
         self.label_mode = "name"  # name | short | number | none (plot.image.REGION_LABELS)
         self.full_field = False
@@ -41,6 +45,27 @@ class FieldView(DocumentView):
         self.shapes = shapes
         self.by_name = {a.name: a for a in field.analyses}
 
+        if len(self.images) > 1:
+            img_menu = QMenu(self)
+            img_menu.setToolTipsVisible(True)
+            ig = QActionGroup(img_menu)
+            self.image_actions = {}
+            for i, one in enumerate(self.images):
+                a = img_menu.addAction(one.detector, self._image_setter(one.detector))
+                a.setCheckable(True)
+                a.setChecked(one.detector == self.detector)
+                a.setToolTip(f"The {one.detector} image ({one.source.rsplit('::', 1)[-1]})")
+                ig.addAction(a)
+                self.image_actions[one.detector] = a
+            img_menu.addSeparator()
+            a = img_menu.addAction("Side by side", self._image_setter(None))
+            a.setCheckable(True)
+            a.setToolTip("Every image next to the others, zoomed together")
+            ig.addAction(a)
+            self.image_actions[None] = a
+            self.image_button = self.tb_menu_button(
+                "Image ▾", "Which electron image: " + " / ".join(i.detector for i in self.images)
+                + ", or all side by side (the outlines are drawn on each)", img_menu)
         self.out_action = self.tb_action("Outlines", "Where each analysis was acquired (click one to open it)",
                                          self._toggle_outlines, checkable=True, checked=True)
         lab_menu = QMenu(self)
@@ -75,21 +100,71 @@ class FieldView(DocumentView):
         self.canvas.levels_changed.connect(self._bar_moved)
         self.body.addWidget(self.canvas)
         self._draw()
-        n_shown = sum(1 for s in shapes if not s.covers_field)
-        det = im.detector or "image"
-        self.note.setText(f"{field.name}: {det}, {cols} × {rows} px of {self.px:.4g} × {self.py:.4g} µm "
+        self._update_note()
+
+    @property
+    def img(self):
+        """The image on screen (the first one when side by side): exports and the raw TIFF use it."""
+        return self.field.image_for(self.detector)
+
+    @property
+    def levels(self) -> tuple[float, float]:
+        return self._levels[self.img.detector]
+
+    @levels.setter
+    def levels(self, lv):
+        self._levels[self.img.detector] = tuple(lv)
+
+    def _update_note(self):
+        im = self.img
+        rows, cols = im.data.shape[:2]
+        n_shown = sum(1 for s in self.shapes if not s.covers_field)
+        dets = (" + ".join(i.detector for i in self.images) if self.side_by_side else (im.detector or "image"))
+        more = (f" ({len(self.images)} images: Image ▾ switches)" if len(self.images) > 1 and not self.side_by_side
+                else "")
+        self.note.setText(f"{self.field.name}: {dets}{more}, {cols} × {rows} px of {self.px:.4g} × {self.py:.4g} µm "
                           f"({self.width_um:.4g} × {self.height_um:.4g} µm), stored {im.data.dtype}. "
-                          f"{n_shown} of {len(field.analyses)} analyses outlined"
+                          f"{n_shown} of {len(self.field.analyses)} analyses outlined"
                           + (f"; {len(self.region_notes)} not drawn (hover the note)" if self.region_notes else "")
                           + ". Display levels are display-only.")
         self.note.setToolTip("\n".join(self.region_notes))
 
+    def _image_setter(self, detector):
+        def slot(*_):
+            self.set_image(detector)
+        return slot
+
+    def set_image(self, detector: str | None):
+        """Show one detector's image (its label), or every image side by side (None). The zoom is kept."""
+        if detector is None:
+            self.side_by_side = True
+        else:
+            self.side_by_side = False
+            self.detector = detector
+            from ..widgets import settings
+            settings().setValue("field_detector", detector)
+        acts = getattr(self, "image_actions", {})
+        if (None if self.side_by_side else self.detector) in acts:
+            acts[None if self.side_by_side else self.detector].setChecked(True)
+        self._draw()
+        self._update_note()
+        self.touched.emit()
+
     # ------------------------------------------------------------------ drawing
+    def _tile_image(self, key: str):
+        return self.field.image_for(key) if self.side_by_side else self.img
+
     def _draw(self):
-        spec = TileSpec("image", f"{self.field.name}  ({self.img.detector})", self.width_um, self.height_um,
-                        values=self.img.data, cmap=colormap("gray"), levels=self.levels,
-                        tooltip=self.img.source)
-        self.canvas.set_tiles([spec], columns=1, colorbar=True)
+        shown = self.images if self.side_by_side else [self.img]
+        specs = []
+        for im in shown:
+            rows, cols = im.data.shape[:2]
+            specs.append(TileSpec(im.detector if self.side_by_side else "image", f"{self.field.name}  ({im.detector})",
+                                  cols * im.pixel_um_x if np.isfinite(im.pixel_um_x) else self.width_um,
+                                  rows * im.pixel_um_y if np.isfinite(im.pixel_um_y) else self.height_um,
+                                  values=im.data, cmap=colormap("gray"), levels=self._levels[im.detector],
+                                  tooltip=im.source))
+        self.canvas.set_tiles(specs, columns=len(specs), colorbar=len(specs) == 1)
         self._draw_shapes()
 
     def _shape_um(self, s):
@@ -128,14 +203,16 @@ class FieldView(DocumentView):
 
     def _levels_setter(self, key):
         def slot(*_):
-            d = self.img.data
-            self.levels = {"auto": auto_levels(d, (0.1, 99.9)), "full": dtype_range(d),
-                           "minmax": (float(d.min()), float(d.max()) if d.max() > d.min() else float(d.min()) + 1)}[key]
-            self.canvas.set_levels("image", *self.levels)
+            for im in (self.images if self.side_by_side else [self.img]):
+                d = im.data
+                lv = {"auto": auto_levels(d, (0.1, 99.9)), "full": dtype_range(d),
+                      "minmax": (float(d.min()), float(d.max()) if d.max() > d.min() else float(d.min()) + 1)}[key]
+                self._levels[im.detector] = lv
+                self.canvas.set_levels(im.detector if self.side_by_side else "image", *lv)
         return slot
 
     def _bar_moved(self, key, lo, hi):
-        self.levels = (lo, hi)
+        self._levels[self._tile_image(key).detector] = (lo, hi)
         self.touched.emit()
 
     # ------------------------------------------------------------------ mouse
@@ -166,9 +243,13 @@ class FieldView(DocumentView):
                 self._hover_name = None
                 self._draw_shapes()
             return
-        c, r = int(np.floor(x / self.px)), int(np.floor(y / self.py))
-        rows, cols = self.img.data.shape[:2]
-        val = f"stored value {self.img.data[r, c]}" if (0 <= r < rows and 0 <= c < cols) else "outside the image"
+        im = self._tile_image(key)
+        px = im.pixel_um_x if np.isfinite(im.pixel_um_x) else self.px
+        py = im.pixel_um_y if np.isfinite(im.pixel_um_y) else self.py
+        c, r = int(np.floor(x / px)), int(np.floor(y / py))
+        rows, cols = im.data.shape[:2]
+        val = (f"{im.detector} stored value {im.data[r, c]}" if (0 <= r < rows and 0 <= c < cols)
+               else "outside the image")
         s = self.shape_at(x, y) if self.show_outlines else None
         name = s.analysis if s else None
         if name != self._hover_name:
@@ -198,6 +279,15 @@ class FieldView(DocumentView):
             if an.spectrum is not None:
                 menu.addAction(f"{s.analysis} → Compare", lambda: self.ws.compare([an.spectrum]))
             menu.addSeparator()
+        if len(self.images) > 1:
+            im_menu = menu.addMenu("Image")
+            for one in self.images:
+                a = im_menu.addAction(one.detector, self._image_setter(one.detector))
+                a.setCheckable(True)
+                a.setChecked(not self.side_by_side and one.detector == self.detector)
+            a = im_menu.addAction("Side by side", self._image_setter(None))
+            a.setCheckable(True)
+            a.setChecked(self.side_by_side)
         a = menu.addAction("Outline whole-field analyses", self._toggle_full)
         a.setCheckable(True)
         a.setChecked(self.full_field)
@@ -273,7 +363,7 @@ class FieldView(DocumentView):
         from ...plot.image import (INFO_ITEMS, LINESTYLES, REGION_COLOR_MODES, MicrographOptions, draw_micrograph,
                                    figure_height_mm)
         fld = self.field
-        lo, hi = self.levels
+        img = self.img
         crop = self.visible_crop()
         names = [s.analysis for s in self.shapes if self.full_field or not s.covers_field]
         info_names = {"detector": "Detector", "hv": "kV", "wd": "Working distance", "hfw": "Field width",
@@ -286,6 +376,7 @@ class FieldView(DocumentView):
                             self.ROTATIONS.get(s.get("rotate", "none"), 0))
             length = float(s.get("scale_length", 0.0))
             items = tuple(k for k in INFO_ITEMS if info_names[k] in s.get("info_items", []))
+            lo, hi = self._levels[s.get("detector", img.detector)]
             return MicrographOptions(
                 levels=DisplayLevels(lo, hi, 1.0), geometry=geom, scale_bar=bool(s.get("scale_bar", True)),
                 scale_length_um=length if length > 0 else None, scale_position=s.get("scale_position", "lower right"),
@@ -298,7 +389,8 @@ class FieldView(DocumentView):
                 region_color=s.get("region_color", "orange"),
                 region_color_mode=s.get("color_mode", "one colour"),
                 region_font_pt=float(s.get("label_pt", 8.0)), region_line_pt=float(s.get("line_pt", 1.0)),
-                region_linestyle=s.get("linestyle", "dashed"), title=s.get("title", ""), width_mm=w)
+                region_linestyle=s.get("linestyle", "dashed"), title=s.get("title", ""), width_mm=w,
+                detector=s.get("detector", img.detector))
 
         def draw(fig, s):
             return draw_micrograph(fig, fld, opts_for(s["width_mm"], s), s["style"])
@@ -309,6 +401,10 @@ class FieldView(DocumentView):
             options.append(ExportOption("crop", "Only the area on screen", True,
                                         f"Crop to rows {r0}–{r1 - 1}, columns {c0}–{c1 - 1} (whole pixels; recorded "
                                         "in the JSON). Untick for the whole image."))
+        if len(self.images) > 1:
+            options.append(ExportOption("detector", "Image", [img.detector] + [i.detector for i in self.images
+                                                                               if i.detector != img.detector],
+                                        "Which electron image (the one on screen first)", remember=False))
         options += [
             ExportOption("rotate", "Rotate", list(self.ROTATIONS),
                          "Exact 90° turns of the stored pixels (numpy.rot90, no interpolation; recorded)"),
@@ -339,6 +435,6 @@ class FieldView(DocumentView):
             ExportOption("info_items", "Shows", [(info_names[k], k in ("detector", "hv", "wd", "hfw", "date"))
                                                 for k in INFO_ITEMS], "What the info bar lists", kind="multi")]
         return FigureRequest(
-            what=f"Field {fld.name}", suggested_name=f"{fld.name}_{self.img.detector}",
+            what=f"Field {fld.name}", suggested_name=f"{fld.name}_{img.detector}",
             folder=self.ws.default_dir(self.project), draw=draw, width_mm=85,
             height_for=lambda w, s: figure_height_mm(fld, opts_for(w, s)), options=options, kind="field")

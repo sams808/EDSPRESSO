@@ -18,7 +18,7 @@ import numpy as np
 
 from . import units
 from .elements import symbol
-from .h5util import RawNode, describe, read_record
+from .h5util import RawNode, describe, read_record, read_records
 
 log = logging.getLogger("edspresso.io")
 
@@ -308,25 +308,81 @@ class Field(Node):
 
     @cached_property
     def image(self) -> FovImage | None:
-        path = f"{self.h5path}/FOVIMAGE"
-        if path not in self._file:
-            return None
-        data = self._file[path][()]
-        params = self.image_params or {}
+        """The field's first electron image (FOVIMAGE): see images for every detector."""
+        return self.images[0] if self.images else None
+
+    def image_for(self, detector: str | None) -> FovImage | None:
+        """The image of one detector (its label as in images), else the first image."""
+        if detector:
+            for im in self.images:
+                if im.detector == detector:
+                    return im
+        return self.image
+
+    @cached_property
+    def images(self) -> list[FovImage]:
+        """Every electron image of the field, one per detector (SE, BSE, ...), FOVIMAGE first.
+
+        Found by name: every integer dataset of the field group whose name contains IMAGE (not its PARAMS/IPR records),
+        2-D, or 3-D with one plane per record of its collection parameters. Detector label = DetectorLabel of the
+        matching <name with IMAGE -> IMAGECOLLECTIONPARAMS> record (else the dataset name). Only FOVIMAGE (SE1) is
+        verified on real files (docs/FORMAT.md); the other layouts are read the same way, unverified.
+        """
+        if self.h5path not in self._file:
+            return []
+        g = self._file[self.h5path]
+        names = [k for k, d in g.items() if isinstance(d, h5py.Dataset) and "IMAGE" in k
+                 and "PARAMS" not in k and "IPR" not in k and d.dtype.kind in "ui" and d.ndim in (2, 3)]
+        names.sort(key=lambda k: (k != "FOVIMAGE", k))
         ipr = self.ipr or {}
-        det = params.get("DetectorLabel", b"")
-        img = FovImage(
-            data=data,
-            detector=det.decode("latin-1") if isinstance(det, bytes) else str(det),
-            pixel_um_x=float(ipr.get("MicronsPerPixelX", np.nan)),
-            pixel_um_y=float(ipr.get("MicronsPerPixelY", np.nan)),
-            field_width_mm=float(params.get("mmFieldWidth", np.nan)),
-            field_height_mm=float(params.get("mmFieldHeight", np.nan)),
-            source=f"{Path(self._file.filename).resolve()}::{path}",
-        )
-        log.info("image %s: %s %s, detector %s, %.6f x %.6f um/px",
-                 path, data.shape, data.dtype, img.detector, img.pixel_um_x, img.pixel_um_y)
-        return img
+        main_cols = None
+        out: list[FovImage] = []
+        root = Path(self._file.filename).resolve()
+        for name in names:
+            ds = g[name]
+            pname = name.replace("IMAGE", "IMAGECOLLECTIONPARAMS", 1)
+            if pname in g and g[pname].dtype.names is not None:
+                records = read_records(g[pname])
+            elif name == "FOVIMAGE" and self.image_params is not None:
+                records = [self.image_params]
+            else:
+                records = [{}]
+            data = ds[()]
+            if data.ndim == 3:
+                n = len(records)
+                if data.shape[0] == n or (n == 1 and data.shape[0] <= 8 and data.shape[-1] > 8):
+                    planes = [(data[i], f"[{i}]") for i in range(data.shape[0])]
+                elif data.shape[-1] == n:
+                    planes = [(data[..., i], f"[..., {i}]") for i in range(data.shape[-1])]
+                else:
+                    log.info("image %s/%s: 3-D %s with %d parameter records, not read", self.h5path, name,
+                             data.shape, n)
+                    continue
+            else:
+                planes = [(data, "")]
+            for i, (plane, sel) in enumerate(planes):
+                params = records[i] if i < len(records) else records[-1]
+                det = params.get("DetectorLabel", b"") or ds.attrs.get("DetectorLabel", b"")
+                det = det.decode("latin-1") if isinstance(det, bytes) else str(det)
+                det = det.split("\x00")[0].strip() or (name if not sel else f"{name}{sel}")
+                taken = {im.detector for im in out}
+                label, k = det, 2
+                while label in taken:
+                    label, k = f"{det} ({k})", k + 1
+                px, py = float(ipr.get("MicronsPerPixelX", np.nan)), float(ipr.get("MicronsPerPixelY", np.nan))
+                if main_cols is None:
+                    main_cols, main_rows = plane.shape[1], plane.shape[0]
+                elif plane.shape != (main_rows, main_cols):  # same field, another raster: scale the pixel size
+                    px, py = px * main_cols / plane.shape[1], py * main_rows / plane.shape[0]
+                img = FovImage(
+                    data=plane, detector=label, pixel_um_x=px, pixel_um_y=py,
+                    field_width_mm=float(params.get("mmFieldWidth", np.nan)),
+                    field_height_mm=float(params.get("mmFieldHeight", np.nan)),
+                    source=f"{root}::{self.h5path}/{name}{sel}")
+                log.info("image %s/%s%s: %s %s, detector %s, %.6f x %.6f um/px", self.h5path, name, sel,
+                         plane.shape, plane.dtype, img.detector, img.pixel_um_x, img.pixel_um_y)
+                out.append(img)
+        return out
 
 
 @dataclass(eq=False)
