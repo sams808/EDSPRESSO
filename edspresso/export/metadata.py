@@ -8,6 +8,7 @@ import logging
 from pathlib import Path
 
 from ..core.checks import check_analysis, check_field
+from ..core.composition import edax_list_flags
 from ..core.metadata import (analysis_entries, field_entries, jsonable, project_entries, provenance,
                              raw_metadata, specimen_entries, summary_row)
 from ..io.model import Analysis, Field, Project, Specimen
@@ -28,7 +29,7 @@ def analysis_metadata_dict(p: Project, s: Specimen, f: Field, a: Analysis) -> di
             "field": [e.to_dict() for e in field_entries(f)],
             "analysis": [e.to_dict() for e in analysis_entries(a)],
         },
-        "flags": [fl.to_dict() for fl in check_field(f) + check_analysis(a)],
+        "flags": [fl.to_dict() for fl in check_field(f) + check_analysis(a) + edax_list_flags(a)],
         "raw": jsonable({"field": raw_metadata(f), "analysis": raw_metadata(a)}),
     }
 

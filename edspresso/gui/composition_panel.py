@@ -1,0 +1,347 @@
+"""Composition tab: wt %, at %, oxide wt % or oxide mol % of any spectrum (a pixel, a box, a lasso, a phase, a stored
+analysis), from `core.composition` (calibrated on EDAX's quantifications in the same file).
+
+The calibration of a file and beam energy is computed once in the background and kept for the session. The
+composition of the shown spectra is recomputed when the spectra, the marked elements or "Leave out C" change; the
+basis menu only changes the display.
+"""
+
+from __future__ import annotations
+
+import logging
+import threading
+
+import numpy as np
+from PySide6.QtCore import Qt, Signal
+from PySide6.QtGui import QGuiApplication
+from PySide6.QtWidgets import (QCheckBox, QComboBox, QFrame, QHBoxLayout, QHeaderView, QLabel, QScrollArea,
+                               QTableWidget, QTableWidgetItem, QToolButton, QVBoxLayout, QWidget)
+
+from ..core import composition as C
+from ..core.quant import quant_table
+from ..io.elements import atomic_number
+from . import theme
+from .widgets import enable_copy_menu, settings, table_tsv, wrapping_label
+
+log = logging.getLogger("edspresso.gui")
+
+BASES = [("wt", "wt % (elements)", "Weight percent of the elements, normalized to 100 % over the marked elements"),
+         ("at", "at % (elements)", "Atomic percent of the elements (from wt % and xraylib atomic weights)"),
+         ("oxwt", "Oxide wt %", "Weight percent of oxides: each cation written as one oxide (valence table), O by "
+                                "stoichiometry, normalized to 100 %"),
+         ("oxmol", "Oxide mol %", "Mole percent of oxide formula units (Na2O, SiO2, …), normalized to 100 %")]
+Z_C = 6
+
+_CAL: dict[tuple[str, float], C.Calibration] = {}
+_CAL_LOCK = threading.Lock()
+
+
+def calibration_for(project, kv: float) -> C.Calibration:
+    """Calibration of a file at a beam energy, computed once per session (thread-safe: called from worker jobs)."""
+    key = (str(project.path), round(float(kv), 1))
+    with _CAL_LOCK:
+        cal = _CAL.get(key)
+    if cal is None:
+        cal = C.calibrate([a for _s, _f, a in project.iter_analyses()], float(kv))
+        with _CAL_LOCK:
+            _CAL[key] = cal
+    return cal
+
+
+def project_of(ws, spectrum):
+    """The open file a spectrum comes from (its source starts with the file path), else None."""
+    src = str(spectrum.source).split("::", 1)[0]
+    for p in ws.projects:
+        if str(p.path) == src:
+            return p
+    return None
+
+
+def _pct(v: float | None, digits: int = 2) -> str:
+    return "" if v is None or not np.isfinite(v) else f"{100 * v:.{digits}f}"
+
+
+class CompositionPanel(QWidget):
+    def __init__(self, ws, key: str):
+        super().__init__()
+        self.ws = ws
+        self.key = key
+        self.items: list[tuple[str, object, object]] = []  # (label, Spectrum, Project)
+        self.zs: list[int] = []
+        self.results: list[tuple[str, C.Composition | None, str]] = []  # (label, composition, error)
+        self._dirty = False
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(6, 4, 6, 4)
+        row = QHBoxLayout()
+        row.addWidget(QLabel("Basis"))
+        self.basis = QComboBox()
+        for k, text, tip in BASES:
+            self.basis.addItem(text, k)
+            self.basis.setItemData(self.basis.count() - 1, tip, Qt.ItemDataRole.ToolTipRole)
+        b = str(settings().value("composition/basis", "oxwt"))
+        self.basis.setCurrentIndex(max(0, [k for k, _, _ in BASES].index(b) if b in [k for k, _, _ in BASES] else 0))
+        self.basis.setToolTip("How to express the composition; changing it does not recompute anything")
+        self.basis.currentIndexChanged.connect(self._basis_changed)
+        row.addWidget(self.basis)
+        self.leave_c = QCheckBox("Leave out C (coating)")
+        self.leave_c.setToolTip("Carbon from the conductive coat is not part of the sample: leave it out of the "
+                                "normalization (recorded in the export)")
+        self.leave_c.setChecked(str(settings().value("composition/leave_out_c", "true")).lower() == "true")
+        self.leave_c.toggled.connect(self._leave_c_changed)
+        row.addWidget(self.leave_c)
+        row.addStretch()
+        self.copy_button = QToolButton()
+        self.copy_button.setText("Copy")
+        self.copy_button.setToolTip("Copy the table (tab-separated, pastes into Excel)")
+        self.copy_button.clicked.connect(self.copy)
+        row.addWidget(self.copy_button)
+        self.export_button = QToolButton()
+        self.export_button.setText("Export…")
+        self.export_button.setToolTip("Save every basis as CSV, with a JSON record of the method and calibration")
+        self.export_button.clicked.connect(self.export_dialog)
+        row.addWidget(self.export_button)
+        lay.addLayout(row)
+        self.table = QTableWidget(0, 0)
+        self.table.verticalHeader().setVisible(False)
+        self.table.verticalHeader().setDefaultSectionSize(self.fontMetrics().lineSpacing() + 8)  # compact rows
+        self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.table.setAlternatingRowColors(True)
+        enable_copy_menu(self.table)
+        lay.addWidget(self.table, 1)
+        self.notes = wrapping_label("", "composition_notes")
+        self.notes.setTextInteractionFlags(Qt.TextInteractionFlag.TextBrowserInteraction)
+        self.notes.setOpenExternalLinks(False)
+        self.notes.linkActivated.connect(self._link)
+        # the notes scroll in a short strip so the table keeps the space (about 4 lines visible)
+        self.notes_area = QScrollArea()
+        self.notes_area.setWidgetResizable(True)
+        self.notes_area.setFrameShape(QFrame.Shape.NoFrame)
+        self.notes_area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.notes_area.setWidget(self.notes)
+        self.notes_area.setMaximumHeight(int(4.6 * self.fontMetrics().lineSpacing()) + 6)
+        lay.addWidget(self.notes_area)
+        self._empty("Select a region (Pick, Box, Lasso) or keep the whole map, and mark the elements to quantify")
+
+    # ------------------------------------------------------------------ inputs
+    def set_inputs(self, items, zs):
+        self.items = list(items)
+        self.zs = list(zs)
+        self._dirty = True
+        if self.isVisible():
+            self.refresh()
+
+    def showEvent(self, ev):
+        super().showEvent(ev)
+        if self._dirty:
+            self.refresh()
+
+    def used_zs(self) -> list[int]:
+        return [z for z in self.zs if not (self.leave_c.isChecked() and z == Z_C)]
+
+    def refresh(self, wait: bool = False):
+        self._dirty = False
+        zs = self.used_zs()
+        items = [(lab, sp, p) for lab, sp, p in self.items if sp is not None]
+        if not items:
+            self._empty("No spectrum to quantify")
+            return
+        if not zs:
+            self._empty("Mark the elements to quantify (Elements panel, or click a peak)")
+            return
+
+        def work(progress, cancelled):
+            out = []
+            for i, (lab, sp, proj) in enumerate(items):
+                if proj is None:
+                    out.append((lab, None, "this spectrum's file is not open: no calibration"))
+                    continue
+                cal = calibration_for(proj, sp.hv_kv)
+                out.append((lab, C.compose(sp, zs, cal), ""))
+                progress((i + 1) / len(items))
+            return out
+
+        self.notes.setText("computing the composition…")
+        if wait:
+            self._done(self.ws.jobs.run_now(work))
+        else:
+            self.ws.jobs.submit(f"comp:{self.key}", "Composition", work, self._done, self._error)
+
+    def _done(self, results):
+        self.results = results
+        self.render()
+
+    def _error(self, text: str):
+        self._empty(f"Could not compute the composition: {text}")
+
+    def _basis_changed(self, *_):
+        settings().setValue("composition/basis", self.basis.currentData())
+        self.render()
+
+    def _leave_c_changed(self, on: bool):
+        settings().setValue("composition/leave_out_c", "true" if on else "false")
+        self.refresh()
+
+    def _empty(self, text: str):
+        self.results = []
+        self.table.clear()
+        self.table.setRowCount(0)
+        self.table.setColumnCount(0)
+        self.notes.setText(text)
+
+    # ------------------------------------------------------------------ display
+    def rows(self) -> tuple[list[str], list[list[tuple[str, str, str]]]]:
+        """(row names, per row: per spectrum (value text, ± text, tooltip)) for the current basis."""
+        basis = self.basis.currentData()
+        comps = [(lab, c) for lab, c, _ in self.results if c is not None]
+        names: list[str] = []
+        cells: dict[str, dict[int, tuple[str, str, str]]] = {}
+        for i, (lab, comp) in enumerate(comps):
+            qt = {r.z: r for r in quant_table(comp.quant, lab).rows} if comp.quant is not None else {}
+            for e in comp.elements:
+                s = e.sens
+                tip = (f"{e.symbol} {e.family or ''}: net {e.net:.0f} ± {e.sigma:.0f} counts" if np.isfinite(e.net)
+                       else f"{e.symbol}: not fitted")
+                if s is not None:
+                    tip += (f"\ncalibrated on {s.n} EDAX analysis(es); spread {100 * s.log_sd:.0f} %"
+                            if np.isfinite(s.log_sd) else f"\ncalibrated on {s.n} EDAX analysis (no spread known)")
+                    if np.isfinite(s.loo_rel_err):
+                        tip += f"; median error vs EDAX (leave one out) {100 * s.loo_rel_err:.0f} %"
+                if e.note:
+                    tip += f"\n{e.note}"
+                r = qt.get(e.z)
+                if basis in ("wt", "at"):
+                    name = e.symbol
+                    if e.wt_frac is None:
+                        val, pm = "—", ""
+                    elif not e.detected:
+                        val, pm = "n.d.", ""
+                    else:
+                        v = e.wt_frac if basis == "wt" else (r.at_frac if r is not None else None)
+                        val, pm = _pct(v), _pct(None if v is None or e.rel_unc is None else v * e.rel_unc)
+                else:
+                    if e.z == 8:
+                        continue  # O comes from the stoichiometry of the oxides
+                    if r is not None and r.oxide is None:
+                        name = f"{e.symbol} (not an oxide)"
+                        val, pm = "—", ""
+                        tip += f"\nno valence set: not converted; {100 * e.wt_frac:.2f} wt % as element"
+                    elif r is not None:
+                        name = r.oxide
+                        v = r.oxide_wt_frac if basis == "oxwt" else r.oxide_mol_frac
+                        val, pm = _pct(v), _pct(None if v is None or e.rel_unc is None else v * e.rel_unc)
+                    else:
+                        from ..core.quant import load_valences, oxide_formula
+                        vv = load_valences()[0].get(e.symbol)
+                        name = oxide_formula(e.symbol, int(vv))[0] if vv else f"{e.symbol} (not an oxide)"
+                        val, pm = ("n.d." if (e.wt_frac is not None and not e.detected) else "—"), ""
+                if name not in cells:
+                    names.append(name)
+                    cells[name] = {}
+                cells[name][i] = (val, pm, tip)
+        n = len(comps)
+        return names, [[cells[nm].get(i, ("", "", "")) for i in range(n)] for nm in names]
+
+    def render(self):
+        comps = [(lab, c) for lab, c, _ in self.results if c is not None]
+        errors = [(lab, err) for lab, c, err in self.results if c is None]
+        t = self.table
+        t.clear()
+        names, cells = self.rows()
+        unit = {"wt": "wt %", "at": "at %", "oxwt": "wt %", "oxmol": "mol %"}[self.basis.currentData()]
+        heads = ["Element" if self.basis.currentData() in ("wt", "at") else "Oxide"]
+        for lab, _ in comps:
+            heads += [f"{lab} ({unit})", "± (1σ)"]
+        t.setColumnCount(len(heads))
+        t.setRowCount(len(names) + (1 if names else 0))
+        t.setHorizontalHeaderLabels(heads)
+        for c in range(1, len(heads), 2):
+            t.horizontalHeaderItem(c).setToolTip(heads[c])
+            t.horizontalHeaderItem(c + 1).setToolTip("1 sigma: counting statistics of the fitted peak and the spread "
+                                                     "of its calibration; normalization correlations ignored")
+        right = Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+        for r, nm in enumerate(names):
+            t.setItem(r, 0, QTableWidgetItem(nm))
+            for i, (val, pm, tip) in enumerate(cells[r]):
+                a, b = QTableWidgetItem(val), QTableWidgetItem(pm)
+                for it in (a, b):
+                    it.setTextAlignment(right)
+                    it.setToolTip(tip)
+                t.setItem(r, 1 + 2 * i, a)
+                t.setItem(r, 2 + 2 * i, b)
+        if names:
+            r = len(names)
+            t.setItem(r, 0, QTableWidgetItem("Total"))
+            for i in range(len(comps)):
+                tot = sum(float(cells[k][i][0]) for k in range(len(names))
+                          if cells[k][i][0] not in ("", "—", "n.d."))
+                it = QTableWidgetItem(f"{tot:.2f}")
+                it.setTextAlignment(right)
+                it.setToolTip("Normalized to 100 % over the quantified elements")
+                t.setItem(r, 1 + 2 * i, it)
+        t.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        self.notes.setText(self.notes_html(comps, errors))
+
+    def notes_html(self, comps, errors) -> str:
+        parts = []
+        cals = {}
+        for lab, comp in comps:
+            cal = comp.record.get("calibration", {})
+            cals[(cal.get("beam_kv"), len(cal.get("analyses_used", [])))] = cal
+            for f in comp.flags:
+                text = f.message
+                link = ""
+                for p in comp.unexplained:
+                    if p.text() in text and p.candidates:
+                        sym = p.candidates[0].split()[0]
+                        try:
+                            z = atomic_number(sym)
+                        except ValueError:
+                            continue
+                        link = f" <a href='mark:{z}'>Mark {sym}</a>"
+                parts.append(f"<span style='color:{theme.tone_color(f.level)}'>{theme.TONE_GLYPH.get(f.level, '')} "
+                             f"{lab}: {text}</span>{link}")
+        for lab, err in errors:
+            parts.append(f"<span style='color:{theme.tone_color('warning')}'>! {lab}: {err}</span>")
+        for (kv, n), cal in cals.items():
+            loo = cal.get("sensitivities", {})
+            errs = ", ".join(f"{k.split()[0]} {100 * v['leave_one_out_median_rel_err']:.0f} %"
+                             for k, v in loo.items() if np.isfinite(v["leave_one_out_median_rel_err"]))
+            left = len(cal.get("analyses_left_out", []))
+            parts.append(f"<i>Calibrated on {n} EDAX quantification(s) at {kv:g} kV in this file"
+                         f"{f' ({left} left out: their element list misses a peak)' if left else ''}. "
+                         f"{'Median error against EDAX, each analysis predicted from the others: ' + errs + '. ' if errs else ''}"
+                         f"No ZAF of its own: a region far from the calibrated compositions may be off by more."
+                         f"{' C left out (coating).' if self.leave_c.isChecked() and Z_C in self.zs else ''}"
+                         f"{' Oxides: O by stoichiometry from the valence table.' if self.basis.currentData() in ('oxwt', 'oxmol') else ''}</i>")
+        return "<br>".join(parts)
+
+    def _link(self, href: str):
+        if href.startswith("mark:"):
+            z = int(href.split(":", 1)[1])
+            if z not in self.ws.elements:
+                self.ws.elements.set(list(self.ws.elements.zs) + [z])
+
+    # ------------------------------------------------------------------ copy / export
+    def copy(self):
+        QGuiApplication.clipboard().setText(table_tsv(self.table, False))
+        self.ws.statusBar().showMessage("composition table copied", 4000)
+
+    def export(self, path):
+        from ..export.tables import write_composition
+        res = [(lab, c) for lab, c, _ in self.results if c is not None]
+        if not res:
+            return []
+        return write_composition(res, path)
+
+    def export_dialog(self):
+        res = [(lab, c) for lab, c, _ in self.results if c is not None]
+        if not res:
+            self.ws.statusBar().showMessage("nothing to export: no composition computed", 5000)
+            return
+        proj = next((p for _, _, p in self.items if p is not None), None)
+        path = self.ws.ask_save(proj, "Save composition", "CSV (*.csv)", "composition.csv")
+        if path is None:
+            return
+        out = self.ws.guarded_write(lambda: self.export(path), path.parent)
+        if out:
+            self.ws.statusBar().showMessage(f"wrote {', '.join(p.name for p in out)} → {path.parent}", 8000)

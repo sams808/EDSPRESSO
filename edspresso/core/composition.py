@@ -1,0 +1,422 @@
+"""Composition of any spectrum (a pixel, a box, a lasso, a phase, a stored analysis), calibrated on EDAX's own
+quantifications stored in the same file.
+
+EDAX stores, for each quantified analysis, its weight fractions but not its k-ratios or ZAF factors (docs/FORMAT.md).
+This module therefore works as a ratio (Cliff-Lorimer type) quantification whose sensitivity factors are taken from
+EDAX's results:
+
+1. Net counts of each element family in a spectrum: `core.fitnet` (top-hat filtered least squares).
+2. Calibration, per beam energy: for every analysis EDAX quantified, s(element, analysis) = net / wt. A least-squares
+   fit of log s = log a(element) + log b(analysis) gives one relative sensitivity a per element line family (b absorbs
+   live time, beam current and solid angle). The spread of the fit residuals per element is its calibration
+   uncertainty; a leave-one-out pass predicts each calibration analysis from the others and reports the error
+   against EDAX, per element: the accuracy of this method on the user's own data.
+3. Composition of a spectrum: wt_i proportional to net_i / a_i, normalized to 1 over the chosen elements.
+
+What this is not: a matrix (ZAF) correction of its own. The sensitivities carry EDAX's ZAF for the matrices it
+quantified; a region whose composition differs strongly from them (a crystal in a glass) inherits that error. The
+leave-one-out error tells how large it was across the analyses of the file. Analyses whose EDAX list misses a strong
+peak, or lists an element without a peak (`unexplained_peaks`, `absent_elements`), are left out of the calibration:
+their weight fractions are not trustworthy.
+"""
+
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass, field
+
+import numpy as np
+
+from ..io.elements import symbol
+from ..io.model import QuantResult, Spectrum
+from . import fitnet
+from . import lines as xlines
+from .checks import Flag
+from .spectrum import fwhm_ev
+
+log = logging.getLogger("edspresso.core")
+
+# Calibration choices (fitting conventions, not physical constants), recorded in every result.
+MIN_CAL_WT = 0.005  # element weight fractions below 0.5 % are too noisy to calibrate on
+MIN_CAL_SIGNIFICANCE = 10.0  # net / sigma below this is not used for calibration
+KV_TOLERANCE = 0.25  # analyses within this beam energy (kV) share a calibration
+# Peak search for the checks: a residual peak must exceed this significance and this share of the spectrum's
+# total counts to be reported (calm checks: model-shape wiggles under huge peaks must not raise anything).
+UNEXPLAINED_SIGMA = 8.0
+UNEXPLAINED_MIN_SHARE = 0.002
+# ... and exceed this fraction of the largest fitted (filtered) peak within 3 FWHM: the flanks of a huge peak keep a
+# residual of a few % of it (incomplete charge collection, line shape), which is not a missing element.
+UNEXPLAINED_REL_NEIGHBOUR = 0.10
+# Below this energy the background under the light-element peaks is not linear over the kernel width (detector
+# window absorption edges), so residuals and absent-peak tests are not reliable there: no check is made.
+CHECK_EMIN_KEV = 0.6
+ABSENT_SIGMA = 3.0
+ABSENT_WARN_WT = 0.01  # listed-without-peak elements holding this much of EDAX's result in total: amber, else info
+# Escape and sum peaks are small fractions of their parent peaks: one can explain a residual peak only up to this
+# fraction of its weaker parent (a threshold for the check, not a detector constant).
+ARTEFACT_MAX_SHARE = 0.02
+
+
+# ------------------------------------------------------------------------------------------------ checks on a spectrum
+@dataclass
+class UnexplainedPeak:
+    energy_kev: float
+    net: float
+    sigma: float
+    candidates: list[str]  # "Ca Kα", ...
+
+    def text(self) -> str:
+        c = ", ".join(self.candidates[:3]) if self.candidates else "no line within FWHM/2"
+        return f"peak at {self.energy_kev:.2f} keV not explained by the listed elements ({c})"
+
+
+def _explained_energies(spec: Spectrum, zs, beam: float, fit: fitnet.FitResult) -> list[tuple[float, float, float]]:
+    """(energy, tolerance, largest area it can explain) of every line, escape and sum peak of the listed elements.
+
+    A line explains any residual near it. An escape or sum peak explains only a residual smaller than
+    ARTEFACT_MAX_SHARE of its weaker parent family's net counts: artefacts are a small fraction of their parents, so a
+    large peak that merely falls near one (Ca Kα at 3.69 keV, next to the Si Kα + P Kα sum at 3.75 keV) is still
+    reported."""
+    from .identify import escape_peaks, sum_peaks
+    out = []
+    for z in zs:
+        for ln in xlines.excited_lines(int(z), beam):
+            out.append((ln.energy_kev, 1.5 * fwhm_ev(spec, max(ln.energy_kev, 0.1)) / 1000, float("inf")))
+    for a in escape_peaks(zs, beam) + sum_peaks(zs, beam):
+        nets = [fit.net_of(ln.z) for ln in a.parents]
+        parent = min((f.net for f in nets if f is not None and np.isfinite(f.net)), default=0.0)
+        out.append((a.energy_kev, 1.5 * fwhm_ev(spec, max(a.energy_kev, 0.1)) / 1000,
+                    ARTEFACT_MAX_SHARE * max(parent, 0.0)))
+    return out
+
+
+def unexplained_peaks(spec: Spectrum, zs, fit: fitnet.FitResult | None = None) -> list[UnexplainedPeak]:
+    """Peaks left in the filtered residual after fitting the listed elements, away from every line, escape and sum
+    peak of those elements. Candidates: alpha lines within FWHM/2 (`core.identify.candidates`)."""
+    from .identify import candidates
+    beam = spec.hv_kv if spec.hv_kv and spec.hv_kv > 0 else float(spec.energy_kev[-1])
+    zs = sorted({int(z) for z in zs})
+    if fit is None:
+        fit = fitnet.fit(spec, [(z, fitnet.default_family(z, beam)) for z in zs if fitnet.default_family(z, beam)])
+    e = fit.energy_kev
+    res = np.where(fit.fitted, fit.filtered - fit.model, 0.0)
+    sig = np.sqrt(fit.filtered_var)
+    total = float(np.sum(spec.counts))
+    explained = _explained_energies(spec, zs, beam, fit)
+    # a peak of area A filtered by the top-hat peaks at about A / (centre width): area ~ filtered height x width
+    wc = fit.kernel_channels[0]
+    out: list[UnexplainedPeak] = []
+    i = 0
+    n = len(e)
+    ok = fit.fitted & (e >= CHECK_EMIN_KEV)
+    while i < n:
+        if not ok[i] or res[i] <= UNEXPLAINED_SIGMA * sig[i]:
+            i += 1
+            continue
+        j = i
+        while j + 1 < n and ok[j + 1] and res[j + 1] > UNEXPLAINED_SIGMA * sig[j + 1]:
+            j += 1
+        k = i + int(np.argmax(res[i:j + 1]))
+        ek = float(e[k])
+        i = j + 1
+        area = float(res[k]) * wc  # order of magnitude only: used for the thresholds and the message
+        if any(abs(ek - ex) <= tol and area <= cap for ex, tol, cap in explained):
+            continue
+        near = np.abs(e - ek) <= 3 * fwhm_ev(spec, max(ek, 0.1)) / 1000
+        if res[k] <= UNEXPLAINED_REL_NEIGHBOUR * float(np.max(fit.model[near], initial=0.0)):
+            continue
+        if not area > UNEXPLAINED_MIN_SHARE * total:
+            continue
+        tol = fwhm_ev(spec, max(ek, 0.1)) / 2000
+        cands = [f"{c.line.name}" for c in candidates(ek, beam, tol) if c.line.rank <= 2]
+        out.append(UnexplainedPeak(ek, area, float(sig[k]) * wc, cands))
+    return out
+
+
+def absent_elements(fit: fitnet.FitResult) -> list[fitnet.FamilyNet]:
+    """Fitted families whose net counts are within ABSENT_SIGMA standard deviations of zero: listed, but no peak.
+    A strongly negative net is a misfit, not an absence, and is not reported here. Families whose lines all lie below
+    CHECK_EMIN_KEV (B, C K) are not judged."""
+    return [f for f in fit.families if np.isfinite(f.net) and np.isfinite(f.sigma) and f.sigma > 0
+            and abs(f.net) < ABSENT_SIGMA * f.sigma and max(e for _, e, _ in f.lines) >= CHECK_EMIN_KEV]
+
+
+def list_check(spec: Spectrum, q: QuantResult) -> tuple[list[UnexplainedPeak], list[fitnet.FamilyNet], fitnet.FitResult]:
+    """Is EDAX's element list complete and real for this spectrum?"""
+    fams = [(int(z), sh) for z, sh in zip(q.z, q.shell) if sh in ("K", "L", "M")]
+    fit = fitnet.fit(spec, fams)
+    return unexplained_peaks(spec, [z for z, _ in fams], fit), absent_elements(fit), fit
+
+
+def list_flags(spec: Spectrum, q: QuantResult, where: str) -> list[Flag]:
+    """One flag per unexplained peak (amber), and one line for the listed elements without a peak: amber when EDAX
+    gave them ABSENT_WARN_WT or more in total (they change its result), info otherwise."""
+    up, absent, _ = list_check(spec, q)
+    out = []
+    for p in up:
+        out.append(Flag("warning", where, f"EDAX quant: {p.text()}; its weight fractions leave that element out"))
+    if absent:
+        wt = {int(z): float(w) for z, w in zip(q.z, q.wt_frac)}
+        tot = sum(wt.get(f.z, 0.0) for f in absent)
+        names = ", ".join(f"{symbol(f.z)} ({100 * wt.get(f.z, 0.0):.2g} wt%)" for f in absent)
+        out.append(Flag("warning" if tot >= ABSENT_WARN_WT else "info", where,
+                        f"EDAX quant lists element(s) with no peak in the spectrum: {names}"))
+    return out
+
+
+_LIST_CACHE: dict[str, list[Flag]] = {}
+_LIST_LOCK = __import__("threading").Lock()
+
+
+def edax_list_flags(an) -> list[Flag]:
+    """`list_flags` of an analysis's EDAX quant against its own sum spectrum, cached per analysis (one refined fit,
+    about 0.3 s): run it in the background in the GUI. No quant or no spectrum: no flag."""
+    sp, q = an.spectrum, an.quant
+    if sp is None or q is None or not q.z.size:
+        return []
+    key = sp.source
+    with _LIST_LOCK:
+        hit = _LIST_CACHE.get(key)
+    if hit is None:
+        try:
+            hit = list_flags(sp, q, an.h5path)
+        except Exception as exc:  # a fit that cannot run is a note, never a crash of the checks
+            log.warning("EDAX list check failed for %s: %s", an.h5path, exc)
+            hit = [Flag("info", an.h5path, f"EDAX element list not checked: {exc}")]
+        with _LIST_LOCK:
+            _LIST_CACHE[key] = hit
+    return list(hit)
+
+
+# ------------------------------------------------------------------------------------------------ calibration
+@dataclass
+class Sensitivity:
+    z: int
+    family: str
+    a: float  # relative sensitivity: net counts per unit weight fraction, in the scale of the fit
+    log_sd: float  # spread of log(s) about the fit, nan if one calibration analysis only
+    n: int  # number of calibration analyses
+    loo_rel_err: float  # median |wt_pred / wt_EDAX - 1| in leave-one-out, nan if not computable
+
+    @property
+    def name(self) -> str:
+        return f"{symbol(self.z)} {self.family}"
+
+
+@dataclass
+class Calibration:
+    kv: float
+    sens: dict[tuple[int, str], Sensitivity]
+    used: list[str]  # analyses used (labels)
+    left_out: list[tuple[str, str]]  # (label, reason)
+    method: str = ""
+
+    def of(self, z: int) -> Sensitivity | None:
+        return next((s for (zz, _), s in self.sens.items() if zz == z), None)
+
+    def record(self) -> dict:
+        return {"beam_kv": self.kv, "method": self.method, "analyses_used": self.used,
+                "analyses_left_out": [f"{a}: {r}" for a, r in self.left_out],
+                "sensitivities": {s.name: {"a": s.a, "log_sd": s.log_sd, "n": s.n,
+                                           "leave_one_out_median_rel_err": s.loo_rel_err}
+                                  for s in self.sens.values()}}
+
+
+@dataclass
+class _CalPoint:
+    label: str
+    nets: dict  # (z, fam) -> net
+    wts: dict  # (z, fam) -> wt
+
+
+def _solve(points: list[_CalPoint]) -> tuple[dict, dict, dict]:
+    """log s_ic = log a_i + log b_c, least squares with sum(log b) = 0. Returns (a, log_sd, n)."""
+    keys = sorted({k for p in points for k in p.nets})
+    rows, rhs = [], []
+    for c, p in enumerate(points):
+        for k in p.nets:
+            r = np.zeros(len(keys) + len(points))
+            r[keys.index(k)] = 1
+            r[len(keys) + c] = 1
+            rows.append(r)
+            rhs.append(np.log(p.nets[k] / p.wts[k]))
+    if not rows:
+        return {}, {}, {}
+    gauge = np.zeros(len(keys) + len(points))
+    gauge[len(keys):] = 1
+    a_mat = np.vstack(rows + [gauge])
+    b = np.array(rhs + [0.0])
+    sol, *_ = np.linalg.lstsq(a_mat, b, rcond=None)
+    res = a_mat[:-1] @ sol - b[:-1]
+    out_a, out_sd, out_n = {}, {}, {}
+    i = 0
+    for c, p in enumerate(points):
+        for k in p.nets:
+            out_sd.setdefault(k, []).append(res[i])
+            i += 1
+    for j, k in enumerate(keys):
+        r = np.array(out_sd[k])
+        out_a[k] = float(np.exp(sol[j]))
+        out_n[k] = len(r)
+        # residual spread with the degrees of freedom of one fitted parameter per element
+        out_sd[k] = float(np.sqrt(np.sum(r ** 2) / (len(r) - 1))) if len(r) > 1 else float("nan")
+    return out_a, out_sd, out_n
+
+
+def calibrate(analyses, kv: float) -> Calibration:
+    """Sensitivities from every EDAX quantification at this beam energy (analyses: iterable of Analysis)."""
+    points: list[_CalPoint] = []
+    left: list[tuple[str, str]] = []
+    for an in analyses:
+        sp, q = an.spectrum, an.quant
+        if sp is None or q is None or not q.z.size or abs((sp.hv_kv or 0) - kv) > KV_TOLERANCE:
+            continue
+        label = an.label
+        try:
+            up, absent, fit = list_check(sp, q)
+        except Exception as exc:  # a broken spectrum must not stop the calibration; it is reported
+            left.append((label, f"fit failed: {exc}"))
+            continue
+        if up:
+            left.append((label, "EDAX list misses a peak: " + "; ".join(p.text() for p in up)))
+            continue
+        bad = {(f.z, f.family) for f in absent}
+        nets, wts = {}, {}
+        for f, wt in zip(fit.families, q.wt_frac):
+            k = (f.z, f.family)
+            if k in bad or not np.isfinite(f.net) or f.net <= 0 or wt < MIN_CAL_WT \
+                    or f.significance < MIN_CAL_SIGNIFICANCE:
+                continue
+            nets[k], wts[k] = f.net, float(wt)
+        if len(nets) >= 2:
+            points.append(_CalPoint(label, nets, wts))
+        else:
+            left.append((label, "fewer than two usable elements"))
+    a, sd, n = _solve(points)
+    # leave one out: predict each analysis from the others, compare with EDAX (renormalized over shared elements)
+    errs: dict = {}
+    if len(points) >= 3:
+        for c in range(len(points)):
+            rest = points[:c] + points[c + 1:]
+            ar, _, _ = _solve(rest)
+            p = points[c]
+            ks = [k for k in p.nets if k in ar]
+            if len(ks) < 2:
+                continue
+            raw = np.array([p.nets[k] / ar[k] for k in ks])
+            ref = np.array([p.wts[k] for k in ks])
+            pred, ref = raw / raw.sum(), ref / ref.sum()
+            for k, pr, rf in zip(ks, pred, ref):
+                errs.setdefault(k, []).append(abs(pr / rf - 1))
+    sens = {k: Sensitivity(k[0], k[1], a[k], sd[k], n[k],
+                           float(np.median(errs[k])) if k in errs else float("nan")) for k in a}
+    method = (f"ratio quantification; sensitivities = EDAX weight fractions of {len(points)} analyses at "
+              f"{kv:g} kV in this file (log s = log a + log b, least squares); net counts by {fitnet.METHOD}; "
+              f"calibration uses wt >= {MIN_CAL_WT}, net/sigma >= {MIN_CAL_SIGNIFICANCE}")
+    log.info("composition calibration at %g kV: %d analyses used, %d left out, %d element families",
+             kv, len(points), len(left), len(sens))
+    return Calibration(kv, sens, [p.label for p in points], left, method)
+
+
+# ------------------------------------------------------------------------------------------------ composition
+# An element whose fitted net counts are below this many standard deviations is reported "not detected" and given
+# 0 in the normalization (a detection convention, not a physical constant).
+DETECT_SIGMA = 3.0
+# Below this many counts in the whole spectrum the composition is dominated by counting noise: amber note.
+FEW_COUNTS = 1e4
+
+
+@dataclass
+class ElementResult:
+    z: int
+    family: str | None
+    net: float  # fitted net counts (nan: not fitted)
+    sigma: float
+    sens: Sensitivity | None
+    wt_frac: float | None  # normalized; None: not quantified; 0.0 with detected=False: below detection
+    rel_unc: float | None  # relative 1 sigma of wt_frac (counting + calibration spread)
+    detected: bool
+    note: str = ""  # why not quantified / not detected
+
+    @property
+    def symbol(self) -> str:
+        return symbol(self.z)
+
+
+@dataclass
+class Composition:
+    """wt fractions of the chosen elements in one spectrum; `quant` (detected elements only) goes to
+    `core.quant.quant_table` for at%, oxide wt% and oxide mol%."""
+    label: str
+    source: str
+    total_counts: float
+    elements: list[ElementResult]
+    quant: QuantResult | None  # detected, quantified elements; wt_frac normalized; None if none
+    unexplained: list[UnexplainedPeak]
+    flags: list[Flag] = field(default_factory=list)
+    record: dict = field(default_factory=dict)
+
+
+def compose(spec: Spectrum, zs, cal: Calibration) -> Composition:
+    """Composition of a spectrum over the elements zs, with the sensitivities of `cal` (same beam energy)."""
+    beam = spec.hv_kv if spec.hv_kv and spec.hv_kv > 0 else float(spec.energy_kev[-1])
+    zs = sorted({int(z) for z in zs})
+    fams, results = [], {}
+    for z in zs:
+        s = cal.of(z)
+        fam = s.family if s is not None else fitnet.default_family(z, beam)
+        if fam is None:
+            results[z] = ElementResult(z, None, float("nan"), float("nan"), None, None, None, False,
+                                       f"no line excited at {beam:g} kV")
+            continue
+        fams.append((z, fam))
+    fit = fitnet.fit(spec, fams)
+    where = spec.label
+    flags: list[Flag] = []
+    total = float(np.sum(spec.counts))
+    for f in fit.families:
+        s = cal.sens.get((f.z, f.family))
+        detected = bool(np.isfinite(f.net) and np.isfinite(f.sigma) and f.net >= DETECT_SIGMA * f.sigma)
+        if not np.isfinite(f.net):
+            note = f"{f.family} lines outside the fitted range"
+        elif s is None:
+            note = (f"no EDAX quantification with {symbol(f.z)} {f.family} at {cal.kv:g} kV in this file to "
+                    f"calibrate on")
+        elif not detected:
+            note = f"not detected: net {f.net:.0f} ± {f.sigma:.0f} counts (< {DETECT_SIGMA:g} sigma)"
+        else:
+            note = ""
+        results[f.z] = ElementResult(f.z, f.family, f.net, f.sigma, s, None, None, detected, note)
+    use = [r for r in results.values() if r.sens is not None and r.detected]
+    q = None
+    if use:
+        raw = np.array([r.net / r.sens.a for r in use])
+        wt = raw / raw.sum()
+        for r, w in zip(use, wt):
+            r_cal = r.sens.log_sd if np.isfinite(r.sens.log_sd) else 0.0
+            r.wt_frac, r.rel_unc = float(w), float(np.hypot(r.sigma / r.net, r_cal))
+        for r in results.values():
+            if r.sens is not None and not r.detected and np.isfinite(r.net):
+                r.wt_frac = 0.0
+        live = spec.live_time_s if spec.live_time_s > 0 else float("nan")
+        q = QuantResult(z=np.array([r.z for r in use]), shell=[r.family for r in use],
+                        net_cps=np.array([r.net / live for r in use]),
+                        net_rel_err=np.array([r.sigma / r.net for r in use]),
+                        wt_frac=wt, wt_rel_unc=np.array([r.rel_unc for r in use]), bg_windows_kev=[], raw={},
+                        source=spec.source, processing=[])
+    if total < FEW_COUNTS:
+        flags.append(Flag("warning", where, f"{int(total):,} counts in this spectrum: the composition is dominated "
+                                            f"by counting noise (see ±)"))
+    nq = [r for r in results.values() if r.sens is None]
+    for r in nq:
+        flags.append(Flag("warning", where, f"{r.symbol} not quantified: {r.note}"))
+    nd = [r.symbol for r in results.values() if r.sens is not None and not r.detected]
+    if nd:
+        flags.append(Flag("info", where, f"not detected (peak below {DETECT_SIGMA:g} sigma): {', '.join(nd)}; "
+                                         f"counted as 0"))
+    up = unexplained_peaks(spec, zs, fit)
+    for p in up:
+        flags.append(Flag("warning", where, f"{p.text()}"))
+    rec = {"method": cal.method, "fit": fit.record(), "calibration": cal.record(),
+           "elements": [symbol(z) for z in zs], "detection": f"net >= {DETECT_SIGMA:g} sigma"}
+    return Composition(spec.label, spec.source, total, [results[z] for z in zs if z in results], q, up, flags, rec)

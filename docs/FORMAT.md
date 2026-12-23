@@ -134,6 +134,11 @@ String fields:
 - `NetIntensities`: net peak intensity in **counts per live second** **H (strong)**: a crude ±12-channel window net / LiveTime gives 0.94–1.21× the stored value for the three strongest peaks; if they were raw counts the stored `IntensityErrors` would be ≥ 1/√N, about 8× larger than they are.
 - `IntensityErrors`: **relative** 1σ error of the net intensity (fraction). **H (strong)**: within ~15 % of √gross / net computed from the raw counts.
 - `WeightFractions`: wt fraction; Σ = 1 (normalized) **V**.
+- No k-ratios or ZAF factors are stored (every dataset, field and attribute name of a 112-analysis file searched):
+  per element there are only `NetIntensities` and `WeightFractions`. **V**. `SPCXML.HasEZafWeightFractions` is 1
+  where a quantification exists (0 elsewhere), `StandardType` 0 and `SPC.OxideFactors` all 0 in that file **V**;
+  reading them as "eZAF standardless result, no oxide factors" is **H**. A composition of another region therefore
+  needs sensitivities derived from the stored pairs (`core/composition.py`).
 - `Uncertainities` (sic): **relative** error of the weight fraction (fraction, i.e. EDAX "Error %"/100). **H**: as absolute errors the major elements would carry absurdly small errors; the values grow as intensity falls.
 - `StartEnergy`/`EndEnergy` (64, n = `NumberOfBackGroundRegions`): background windows in keV, 0.28 keV wide. **V** values; role **H**.
 - `ICCShelfFactor`, `ICCTailFactor`, `ICCShiftFactor`, `EscapeCorrectionEnabled`, `ICCCorrectionEnabled`, `ShiftCorrectionEnabled`, `CarbonCoatThickness` (0), `GeometryWorkingDistance` (10.0 mm): settings, recorded raw.

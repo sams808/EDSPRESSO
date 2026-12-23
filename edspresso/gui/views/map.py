@@ -134,9 +134,14 @@ class MapView(DocumentView):
         self.profile_panel.stacked = False
         self.profile_panel.hovered.connect(self._profile_hover)
         self.profile_panel.context_requested.connect(self._profile_menu)
+        from ..composition_panel import CompositionPanel
+        self.composition = CompositionPanel(workspace, f"map:{analysis.h5path}")
         self.bottom = QTabWidget()
         self.bottom.addTab(spec_box, "Spectrum")
         self.bottom.addTab(self.profile_panel, "Profile")
+        self.bottom.addTab(self.composition, "Composition")
+        self.bottom.setTabToolTip(2, "Composition of the selection (wt %, at %, oxide wt %, oxide mol %), calibrated on "
+                                     "EDAX's quantifications in this file")
         split = QSplitter(Qt.Orientation.Vertical)
         split.addWidget(self.canvas)
         split.addWidget(self.bottom)
@@ -581,7 +586,8 @@ class MapView(DocumentView):
     # ================================================================== selections -> spectrum
     def select_box(self, r0: int, r1: int, c0: int, c1: int, wait: bool = False):
         self.canvas.set_selection(("box", c0 * self.px, r0 * self.py, c1 * self.px, r1 * self.py))
-        self.bottom.setCurrentIndex(0)
+        if self.bottom.currentWidget() is not self.composition:
+            self.bottom.setCurrentIndex(0)
         an = self.an
 
         def work(progress, cancelled):
@@ -591,7 +597,8 @@ class MapView(DocumentView):
         self.touched.emit()
 
     def select_mask(self, mask: np.ndarray, what: str, wait: bool = False):
-        self.bottom.setCurrentIndex(0)
+        if self.bottom.currentWidget() is not self.composition:
+            self.bottom.setCurrentIndex(0)
         an, m = self.an, self.m
 
         def work(progress, cancelled):
@@ -612,6 +619,9 @@ class MapView(DocumentView):
         self.sel_spec = sp
         self.sel_what = sp.label.split(", ", 1)[-1]
         self._show_spectrum(keep_view=True)
+
+    def _update_composition(self):
+        self.composition.set_inputs([(self.sel_what, self.sel_spec, self.project)], self.ws.elements.zs)
 
     def whole_map(self):
         self.sel_spec = self.an.spectrum
@@ -660,6 +670,7 @@ class MapView(DocumentView):
         self.sel_label.setText(f"Spectrum: {self.sel_what}  ·  {int(sp.counts.sum()):,} counts  ·  {lt}")
         self.sel_label.setToolTip(sp.header.get("derived", "stored sum spectrum of the map (SPC)"))
         self.whole_button.setEnabled(sp is not whole)
+        self._update_composition()
         self.context_changed.emit()
 
     def _spec_hover(self, e: float):

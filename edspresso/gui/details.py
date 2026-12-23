@@ -59,6 +59,7 @@ class QtLogHandler(logging.Handler):
 class DetailsPanel(QTabWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
+        self.jobs = None  # the window's job runner (set by the main window): slow checks run there
         self.project: Project | None = None
         self.nodes: list = []
         self.table = QTableWidget(0, 6)
@@ -151,16 +152,45 @@ class DetailsPanel(QTabWidget):
         self.raw_tree.resizeColumnToContents(0)
 
     def _flags(self, project, node):
-        self.flags.clear()
-        flags = []
+        flags, ans = [], []
         if isinstance(node, Field):
             flags = check_field(node) + [fl for a in node.analyses for fl in check_analysis(a)]
+            ans = list(node.analyses)
         elif isinstance(node, Analysis):
             flags = check_analysis(node)
+            ans = [node]
         elif isinstance(node, (Project, Specimen)) and project is not None:
             for _, f in project.iter_fields():
                 if isinstance(node, Project) or f in node.fields:
                     flags += check_field(f) + [fl for a in f.analyses for fl in check_analysis(a)]
+                    ans += list(f.analyses)
+        self._show_flags(node, flags)
+        # is EDAX's element list complete and real? one peak fit per quantified analysis (cached): in the background
+        ans = [a for a in ans if a.quant is not None and a.spectrum is not None]
+        if ans:
+            from ..core.composition import edax_list_flags
+            if self.jobs is None:
+                self._show_flags(node, flags + [fl for a in ans for fl in edax_list_flags(a)])
+                return
+            self._checking = node
+
+            def work(progress, cancelled):
+                out = []
+                for i, a in enumerate(ans):
+                    if cancelled():
+                        break
+                    out += edax_list_flags(a)
+                    progress((i + 1) / len(ans))
+                return out
+
+            def done(extra, node=node, flags=flags):
+                if getattr(self, "_checking", None) is node:
+                    self._show_flags(node, flags + extra)
+
+            self.jobs.submit("details-checks", "Checking the EDAX element lists", work, done)
+
+    def _show_flags(self, node, flags):
+        self.flags.clear()
         word = {"error": "impossible", "warning": "check", "info": "note"}
         order = {"error": 0, "warning": 1}
         for fl in sorted(flags, key=lambda fl: order.get(fl.level, 2)):

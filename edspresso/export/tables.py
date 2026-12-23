@@ -40,6 +40,7 @@ def _long_rows(tables: list[QuantTable]) -> list[dict]:
                 "at_pct": 100 * r.at_frac,
                 "oxide": r.oxide or "", "oxide_wt_pct_norm": "" if r.oxide_wt_frac is None else 100 * r.oxide_wt_frac,
                 "oxide_wt_pct_unnorm": "" if r.oxide_wt_frac_unnorm is None else 100 * r.oxide_wt_frac_unnorm,
+                "oxide_mol_pct": "" if r.oxide_mol_frac is None else 100 * r.oxide_mol_frac,
                 "net_cps": r.net_cps, "net_rel_err": r.net_rel_err, "source": t.source,
             })
     return out
@@ -92,6 +93,8 @@ def write_quant_xlsx(tables: list[QuantTable], path: Path) -> Path:
     _wide(wb.create_sheet("at%"), tables, lambda r: r.symbol, lambda c: f"{c} (at%)", lambda r: 100 * r.at_frac)
     _wide(wb.create_sheet("oxide wt%"), tables, lambda r: r.oxide, lambda c: f"{c} (wt%)",
           lambda r: None if r.oxide_wt_frac is None else 100 * r.oxide_wt_frac)
+    _wide(wb.create_sheet("oxide mol%"), tables, lambda r: r.oxide, lambda c: f"{c} (mol%)",
+          lambda r: None if r.oxide_mol_frac is None else 100 * r.oxide_mol_frac)
     long = wb.create_sheet("long")
     rows = _long_rows(tables)
     long.append(list(rows[0].keys()))
@@ -109,3 +112,50 @@ def write_quant_xlsx(tables: list[QuantTable], path: Path) -> Path:
     wb.save(path)
     log.info("wrote %s (%d analyses)", path, len(tables))
     return path
+
+
+def composition_rows(results) -> list[dict]:
+    """Long rows of `core.composition.Composition` results: one row per spectrum and element, every basis."""
+    from ..core.quant import quant_table
+    out = []
+    for label, comp in results:
+        qt = {r.z: r for r in quant_table(comp.quant, label).rows} if comp.quant is not None else {}
+        for e in comp.elements:
+            r = qt.get(e.z)
+            s = e.sens
+            out.append({
+                "spectrum": label, "element": e.symbol, "Z": e.z, "line_family": e.family or "",
+                "net_counts": e.net, "net_sigma": e.sigma, "detected": e.detected,
+                "wt_pct": "" if e.wt_frac is None else 100 * e.wt_frac,
+                "wt_pct_sigma": "" if e.wt_frac is None or e.rel_unc is None else 100 * e.wt_frac * e.rel_unc,
+                "at_pct": "" if r is None else 100 * r.at_frac,
+                "oxide": "" if r is None or r.oxide is None else r.oxide,
+                "oxide_wt_pct": "" if r is None or r.oxide_wt_frac is None else 100 * r.oxide_wt_frac,
+                "oxide_mol_pct": "" if r is None or r.oxide_mol_frac is None else 100 * r.oxide_mol_frac,
+                "calibration_analyses": "" if s is None else s.n,
+                "calibration_log_sd": "" if s is None else s.log_sd,
+                "leave_one_out_median_rel_err": "" if s is None else s.loo_rel_err,
+                "note": e.note, "total_counts": comp.total_counts, "source": comp.source,
+            })
+    return out
+
+
+def write_composition(results, path: Path) -> list[Path]:
+    """CSV (one row per spectrum and element, all bases) + JSON sidecar (method, calibration, fit, flags)."""
+    import json
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    rows = composition_rows(results)
+    with path.open("w", newline="", encoding="utf-8") as fh:
+        fh.write(f"# {provenance()}\n# composition calibrated on EDAX quantifications of the same file; "
+                 f"see the .json sidecar for the method, the calibration and every flag\n")
+        w = csv.DictWriter(fh, fieldnames=list(rows[0].keys()))
+        w.writeheader()
+        w.writerows(rows)
+    side = path.with_suffix(".json")
+    side.write_text(json.dumps({"provenance": provenance(), "spectra": [
+        {"spectrum": label, "source": comp.source, "record": comp.record,
+         "flags": [f.to_dict() for f in comp.flags]} for label, comp in results]},
+        indent=1, default=lambda o: o.tolist() if hasattr(o, "tolist") else str(o)), encoding="utf-8")
+    log.info("wrote %s (%d rows) and %s", path, len(rows), side.name)
+    return [path, side]

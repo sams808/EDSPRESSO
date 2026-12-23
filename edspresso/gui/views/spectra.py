@@ -1,8 +1,9 @@
 """Spectra view: overlay and compare any number of spectra (analyses, map regions, line points).
 
-Top: the interactive plot (plotkit.SpectrumPlot). Bottom: two small tables, Series (show/hide, rename, remove,
-counts, live time) and Net intensities (net counts per second of the marked elements' main lines in every spectrum,
-core.spectrum.integrate_roi with automatic background windows, Poisson 1 sigma). Nothing modifies a spectrum: the
+Top: the interactive plot (plotkit.SpectrumPlot). Bottom: three tabs, Series (show/hide, rename, remove,
+counts, live time), Net intensities (net counts per second of the marked elements' main lines in every spectrum,
+core.spectrum.integrate_roi with automatic background windows, Poisson 1 sigma) and Composition
+(gui.composition_panel). Nothing modifies a spectrum: the
 normalization is a display choice, recorded in every export.
 """
 
@@ -232,9 +233,14 @@ class SpectraView(DocumentView):
         self.net.setToolTip("Net counts per second (± 1 sigma, Poisson) of each marked element's main line: ROI = line "
                             "± 1 FWHM, background from line-free side windows (integrate_roi). Right-click to copy")
         enable_copy_menu(self.net)
+        from ..composition_panel import CompositionPanel
+        self.composition = CompositionPanel(workspace, f"spectra:{key}")
         self.tables = QTabWidget()
         self.tables.addTab(self.series, "Series")
         self.tables.addTab(self.net, "Net intensities")
+        self.tables.addTab(self.composition, "Composition")
+        self.tables.setTabToolTip(2, "Composition of every shown spectrum side by side (wt %, at %, oxide wt %, "
+                                     "oxide mol %), calibrated on EDAX's quantifications in each file")
         split = QSplitter(Qt.Orientation.Vertical)
         split.setChildrenCollapsible(True)
         split.addWidget(self.plot)
@@ -382,6 +388,7 @@ class SpectraView(DocumentView):
 
     # ------------------------------------------------------------------ tables
     def _fill_series(self):
+        self._update_composition()  # shown spectra, names: the Composition tab follows them
         t = self.series
         t.blockSignals(True)
         t.setRowCount(len(self.entries))
@@ -483,7 +490,13 @@ class SpectraView(DocumentView):
             out.append((e, cells))
         return out
 
+    def _update_composition(self):
+        from ..composition_panel import project_of
+        items = [(e.label, e.spectrum, project_of(self.ws, e.spectrum)) for e in self.entries if e.visible]
+        self.composition.set_inputs(items, self.ws.elements.zs)
+
     def _fill_net(self):
+        self._update_composition()
         zs = self.ws.elements.zs
         t = self.net
         t.clear()

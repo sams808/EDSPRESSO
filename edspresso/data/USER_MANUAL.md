@@ -114,7 +114,36 @@ restores the stored one; **Default colour** the automatic one). The name is used
 in data exports. The **Net intensities**
 tab gives, for every marked element, the net counts per second of its main line in every spectrum. The window is the
 line ± 1 FWHM, the background is taken from line-free windows on both sides, and the uncertainty is the Poisson 1 σ.
-A "!" or "✗" in a cell means a check fired (hover the cell to read it).
+A "!" or "✗" in a cell means a check fired (hover the cell to read it). The **Composition** tab gives the
+composition of every shown spectrum side by side (next section).
+
+### Composition of a region
+
+The **Composition** tab (map view, and Compare/spectra tabs) is a table of the composition of the marked elements.
+
+- **Basis ▾**: wt % or at % of the elements, oxide wt % or oxide mol % (each cation written as its oxide with the
+  valences of Tools > Oxide valences…, O by stoichiometry). Changing the basis recomputes nothing.
+- **Leave out C (coating)**: carbon from the conductive coat is left out of the normalization (on by default).
+- **Copy** pastes into Excel; **Export…** writes every basis as CSV with a JSON record of the method and the
+  calibration.
+
+How it is computed. The net counts of each element are fitted on the selection's own spectrum (top-hat filtered
+least squares, Schamber 1977: Gaussian line references at xraylib energies, widths from the detector
+resolution, a small energy and width correction refined per spectrum). The file does not store APEX's k-ratios
+or ZAF factors, so the counts are turned into weight fractions with sensitivities learned from the file itself:
+every EDAX quantification at the same beam energy gives net counts and EDAX weight fractions, and one factor per
+element is fitted to all of them. The result therefore follows EDAX's standardless quantification; it is not an
+independent ZAF correction.
+
+- The note under the table lists, per element, how many analyses calibrated it and the leave-one-out error (each
+  analysis predicted from the others). That error is the realistic accuracy of a region's composition.
+- An element with no calibration (never quantified by EDAX at that beam energy, or never above the noise) is
+  shown as "—" and left out of the totals; the note says why. **n.d.** = not detected (net counts below 3 σ).
+- ± is 1 σ: counting statistics of the fitted peak combined with the calibration spread.
+- A single pixel holds few counts: its composition is noisy. Sum pixels (Box, Lasso) for numbers worth quoting.
+- Light elements (B, C, N, O, F) carry the largest errors; B is often not measurable at all.
+- A peak in the selection that no marked element explains is reported in the note with candidate elements
+  (**Mark X** adds one).
 
 ## 6. Identifying elements
 
@@ -184,6 +213,9 @@ The spectrum of the selection appears under the maps, with the whole-map spectru
 grey. **Whole map** (Esc) returns to the stored sum spectrum. **→ Compare** sends the selection's spectrum to the
 Compare tab. Live times of summed pixels are nominal (from the dwell time), as APEX stores them. Right-click the spectrum's curve
 to rename it or change its colour for this view.
+
+The **Composition** tab under the maps gives the composition of the current selection (a pixel, a box, a lasso
+region, the brightest pixels of a map, or the whole map). See section 5, Composition of a region.
 
 ### Profile tab
 
@@ -302,8 +334,9 @@ The map profile figure has the same choices, plus which map is drawn beside the 
 - **File > Export project > Everything…** (Ctrl+Shift+E): metadata, every spectrum (CSV + MSA), quant tables and
   images of the whole file, in one folder.
 - **File > Export project > Metadata…**: a summary CSV and one JSON file per analysis.
-- **Details panel > Quant**: the EDAX quant table (wt %, at %, oxides with the valences of Tools > Oxide valences…)
-  to Excel and CSV.
+- **Details panel > Quant**: the EDAX quant table (wt %, at %, oxide wt % and oxide mol % with the valences of
+  Tools > Oxide valences…) to Excel and CSV.
+- **Composition tab > Export…**: the composition of a region or of several spectra in every basis (CSV + JSON).
 - **Tools > Methods text…**: a methods paragraph written from the file's values only. Values that are not in the file
   are left as bracketed blanks for you to fill in.
 
@@ -313,6 +346,14 @@ Checks are calm. Red ("✗") is kept for what is physically impossible: weight f
 counts, a peak outside the acquired range. Amber ("!") marks something to check, such as two lines closer than the
 detector resolution, a saturated image or a phase overlay that disagrees with its list. A value that was not
 recorded raises nothing: it is shown as "not recorded".
+
+Every EDAX quantification is also checked against its own spectrum (Details panel, in the background):
+
+- **peak not explained by the listed elements**: a peak above 0.6 keV that none of the quantified elements (nor
+  their escape or sum peaks) accounts for, with the elements whose lines sit there. An element missing from the
+  EDAX list makes every weight fraction of that analysis wrong.
+- **listed, no peak**: quantified elements whose lines show no counts above the noise, in one line; amber only
+  when they hold at least 1 wt % of EDAX's result.
 
 ## 12. Appearance and settings
 

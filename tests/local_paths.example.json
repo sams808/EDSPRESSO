@@ -51,5 +51,15 @@
     ],
     "methods_not_in_file": 0,
     "metadata_files": 0
+  },
+  "composition_check": {
+    "_note": "a file with several EDAX quantifications at one beam energy, one of whose element lists misses an element (tests/test_composition.py)",
+    "file": "C:/path/to/a project with maps.edaxh5",
+    "field": "field whose EDAX quant misses an element",
+    "missing": "symbol of the missing element",
+    "absent": [
+      "symbols EDAX lists with no peak"
+    ],
+    "loo_max": 0.15
   }
 }

@@ -126,6 +126,7 @@ class MainWindow(QMainWindow):
         el_scroll.setMinimumWidth(self.elements_panel.minimumSizeHint().width() + 20)
         self.el_dock = self._dock("Elements", "elements_dock", el_scroll, Qt.DockWidgetArea.RightDockWidgetArea)
         self.details = DetailsPanel()
+        self.details.jobs = self.jobs
         self.details.quant.export_requested.connect(self._export_quant)
         self.details.quant.valences_requested.connect(self._edit_valences)
         self.det_dock = self._dock("Details", "details_dock", self.details, Qt.DockWidgetArea.BottomDockWidgetArea)

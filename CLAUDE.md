@@ -96,6 +96,12 @@ Venv in `.venv` (Python 3.11, editable install `pip install -e ".[test]"`):
   exports are matplotlib through `export_dialog.py` (live preview = the file). Long cube passes run in
   `jobs.py` (plain threads + a GUI-thread queue; no Qt object crosses threads). Map tools in `core/maptools.py`,
   peak identification in `core/identify.py`, map figures in `plot/layers.py`.
+- Composition of any spectrum (pixel, box, lasso, Compare tab): `core/fitnet.py` (filtered least-squares net counts,
+  per-spectrum energy/width refinement) + `core/composition.py` (per-element sensitivities fitted to the file's own
+  EDAX net/wt pairs at one kV, leave-one-out errors; EDAX-list checks `edax_list_flags`, cached per spectrum source)
+  + `gui/composition_panel.py` (tab in map and spectra views; calibration cached per project and kV). Tests:
+  `tests/test_composition.py` (synthetic spectra written independently of fitnet; real-file check from
+  `local_paths.json: composition_check`).
 - `edspresso/batch.py`: operations shared by CLI and GUI (spectra/quant/ROI exports, series ROIs)
 - `edspresso/data/`: package defaults (`edspresso.mplstyle`, `oxide_valences.json`); user overrides of the same
   name in the config folder (`%APPDATA%\edspresso`, `~/Library/Application Support/edspresso` on macOS,

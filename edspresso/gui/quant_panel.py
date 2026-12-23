@@ -1,4 +1,4 @@
-"""Quant tab: EDAX results as wt%, at% and oxide wt%, with sum checks, for the selected analyses."""
+"""Quant tab: EDAX results as wt%, at%, oxide wt% and oxide mol%, with sum checks, for the selected analyses."""
 
 from __future__ import annotations
 
@@ -10,11 +10,13 @@ from ..core.quant import QuantTable
 from . import theme
 from .widgets import enable_copy_menu, wrapping_label
 
-COLS = ["Analysis", "Element", "Shell", "wt%", "± wt% (1σ)", "at%", "Oxide", "Oxide wt%", "Net cps", "Net rel. err"]
+COLS = ["Analysis", "Element", "Shell", "wt%", "± wt% (1σ)", "at%", "Oxide", "Oxide wt%", "Oxide mol%", "Net cps",
+        "Net rel. err"]
 TIPS = ["Analysis (field / analysis name)", "Element quantified by EDAX", "Line family used (K, L, M)",
         "Weight percent (EDAX result, normalized)", "1σ from EDAX's relative weight uncertainty",
         "Atomic percent, from wt% and xraylib atomic weights", "Oxide formula from the valence table (an assumption)",
-        "Oxide weight percent (normalized)", "Net count rate of the peak (EDAX)", "Relative error of the net counts (EDAX)"]
+        "Oxide weight percent (normalized)", "Oxide mole percent: moles of each oxide formula unit, normalized",
+        "Net count rate of the peak (EDAX)", "Relative error of the net counts (EDAX)"]
 
 
 class QuantPanel(QWidget):
@@ -56,6 +58,7 @@ class QuantPanel(QWidget):
             vals = [t.label, r.symbol, r.shell, f"{100 * r.wt_frac:.2f}", f"{100 * r.wt_frac * r.wt_rel_unc:.2f}",
                     f"{100 * r.at_frac:.2f}", r.oxide or "—",
                     "" if r.oxide_wt_frac is None else f"{100 * r.oxide_wt_frac:.2f}",
+                    "" if r.oxide_mol_frac is None else f"{100 * r.oxide_mol_frac:.2f}",
                     f"{r.net_cps:.1f}", f"{r.net_rel_err:.4f}"]
             for c, v in enumerate(vals):
                 self.table.setItem(i, c, QTableWidgetItem(v))

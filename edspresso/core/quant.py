@@ -1,4 +1,4 @@
-"""EDAX quant table -> wt%, at%, oxide wt%, with sum checks.
+"""Quant table (EDAX's, or one computed by core.composition) -> wt%, at%, oxide wt%, oxide mol%, with sum checks.
 
 Atomic weights: xraylib (lines.SOURCE). Oxide formulas: from a valence table that is an explicit
 user assumption (edspresso/data/oxide_valences.json, overridable). EDAX's relative uncertainties apply
@@ -47,6 +47,7 @@ class QuantRow:
     oxide: str | None = None
     oxide_wt_frac: float | None = None  # normalized to the oxide total
     oxide_wt_frac_unnorm: float | None = None  # element wt fraction expressed as oxide, not normalized
+    oxide_mol_frac: float | None = None  # moles of the oxide formula unit / moles of all oxides (normalized)
 
 
 @dataclass
@@ -106,6 +107,16 @@ def quant_table(q: QuantResult, label: str, valences: dict[str, int | None] | No
     for r in rows:
         if r.z in ox_unnorm and ox_sum:
             r.oxide_wt_frac = ox_unnorm[r.z] / ox_sum
+    # oxide mol%: moles of each oxide formula unit (e.g. Na2O, SiO2) = oxide mass / its molar mass
+    ox_mol = {}
+    for r in rows:
+        if r.z in ox_unnorm:
+            _, x, y = oxide_formula(r.symbol, int(valences[r.symbol]))
+            ox_mol[r.z] = ox_unnorm[r.z] / (x * aw[r.z] + y * a_o)
+    mol_sum = sum(ox_mol.values())
+    for r in rows:
+        if r.z in ox_mol and mol_sum > 0:
+            r.oxide_mol_frac = ox_mol[r.z] / mol_sum
     o_meas = next((r.wt_frac for r in rows if r.z == Z_O), None)
     if any(r.wt_frac < 0 for r in rows):
         flags.append(Flag("error", label, "negative weight fraction"))

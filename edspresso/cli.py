@@ -10,6 +10,7 @@ from pathlib import Path
 
 from . import APP_NAME, __version__, batch
 from .core.checks import check_analysis, check_field
+from .core.composition import edax_list_flags
 from .core.metadata import methods_text
 from .export.metadata import export_metadata
 from .export.paths import default_output_dir
@@ -55,7 +56,7 @@ def cmd_info(args) -> int:
                                  f"  {sp.n_channels} ch x "
                                  f"{sp.ev_per_channel:g} eV  [{' '.join(sp.elements)}]")
                     print(line)
-                    for fl in check_field(f) + check_analysis(a):
+                    for fl in check_field(f) + check_analysis(a) + edax_list_flags(a):
                         if fl.level != "info" or args.verbose:
                             print(f"      {fl.level.upper()}: {fl.message}")
             if p.extras or p.root_extras:
