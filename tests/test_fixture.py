@@ -79,6 +79,18 @@ def test_cli_info(capsys):
     assert "FieldA" in out and "LT 90.000 s" in out
 
 
+def test_cli_info_on_a_legacy_code_page_console():
+    # a Windows console or pipe in cp1252 cannot encode "Kα" (in the EDAX-list flags): escaped, never a crash
+    import subprocess
+    import sys
+    env = {**os.environ, "PYTHONIOENCODING": "cp1252", "PYTHONUTF8": "0"}
+    r = subprocess.run([sys.executable, "-m", "edspresso", "info", str(FIXTURE)], capture_output=True, env=env,
+                       timeout=300)
+    out = r.stdout.decode("cp1252")
+    assert r.returncode == 0, r.stderr.decode("cp1252", "replace")[-2000:]
+    assert "FieldA" in out
+
+
 def test_gui_smoke(synth):
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     pytest.importorskip("PySide6")

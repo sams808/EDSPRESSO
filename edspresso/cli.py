@@ -125,6 +125,9 @@ def main(argv: list[str] | None = None) -> int:
     for name in ("stdout", "stderr"):  # a windowed frozen app has no console: print() must not fail
         if getattr(sys, name) is None:
             setattr(sys, name, open(os.devnull, "w", encoding="utf-8"))
+        elif hasattr(getattr(sys, name), "reconfigure"):
+            # a console or pipe in a legacy code page (cp1252) cannot encode "Kα": escape such characters, never crash
+            getattr(sys, name).reconfigure(errors="backslashreplace")
     argv = list(sys.argv[1:] if argv is None else argv)
     if "--selftest" in argv:
         return _selftest(argv)
