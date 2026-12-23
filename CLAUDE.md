@@ -96,6 +96,8 @@ Venv in `.venv` (Python 3.11, editable install `pip install -e ".[test]"`):
   exports are matplotlib through `export_dialog.py` (live preview = the file). Long cube passes run in
   `jobs.py` (plain threads + a GUI-thread queue; no Qt object crosses threads). Map tools in `core/maptools.py`,
   peak identification in `core/identify.py`, map figures in `plot/layers.py`.
+- Peak areas on spectra (`core/spectrum.peak_areas` = the Net intensities windows; `plotkit.Area`, `set_areas`,
+  `add_areas_toggle`, settings key `spectrum/peak_areas`; export option `peak_areas`). Tests: `tests/test_peak_areas.py`.
 - Composition of any spectrum (pixel, box, lasso, Compare tab): `core/fitnet.py` (filtered least-squares net counts,
   per-spectrum energy/width refinement) + `core/composition.py` (per-element sensitivities fitted to the file's own
   EDAX net/wt pairs at one kV, leave-one-out errors; EDAX-list checks `edax_list_flags`, cached per spectrum source)

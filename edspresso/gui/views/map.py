@@ -666,6 +666,8 @@ class MapView(DocumentView):
         beam = self.beam_kev() or float(sp.energy_kev[-1])
         self.spec.set_curves(curves, x_max=min(beam, float(sp.energy_kev[-1])), keep_view=keep_view)
         self.spec.set_markers(element_markers(self.ws.elements, beam, 0.0, beam))
+        from ..plotkit import peak_area_items
+        self.spec.set_areas(peak_area_items("sel", sp, self.ws.elements.zs, self.ws.elements))
         lt = f"live time {sp.live_time_s:.4g} s{' (nominal)' if sp is not whole else ' (nominal, whole map)'}"
         self.sel_label.setText(f"Spectrum: {self.sel_what}  ·  {int(sp.counts.sum()):,} counts  ·  {lt}")
         self.sel_label.setToolTip(sp.header.get("derived", "stored sum spectrum of the map (SPC)"))
@@ -681,9 +683,10 @@ class MapView(DocumentView):
         i = int(round((e * 1000 - sp.offset_ev) / sp.ev_per_channel))
         cnt = f"counts {int(sp.counts[i])}" if 0 <= i < sp.n_channels else "outside the spectrum"
         near = xlines.nearest_lines(e, sp.hv_kv, fwhm_ev(sp, max(e, 0.1)) / 2000, limit=3)
+        areas = "".join(f"   |   {t}" for t in self.spec.areas_at(e)[:1])
         self.readout.emit(f"E {e:.3f} keV: {cnt}   |   " + (", ".join(f"{ln.name} {1000 * d:+.0f} eV" for ln, d in near)
                                                          or "no line within FWHM/2")
-                          + "   |   click: identify, Shift + drag: map this energy band")
+                          + areas + "   |   click: identify, Shift + drag: map this energy band")
 
     def _band_from_window(self, lo: float, hi: float):
         try:
@@ -928,8 +931,9 @@ class MapView(DocumentView):
         add_curve_actions(menu, self.spec, gpos, self)
         menu.addAction("Identify peak here", lambda: self.peak_clicked.emit(e))
         menu.addAction("View all", self.spec.view_all)
-        from ..plotkit import add_legend_toggle
+        from ..plotkit import add_areas_toggle, add_legend_toggle
         add_legend_toggle(menu, self.spec)
+        add_areas_toggle(menu, self.spec)
         menu.addAction("Whole-map spectrum", self.whole_map).setEnabled(self.sel_spec is not self.an.spectrum)
         menu.addAction("Spectrum → Compare", self.send_to_compare)
         a = menu.addAction("Log scale", lambda: self.spec.set_log(not self.spec.log_y))

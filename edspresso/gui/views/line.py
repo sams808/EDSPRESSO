@@ -294,6 +294,8 @@ class LineView(DocumentView):
         beam = self.beam_kev() or float(sp.energy_kev[-1])
         self.spec.set_curves(curves, x_max=min(beam, float(sp.energy_kev[-1])), keep_view=keep_view)
         self.spec.set_markers(element_markers(self.ws.elements, beam, 0.0, beam))
+        from ..plotkit import peak_area_items
+        self.spec.set_areas(peak_area_items("sel", sp, self.ws.elements.zs, self.ws.elements))
         self.sel_label.setText(f"Spectrum: {what}  ·  {int(sp.counts.sum()):,} counts  ·  live time "
                                f"{sp.live_time_s:.4g} s")
         self.sum_button.setEnabled(sp is not whole)
@@ -337,7 +339,8 @@ class LineView(DocumentView):
         cnt = f"counts {int(sp.counts[i])}" if 0 <= i < sp.n_channels else "outside the spectrum"
         near = xlines.nearest_lines(e, sp.hv_kv, fwhm_ev(sp, max(e, 0.1)) / 2000, limit=3)
         self.readout.emit(f"E {e:.3f} keV: {cnt}   |   " +
-                          (", ".join(f"{ln.name} {1000 * d:+.0f} eV" for ln, d in near) or "no line within FWHM/2"))
+                          (", ".join(f"{ln.name} {1000 * d:+.0f} eV" for ln, d in near) or "no line within FWHM/2")
+                          + "".join(f"   |   {t}" for t in self.spec.areas_at(e)[:1]))
 
     def _common(self, menu: QMenu):
         menu.addAction("Line sum spectrum", lambda: self.set_point(None)).setEnabled(self.point is not None)
@@ -368,8 +371,9 @@ class LineView(DocumentView):
         add_curve_actions(menu, self.spec, gpos, self)
         menu.addAction("Identify peak here", lambda: self.peak_clicked.emit(e))
         menu.addAction("View all", self.spec.view_all)
-        from ..plotkit import add_legend_toggle
+        from ..plotkit import add_areas_toggle, add_legend_toggle
         add_legend_toggle(menu, self.spec)
+        add_areas_toggle(menu, self.spec)
         self._common(menu)
         a = menu.addAction("Log scale", lambda: self.spec.set_log(not self.spec.log_y))
         a.setCheckable(True)
@@ -570,6 +574,7 @@ class LineView(DocumentView):
         return ([sp], SpectrumPlotOptions(
             yscale="log" if self.spec.log_y else "linear", emin_kev=max(0.0, lo), emax_kev=hi,
             elements=list(els.zs), marker_lines="all" if els.all_lines else "main", show_legend=False,
+            peak_areas=self.spec.areas_on,
             labels=[self.spec.shown_name("sel", self.spectrum_what())],
             colors=[self.spec.shown_color("sel", "black")], line_width_pt=0.8,
             element_colors={z: els.color(z, "light") for z in els.zs}, label_text="element"))

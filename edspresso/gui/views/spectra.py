@@ -151,6 +151,7 @@ def spectrum_request(ws, project, spectra: list[Spectrum], labels: list[str], co
             yscale=yscale, normalization=norm, norm_window_kev=window if norm == "window" else None,
             stack_offset=offset * top, emin_kev=lo, emax_kev=hi, elements=list(elements.zs),
             show_markers=bool(s.get("markers", True)), marker_lines=WHICH_LINES.get(s.get("which_lines"), "main"),
+            peak_areas=bool(s.get("peak_areas", False)),
             show_legend=s.get("legend", "auto") != "none", legend_loc=s.get("legend", "auto"), labels=names,
             title=s.get("title", ""), width_mm=s["width_mm"], height_mm=s["height_mm"], colors=cols, linestyles=dsh,
             line_width_pt=float(s.get("line_width", 0.8)),
@@ -160,6 +161,7 @@ def spectrum_request(ws, project, spectra: list[Spectrum], labels: list[str], co
             label_orientation=s.get("label_orientation", "vertical"), log_floor=floor)
         return draw_spectra(fig, spectra, opts, s.get("style", DEFAULT))
 
+    from ..plotkit import areas_on_setting
     lines_default = "all lines" if elements.all_lines else "α and β lines"
     opts = [ExportOption("markers", "Element lines", True, "Lines of the marked elements", group="Element lines"),
             ExportOption("which_lines", "Lines", [lines_default] + [k for k in WHICH_LINES if k != lines_default],
@@ -172,6 +174,10 @@ def spectrum_request(ws, project, spectra: list[Spectrum], labels: list[str], co
             ExportOption("marker_style", "Line style", list(MARKER_STYLE),
                          "Leader: a line from the peak up to its label. Full height: from the axis up"),
             ExportOption("label_orientation", "Orientation", ["vertical", "horizontal"], "Direction of the labels"),
+            ExportOption("peak_areas", "Peak areas", areas_on_setting(),
+                         "Shade each marked element's integration window (main line ± 1 FWHM) between the spectrum and "
+                         "its background line: the counts of the Net intensities table (listed in the JSON record)",
+                         remember=False),
             ExportOption("marker_colors", "Colours", ["element colours", "grey"],
                          "Element colours: the colour each element has on screen (right-click an element in the "
                          "periodic table to change it)"),
@@ -343,6 +349,7 @@ class SpectraView(DocumentView):
             return
         curves, problems, top = [], [], 0.0
         ys = []
+        self._scales = {}  # curve key -> (scale, offset): displayed y = counts * scale + offset (normalizations are linear)
         for e in self.entries:
             try:
                 y, _, _ = self._y(e.spectrum)
@@ -356,6 +363,9 @@ class SpectraView(DocumentView):
             off = i * self.offset * top
             curves.append(Curve(str(id(e)), e.label + (f" (+{off:.3g})" if off else ""), edges_of(e.spectrum.energy_kev),
                                 y + off, e.shown_color(), e.dash(), e.visible))
+            tot = float(e.spectrum.counts.sum())
+            if tot > 0 and np.isfinite(y).all():
+                self._scales[str(id(e))] = (float(np.sum(y)) / tot, off)
         beam = self.beam_kev() or float(max(e.spectrum.energy_kev[-1] for e in self.entries))
         self.plot.set_curves(curves, x_max=beam, keep_view=keep_view)
         self.plot.set_y_label(Y_LABEL[self.norm])
@@ -374,10 +384,22 @@ class SpectraView(DocumentView):
 
     def _update_markers(self):
         beam = self.beam_kev()
+        self._update_areas()
         if not beam:
             self.plot.set_markers([])
             return
         self.plot.set_markers(element_markers(self.ws.elements, beam, 0.0, beam))
+
+    def _update_areas(self):
+        from ..plotkit import peak_area_items
+        zs = self.ws.elements.zs
+        areas = []
+        for e in self.entries:
+            key = str(id(e))
+            if zs and key in getattr(self, "_scales", {}):
+                k, off = self._scales[key]
+                areas += peak_area_items(key, e.spectrum, zs, self.ws.elements, k, off)
+        self.plot.set_areas(areas)
 
     def on_elements_changed(self):
         self._update_markers()
@@ -556,6 +578,7 @@ class SpectraView(DocumentView):
         near = xlines.nearest_lines(e, sp.hv_kv, tol, limit=3)
         parts.append(("near " + ", ".join(f"{ln.name} {1000 * d:+.0f} eV" for ln, d in near)) if near
                      else "no line within FWHM/2")
+        parts += self.plot.areas_at(e)[:2]
         self.readout.emit("   |   ".join(parts))
 
     def _clicked(self, e: float):
@@ -603,8 +626,9 @@ class SpectraView(DocumentView):
                           recolor=lambda key, col: self._set_color(self._entry_of(key), col))
         menu.addAction("Identify peak here", lambda: self.peak_clicked.emit(e))
         menu.addAction("View all", self.plot.view_all)
-        from ..plotkit import add_legend_toggle
+        from ..plotkit import add_areas_toggle, add_legend_toggle
         add_legend_toggle(menu, self.plot)
+        add_areas_toggle(menu, self.plot)
         win = self.plot.window()
         if win is not None:
             wm = menu.addMenu(f"Window {win[0]:.3f}–{win[1]:.3f} keV")

@@ -9,6 +9,9 @@ SpectrumPlot: stepped spectra with element markers, a crosshair and an energy wi
     double-click     show everything
     right-click      the view's menu
 Markers are drawn in view coordinates (their heights follow the visible range), never added to the data bounds.
+Peak areas (set_areas): each marked element's integration window shaded between the spectrum and its background
+line, the counts the Net intensities table reports (core.spectrum.peak_areas); display only, toggled by
+add_areas_toggle (settings key spectrum/peak_areas).
 """
 
 from __future__ import annotations
@@ -21,8 +24,9 @@ os.environ.setdefault("PYQTGRAPH_QT_LIB", "PySide6")
 import numpy as np  # noqa: E402
 import pyqtgraph as pg  # noqa: E402
 from PySide6.QtCore import QPointF, Qt, Signal  # noqa: E402
-from PySide6.QtGui import QColor, QFont, QFontMetrics, QPen  # noqa: E402
-from PySide6.QtWidgets import QColorDialog, QInputDialog, QMenu, QVBoxLayout, QWidget  # noqa: E402
+from PySide6.QtGui import QBrush, QColor, QFont, QFontMetrics, QPainterPath, QPen, QPolygonF  # noqa: E402
+from PySide6.QtWidgets import (QColorDialog, QGraphicsPathItem, QInputDialog, QMenu, QVBoxLayout,  # noqa: E402
+                               QWidget)
 
 from ..core import identify  # noqa: E402
 from ..core import lines as xlines  # noqa: E402
@@ -70,6 +74,25 @@ class Curve:
     dash: str = "solid"
     visible: bool = True
     width: float = 1.2
+
+
+@dataclass
+class Area:
+    """A shaded integration window: channels x_edges[k]..x_edges[k + 1] between base[k] and top[k] (curve units)."""
+    key: str  # the curve it belongs to (hidden with it)
+    x_edges: np.ndarray  # m + 1 edges (keV)
+    top: np.ndarray  # m values: the curve
+    base: np.ndarray  # m values: the background under it
+    color: str
+    text: str  # for the cursor readout
+
+
+AREA_ALPHA = 80  # fill opacity of a peak area (0-255): display only
+
+
+def areas_on_setting() -> bool:
+    from .widgets import settings
+    return str(settings().value("spectrum/peak_areas", "true")).lower() == "true"
 
 
 class _SpectrumBox(pg.ViewBox):
@@ -168,6 +191,9 @@ class SpectrumPlot(QWidget):
         self.box.sigResized.connect(self._layout_markers)
         self.empty_text = pg.TextItem("", anchor=(0.5, 0.5))
         self.box.addItem(self.empty_text, ignoreBounds=True)
+        self._areas: list[Area] = []
+        self._area_items: list = []
+        self.areas_on = areas_on_setting()
         self.restyle()
 
     # ------------------------------------------------------------------ data
@@ -190,6 +216,8 @@ class SpectrumPlot(QWidget):
             self._items[c.key] = it
         self._x_max = x_max if x_max is not None else (max(float(c.x_edges[-1]) for c in curves) if curves else 1.0)
         self.empty_text.setText("")
+        self._areas = []
+        self._draw_areas()
         self._update_headroom()
         if old_range is not None:
             self.box.setXRange(*old_range, padding=0)
@@ -321,6 +349,7 @@ class SpectrumPlot(QWidget):
         self._update_headroom()
         self.box.enableAutoRange(axis="y", enable=True)
         self._layout_markers()
+        self._draw_areas()
 
     def set_y_label(self, text: str):
         self.plot.setLabel("left", text)
@@ -330,16 +359,82 @@ class SpectrumPlot(QWidget):
             self._items[key].setVisible(on)
             self._curves = [replace(c, visible=on) if c.key == key else c for c in self._curves]
             self._update_headroom()
+            self._draw_areas()
 
     def show_empty(self, text: str):
         for it in self._items.values():
             self.plot.removeItem(it)
         self._items, self._curves, self._given = {}, [], []
+        self._areas = []
+        self._draw_areas()
         self.legend.clear()
         self.box.setRange(xRange=(0, 1), yRange=(0, 1), padding=0)
         self.empty_text.setText(text)
         self.empty_text.setPos(0.5, 0.5)
         self.set_markers([])
+
+    # ------------------------------------------------------------------ peak areas
+    def set_areas(self, areas: list[Area]):
+        self._areas = list(areas)
+        self._draw_areas()
+
+    def set_areas_visible(self, on: bool):
+        from .widgets import settings
+        self.areas_on = bool(on)
+        settings().setValue("spectrum/peak_areas", "true" if on else "false")
+        self._draw_areas()
+
+    def areas(self) -> list[Area]:
+        return list(self._areas)
+
+    def _draw_areas(self):
+        for it in self._area_items:
+            self.box.removeItem(it)
+        self._area_items = []
+        if not self.areas_on:
+            return
+        shown = {c.key for c in self._curves if c.visible}
+        for a in self._areas:
+            if a.key not in shown or len(a.top) == 0:
+                continue
+            top, base = self._display_y(a.top), self._display_y(a.base)
+            if self.log_y:
+                # display only: a background <= 0 has no logarithm; draw it at the lowest positive value of the window
+                pos = np.concatenate([a.base[a.base > 0], a.top[a.top > 0]])
+                if pos.size == 0:
+                    continue
+                floor = float(np.log10(pos.min()))
+                base = np.where(np.isfinite(base), base, floor)
+                top = np.where(np.isfinite(top), top, base)
+            x = np.asarray(a.x_edges, dtype=np.float64)
+            pts = []
+            for k in range(len(top)):
+                pts += [QPointF(x[k], top[k]), QPointF(x[k + 1], top[k])]
+            for k in range(len(base) - 1, -1, -1):
+                pts += [QPointF(x[k + 1], base[k]), QPointF(x[k], base[k])]
+            path = QPainterPath()
+            path.addPolygon(QPolygonF(pts))
+            path.closeSubpath()
+            fill = QGraphicsPathItem(path)
+            col = QColor(a.color)
+            col.setAlpha(AREA_ALPHA)
+            fill.setBrush(QBrush(col))
+            fill.setPen(QPen(Qt.PenStyle.NoPen))
+            fill.setZValue(-5)
+            centres = 0.5 * (x[1:] + x[:-1])
+            line = pg.PlotCurveItem(centres, base, pen=pen(a.color, 1.0, "dash", 200))
+            line.setZValue(-4)
+            for it in (fill, line):
+                self.box.addItem(it, ignoreBounds=True)
+                self._area_items.append(it)
+
+    def areas_at(self, energy_kev: float) -> list[str]:
+        """Readout texts of the shown peak areas containing an energy."""
+        if not self.areas_on or not np.isfinite(energy_kev):
+            return []
+        shown = {c.key for c in self._curves if c.visible}
+        return [a.text for a in self._areas
+                if a.key in shown and len(a.x_edges) and a.x_edges[0] <= energy_kev <= a.x_edges[-1]]
 
     def view_all(self):
         self.box.setXRange(0.0, self._x_max, padding=0.0)
@@ -541,6 +636,30 @@ def add_curve_actions(menu: QMenu, plot: SpectrumPlot, global_pos, parent, renam
     menu.addAction("Default colour", lambda: recolor(c.key, None))
     menu.addSeparator()
     return c
+
+
+def peak_area_items(key: str, spec, zs, elements, scale: float = 1.0, offset: float = 0.0) -> list[Area]:
+    """Areas of the main-line integration windows of the elements zs in one spectrum (core.spectrum.peak_areas: the
+    windows of the Net intensities table), in the units of a curve drawn as counts * scale + offset."""
+    from ..core.spectrum import peak_areas
+    edges = edges_of(spec.energy_kev)
+    out = []
+    for pa in peak_areas(spec, zs):
+        i0, i1 = int(pa.channels[0]), int(pa.channels[-1])
+        r = pa.result
+        out.append(Area(key, edges[i0:i1 + 2], pa.counts * scale + offset, pa.background * scale + offset,
+                        elements.color(pa.z),
+                        f"{pa.line} window {r.roi.lo_kev:.3f}–{r.roi.hi_kev:.3f} keV: net {r.net:,.0f} ± "
+                        f"{r.net_sigma:,.0f} counts"))
+    return out
+
+
+def add_areas_toggle(menu: QMenu, plot: SpectrumPlot):
+    a = menu.addAction("Peak areas", lambda: plot.set_areas_visible(not plot.areas_on))
+    a.setCheckable(True)
+    a.setChecked(plot.areas_on)
+    a.setToolTip("Shade each marked element's integration window (main line ± 1 FWHM) between the spectrum and its "
+                 "background line: the counts of the Net intensities table")
 
 
 def add_legend_toggle(menu: QMenu, plot: SpectrumPlot):

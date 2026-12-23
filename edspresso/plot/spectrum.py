@@ -18,7 +18,7 @@ import numpy as np
 from matplotlib.figure import Figure
 
 from ..core import lines as xlines
-from ..core.spectrum import ROI, normalize
+from ..core.spectrum import ROI, normalize, peak_areas
 from ..io.elements import symbol
 from ..io.model import Spectrum
 from .style import DEFAULT, MM_PER_INCH, Style
@@ -42,6 +42,7 @@ class SpectrumPlotOptions:
     emax_kev: float | None = None  # None: highest beam energy among the spectra
     elements: list[int] = field(default_factory=list)  # line markers
     show_markers: bool = True
+    peak_areas: bool = False  # shade each element's main-line integration window above its background line
     marker_lines: str = "alpha"  # "alpha": Kα/Lα/Mα only; "main": alpha + beta lines; "all": every tabulated line
     legend_loc: str = "auto"  # "auto": outside right when > 3 series; or a LEGEND_LOCS value / matplotlib loc
     show_legend: bool = True
@@ -99,6 +100,8 @@ def draw_spectra(fig: Figure, spectra: list[Spectrum], opts: SpectrumPlotOptions
             if opts.line_width_pt:
                 kw["linewidth"] = opts.line_width_pt
             ax.plot(sp.energy_kev, y + off, drawstyle="steps-mid", label=label, **kw)
+            if opts.peak_areas and opts.elements:
+                _draw_peak_areas(ax, sp, y, off, opts, record)
             drawn.append((np.asarray(sp.energy_kev, dtype=np.float64), np.asarray(y + off, dtype=np.float64)))
             record["series"].append({"label": label, "source": sp.source, "color": kw.get("color"),
                                      "processing": [proc] + ([{"step": "display_offset", "added": off}] if off else [])})
@@ -129,6 +132,35 @@ def draw_spectra(fig: Figure, spectra: list[Spectrum], opts: SpectrumPlotOptions
             record["labels"] = _draw_markers(fig, ax, opts, beam, emax, drawn, style, record, legend_loc)
             record["line_source"] = xlines.SOURCE
     return record
+
+
+def _channel_edges(e: np.ndarray) -> np.ndarray:
+    """Edges of the channels drawn by steps-mid: midpoints, half a channel beyond each end."""
+    mid = 0.5 * (e[1:] + e[:-1])
+    return np.concatenate([[e[0] - (mid[0] - e[0])], mid, [e[-1] + (e[-1] - mid[-1])]])
+
+
+def _draw_peak_areas(ax, sp: Spectrum, y: np.ndarray, off: float, opts: SpectrumPlotOptions, record: dict):
+    """The integration windows of the Net intensities table (core.spectrum.peak_areas), shaded between the spectrum
+    and the background line, in the series' displayed units (every normalization is a linear scale of the counts)."""
+    tot = float(sp.counts.sum())
+    if tot <= 0 or not np.isfinite(y).all() or sp.n_channels < 2:
+        return
+    k = float(np.sum(y)) / tot
+    edges = _channel_edges(np.asarray(sp.energy_kev, dtype=np.float64))
+    for pa in peak_areas(sp, opts.elements):
+        i0, i1 = int(pa.channels[0]), int(pa.channels[-1])
+        xs = edges[i0:i1 + 2]
+        top = np.append(pa.counts, pa.counts[-1]) * k + off
+        base = np.append(pa.background, pa.background[-1]) * k + off
+        col = (opts.element_colors or {}).get(pa.z, "0.5")
+        ax.fill_between(xs, base, top, step="post", color=col, alpha=0.3, lw=0, zorder=1.5)
+        ax.plot(xs[:-1] + 0.5 * np.diff(xs), base[:-1], color=col, lw=0.6, ls=(0, (3, 2)), zorder=1.6)
+        r = pa.result
+        record.setdefault("peak_areas", []).append(
+            {"spectrum": sp.label, "line": pa.line, "lo_kev": r.roi.lo_kev, "hi_kev": r.roi.hi_kev,
+             "bg_left_kev": r.roi.bg_left_kev, "bg_right_kev": r.roi.bg_right_kev,
+             "background_model": r.background_model, "net_counts": r.net, "net_sigma": r.net_sigma})
 
 
 def _legend(ax, opts: SpectrumPlotOptions, n: int) -> str:

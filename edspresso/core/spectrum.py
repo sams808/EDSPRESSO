@@ -171,6 +171,58 @@ def integrate_roi(spec: Spectrum, roi: ROI, check_z=None, own_z: int | None = No
                      background_model=model, flags=flags)
 
 
+
+def roi_background_channels(spec: Spectrum, roi: ROI) -> tuple[np.ndarray, np.ndarray]:
+    """(channel indices of the ROI, background counts under each of them): the per-channel values of the background
+    model integrate_roi sums (straight line through the two side-window means, a constant from one window, or zero).
+    For drawing what was integrated; sum(background) equals ROIResult.background."""
+    m = channel_mask(spec, roi.lo_kev, roi.hi_kev)
+    idx = np.nonzero(m)[0]
+    e_roi = spec.energy_kev[m]
+    wins = [w for w in (roi.bg_left_kev, roi.bg_right_kev) if w is not None]
+    if len(wins) == 2:
+        sl, nl, el = _window(spec, roi.bg_left_kev, "left background")
+        sr, nr, er = _window(spec, roi.bg_right_kev, "right background")
+        t = (e_roi - el) / (er - el)
+        bg = sl / nl * (1 - t) + sr / nr * t
+    elif len(wins) == 1:
+        s1, n1, _ = _window(spec, wins[0], "background")
+        bg = np.full(len(idx), s1 / n1)
+    else:
+        bg = np.zeros(len(idx))
+    return idx, np.asarray(bg, dtype=np.float64)
+
+
+@dataclass
+class PeakArea:
+    """The integration window of one element's main line in one spectrum, as the Net intensities table uses it."""
+    z: int
+    line: str  # e.g. "Na Kα"
+    channels: np.ndarray  # indices of the ROI channels
+    counts: np.ndarray  # raw counts in those channels
+    background: np.ndarray  # background counts under each channel
+    result: ROIResult
+
+
+def peak_areas(spec: Spectrum, zs) -> list[PeakArea]:
+    """The main-line integration window of every element in zs (default_roi with the others avoided, integrate_roi):
+    the same windows and numbers as the Net intensities table. Elements with no excited line or no usable window are
+    left out (the table says why)."""
+    zs = list(zs)
+    out = []
+    for z in zs:
+        ln = xlines.main_line(z, spec.hv_kv)
+        if ln is None:
+            continue
+        try:
+            roi = default_roi(spec, ln, avoid_z=zs)
+            res = integrate_roi(spec, roi, check_z=zs, own_z=z)
+            idx, bg = roi_background_channels(spec, roi)
+        except ValueError:
+            continue
+        out.append(PeakArea(z, ln.name, idx, np.asarray(spec.counts[idx], dtype=np.float64), bg, res))
+    return out
+
 def ratio(a: ROIResult, b: ROIResult, per_live_time: bool = False) -> tuple[float, float, list[Flag]]:
     """a/b of net counts (or net cps) with uncorrelated error propagation.
 

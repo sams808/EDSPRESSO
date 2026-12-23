@@ -101,6 +101,13 @@ right-click > Overlay, to overlay them. **→ Compare** (in map and line-scan vi
 Line labels stand in a row along the top, each centred on its line; when labels would touch, they move sideways
 and a slanted leader joins each one to its line. The legend sits under the labels (right-click > **Legend** hides it).
 
+**Peak areas** (right-click > Peak areas, on by default; in map and line-scan spectra too): each marked element's
+integration window is shaded in the element's colour, between the spectrum and its background line (dashed). These
+are exactly the counts of the **Net intensities** tab: the window is the main line ± 1 FWHM and the background a
+straight line through two line-free side windows. Hover a shaded window to read its net counts. An area drawn
+below its background line is a negative net: the side windows are not line-free there. The figure export has the
+same option, and its JSON record lists every window and its net counts.
+
 Right-click > **Stack spectra** offsets each spectrum by 10, 25 or 50 % of the highest value (display only; the offset
 is written in the legend and in the export record).
 
