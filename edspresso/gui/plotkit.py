@@ -232,20 +232,43 @@ class SpectrumPlot(QWidget):
         sp = self.widget.mapToScene(self.widget.mapFromGlobal(global_pos))
         if not self.box.sceneBoundingRect().contains(sp):
             return None
-        x = self.box.mapSceneToView(sp).x()
+        # distance in pixels to the drawn step line (flats and risers) of the channels within tol_px: one pixel can
+        # span several channels, so the channel under the cursor alone misses a click on a peak top or a flank
+        o = self.box.mapViewToScene(QPointF(0.0, 0.0))
+        u = self.box.mapViewToScene(QPointF(1.0, 1.0))
+        sx, sy = u.x() - o.x(), u.y() - o.y()  # scene px per view unit (linear view box)
+        if sx == 0 or sy == 0:
+            return None
+        x = (sp.x() - o.x()) / sx
+        dx_view = tol_px / abs(sx)
         best = None
         for c in self._curves:
             if not c.visible:
                 continue
-            i = int(np.searchsorted(c.x_edges, x)) - 1
-            if not 0 <= i < len(c.y):
+            i0 = max(0, int(np.searchsorted(c.x_edges, x - dx_view)) - 1)
+            i1 = min(len(c.y), int(np.searchsorted(c.x_edges, x + dx_view)) + 1)
+            if i0 >= i1:
                 continue
-            yv = float(self._display_y(np.asarray(c.y[i:i + 1]))[0])
-            if not np.isfinite(yv):
+            ys = o.y() + sy * self._display_y(np.asarray(c.y[i0:i1]))
+            xa = o.x() + sx * np.asarray(c.x_edges[i0:i1], dtype=np.float64)
+            xb = o.x() + sx * np.asarray(c.x_edges[i0 + 1:i1 + 1], dtype=np.float64)
+            ok = np.isfinite(ys)
+            if not ok.any():
                 continue
-            d = abs(self.box.mapViewToScene(QPointF(x, yv)).y() - sp.y())
-            if d <= tol_px and (best is None or d < best[0]):
-                best = (d, c)
+            # flats: channel k from xa to xb at ys[k]
+            dxf = np.maximum.reduce([xa - sp.x(), np.zeros_like(xa), sp.x() - xb])
+            d = np.hypot(dxf, ys - sp.y())[ok]
+            # risers: at xb[k] from ys[k] to ys[k + 1] (both finite)
+            if len(ys) > 1:
+                y0, y1 = ys[:-1], ys[1:]
+                both = np.isfinite(y0) & np.isfinite(y1)
+                if both.any():
+                    lo, hi = np.minimum(y0, y1)[both], np.maximum(y0, y1)[both]
+                    dyr = np.maximum.reduce([lo - sp.y(), np.zeros_like(lo), sp.y() - hi])
+                    d = np.concatenate([d, np.hypot(xb[:-1][both] - sp.x(), dyr)])
+            dmin = float(d.min())
+            if dmin <= tol_px and (best is None or dmin < best[0]):
+                best = (dmin, c)
         return best[1] if best else None
 
     def _place_legend(self, below_px: float):

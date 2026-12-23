@@ -452,6 +452,26 @@ def test_export_names_and_colours_are_per_figure_only(app, win):
     settle(app)
 
 
+def test_curve_hit_test_follows_the_drawn_line_on_peaks_and_flanks(app, win):
+    from PySide6.QtCore import QPoint, QPointF
+    v = _spectra_view(win, app, n=1)
+    pl = v.plot
+    c = pl.curves()[0]
+    top = _global_on_curve(pl, c)
+    for dx in (-1, 0, 1):  # one pixel can span several channels: a click beside the apex is still on the line
+        assert pl.curve_near(top + QPoint(dx, 0)) is c, dx
+    # the middle of the peak's rising flank, where the drawn riser is nearly vertical
+    i = int(np.argmax(c.y))
+    j = i
+    while j > 0 and c.y[j] > 0.5 * c.y[i]:
+        j -= 1
+    yv = float(pl._display_y(np.asarray([0.5 * (c.y[j] + c.y[j + 1])]))[0])
+    flank = pl.widget.mapToGlobal(pl.widget.mapFromScene(pl.box.mapViewToScene(QPointF(c.x_edges[j + 1], yv))))
+    assert pl.curve_near(flank) is c
+    # far above the peak: no curve
+    assert pl.curve_near(top + QPoint(0, -40)) is None
+
+
 def test_right_click_on_a_curve_offers_rename_and_colour(app, win):
     from PySide6.QtWidgets import QMenu
     from edspresso.gui.plotkit import add_curve_actions, add_legend_toggle
