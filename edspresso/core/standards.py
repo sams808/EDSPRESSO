@@ -324,13 +324,31 @@ def _references(rows, leave_out) -> dict[str, Reference]:
 
 
 def quantify(intensity: dict[tuple[int, str], float], refs: dict[tuple[int, str], float], kv: float, toa: float,
-             o_by_stoichiometry: dict[int, float] | None = None, max_iter: int = 50, tol: float = 1e-6
-             ) -> dict[int, float]:
+             o_by_stoichiometry: dict[int, float] | None = None, max_iter: int = 50, tol: float = 1e-6,
+             fixed: dict[int, float] | None = None) -> dict[int, float]:
     """Normalised mass fractions from intensities (any common scale) and pure-element references (same scale).
 
     o_by_stoichiometry: {Z: mass of O per unit mass of element Z}; when set, O is added to the matrix by
-    stoichiometry (not to the returned fractions)."""
+    stoichiometry (not to the returned fractions).
+
+    fixed: {Z: mass fraction of the whole sample} of atoms known to be there and not measured (an entered compound
+    such as B2O3, its oxygen included). They are part of the matrix at those fractions, and the measured elements
+    (with their stoichiometric O) share the rest. The entered elements other than O join the returned fractions,
+    which then sum to 1 over the measured and the entered elements. The entered O is matrix only: it joins the
+    stoichiometric O, or is dropped when O is measured (the measured O already holds it). An element both entered
+    and measured is refused."""
     keys = list(intensity)
+    measured = {z for z, _ in keys}
+    fixed = {int(z): float(w) for z, w in (fixed or {}).items() if w > 0}
+    both = sorted(symbol(z) for z in fixed if z in measured and z != 8)
+    if both:
+        raise RuntimeError(f"{', '.join(both)} is entered as not measured and is measured: keep one of the two")
+    fix_el = {z: w for z, w in fixed.items() if z != 8}
+    fix_o = 0.0 if 8 in measured else fixed.get(8, 0.0)
+    f_fixed = sum(fix_el.values()) + fix_o
+    if not f_fixed < 1.0:
+        raise RuntimeError("the compounds entered as not measured make up the whole sample")
+    o_per = o_by_stoichiometry or {}
     bad = [f"{symbol(z)} {fam}" for z, fam in keys if not (np.isfinite(refs[(z, fam)]) and refs[(z, fam)] > 0)]
     if bad:
         raise RuntimeError(f"reference intensity not above 0 for {', '.join(bad)}")
@@ -340,10 +358,20 @@ def quantify(intensity: dict[tuple[int, str], float], refs: dict[tuple[int, str]
         raise RuntimeError("no element with a net intensity above 0: nothing to quantify")
     c = {k[0]: max(raw[k], 0.0) / tot for k in keys}
     pure = {k: matrix.zaf({k[0]: 1.0}, k[0], k[1], kv, toa).intensity for k in keys}
+    def sample(c):
+        """Mass fractions of the whole sample for the relative fractions c of the measured elements: they and
+        their stoichiometric O share what the entered atoms leave."""
+        scale = (1.0 - f_fixed) / sum(v * (1.0 + o_per.get(z, 0.0)) for z, v in c.items())
+        comp = {z: v * scale for z, v in c.items()}
+        o = scale * sum(v * o_per.get(z, 0.0) for z, v in c.items()) + fix_o
+        if o > 0:
+            comp[8] = comp.get(8, 0.0) + o
+        for z, w in fix_el.items():
+            comp[z] = comp.get(z, 0.0) + w
+        return comp, scale
+
     for _ in range(max_iter):
-        comp = dict(c)
-        if o_by_stoichiometry:
-            comp[8] = comp.get(8, 0.0) + sum(c[z] * f for z, f in o_by_stoichiometry.items() if z in c)
+        comp, _scale = sample(c)
         new = {k[0]: max(raw[k], 0.0) * pure[k] / matrix.zaf(comp, k[0], k[1], kv, toa).intensity for k in keys}
         s = sum(new.values())
         new = {z: v / s for z, v in new.items()}
@@ -353,7 +381,12 @@ def quantify(intensity: dict[tuple[int, str], float], refs: dict[tuple[int, str]
             break
     else:
         raise RuntimeError(f"matrix iteration did not converge in {max_iter} steps")
-    return c
+    if not fix_el:
+        return c
+    _comp, scale = sample(c)
+    out = {**{z: v * scale for z, v in c.items()}, **fix_el}
+    n = sum(out.values())
+    return {z: v / n for z, v in out.items()}
 
 
 def _leave_one_standard_out(refs: dict[str, Reference], rows, comps, kv, toa) -> list[str]:

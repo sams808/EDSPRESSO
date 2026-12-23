@@ -102,7 +102,8 @@ GRID_OPEN = 0.78
 SI3N4_G_CM3 = 3.44
 JOINT_SOURCE = ("peaks + physical continuum fitted together to the raw spectrum (Poisson likelihood); Gaussian "
                 "positions and widths from the top-hat refinement; Duane-Hunt limit and extra window layers from the "
-                "automatic continuum; no incomplete-charge tails")
+                "automatic continuum; no incomplete-charge tails; 1 sigma = counting noise, from the curvature of the "
+                "likelihood at the fit, continuum parameters included (misfit not included)")
 FIT_EMIN_KEV = 0.1  # below it the detector noise peak at 0 keV dominates (same choice as core.fitnet.EMIN_KEV)
 E0_BOUNDS = (0.3, 1.02)  # fitted Duane-Hunt limit, as fractions of the beam energy (search limits)
 # A Duane-Hunt limit this far (relative) below the beam energy is reported as probable charging. The threshold sits
@@ -494,7 +495,8 @@ def _fit_joint(spec, zs, families, comp):
     dev_red = float(np.sum(res.fun ** 2) / dof)
     try:
         cov = np.linalg.inv(res.jac.T @ res.jac)
-        sig = np.sqrt(np.clip(np.diag(cov)[:nj], 0, None) * max(1.0, dev_red))
+        # counting noise only, as in the top-hat fit: the reduced deviance is reported, not multiplied in
+        sig = np.sqrt(np.clip(np.diag(cov)[:nj], 0, None))
     except np.linalg.LinAlgError:
         sig = np.full(nj, np.nan)
         problems.append("joint fit: references not separable (singular): net counts undetermined")
@@ -512,7 +514,7 @@ def _fit_joint(spec, zs, families, comp):
     c_counts[e < FIT_EMIN_KEV] = 0.0
     full = cols @ nets + c_counts
     fr = fitnet.FitResult(r0.spectrum, fams_out, dev_red, r0.kernel_channels, (FIT_EMIN_KEV, beam), e, y,
-                          np.maximum(y, 1.0), full, sel, method=f"{JOINT_SOURCE}; {fitnet.METHOD}",
+                          np.maximum(y, 1.0), full, sel, method=f"{JOINT_SOURCE}; {fitnet.SHAPES}",
                           refined=dict(ref), problems=problems, held_at_zero=held)
     params = dict(zip(("a", "c", "k_g_cm2", "floor_counts"), (float(v) for v in res.x[nj:])))
     params.update(m_C_g_cm2=fixed[0], m_Al_g_cm2=fixed[1], E0_kev=fixed[2], deviance_reduced=dev_red, beam_kv=beam,

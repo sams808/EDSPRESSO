@@ -266,7 +266,7 @@ class SpectraView(DocumentView):
         split.setStretchFactor(1, 1)
         split.setSizes([520, 150])
         self.split = split
-        self._composition_fitted = False
+        self._composition_fitted = 0  # rows of the Composition table the lower pane was last grown for
         self.composition.filled.connect(self._fit_composition_pane)
         self.tables.currentChanged.connect(self._fit_composition_pane)
         self.body.addWidget(split)
@@ -436,12 +436,13 @@ class SpectraView(DocumentView):
         submit_decompositions(self.ws, f"spectra:{id(self)}", specs, zs, done, background=bg)
 
     def _fit_composition_pane(self, *_):
-        """Once per view: when the Composition tab shows a table, grow the lower pane (never beyond 45 % of the
-        view) until every row shows. A size the user sets afterwards is kept."""
-        if self._composition_fitted or self.tables.currentWidget() is not self.composition \
-                or self.composition.table.rowCount() == 0:
+        """When the Composition tab shows a table with more rows than the lower pane was last grown for, grow the
+        pane (never beyond 45 % of the view) until every row shows. It never shrinks: a size the user sets is kept
+        until the table gets longer."""
+        rows = self.composition.table.rowCount()
+        if rows <= self._composition_fitted or self.tables.currentWidget() is not self.composition:
             return
-        self._composition_fitted = True
+        self._composition_fitted = rows
         top, bottom = self.split.sizes()
         need = self.composition.wanted_height() + self.tables.tabBar().sizeHint().height() + 4
         want = min(need, int(0.45 * (top + bottom)))

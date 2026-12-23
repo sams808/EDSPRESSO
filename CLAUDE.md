@@ -124,12 +124,22 @@ Venv in `.venv` (Python 3.11, editable install `pip install -e ".[test]"`):
 - Peak fit (`core/fitnet.py`): two-stage refinement (offset, gain, width from lines >= `LOW_LINE_KEV` = 1 keV; then one
   shift per fitted light-element K line and one width for the lines below it); L/M families next to an element's main
   family are held >= 0 and not fitted when the main family is not detected (`FitResult.held_at_zero`).
+  Sigma of a net = counting noise only: Poisson variance of the counts propagated through the filter and the
+  least squares (`_solve(..., counts, h)`), floor of one count in an empty region; the joint fit likewise (no
+  deviance factor). Do not go back to the diagonal of (A^T W A)^-1 (3 times too small: filtered channels share
+  counts), to one reduced chi-square for the whole spectrum (an unmarked O or C peak inflated every sigma) or to a
+  misfit factor per family (B K of a borosilicate fell below 3 sigma): every threshold in sigma units
+  (`DETECT_SIGMA`, `ANCHOR_MIN_SIGMA`, `SECONDARY_MIN_SIGMA`, `MIN_CAL_SIGNIFICANCE`, `MIN_REF_SIGNIFICANCE`)
+  depends on it. Known limit: the scatter of the refined positions is not in the sigma (overlaps within a line
+  width). Monte Carlo test in `tests/test_composition.py`.
 - Standards quantification: `core/matrix.py` (XPP + Reed fluorescence, port of NIST EPQ, xraylib data) +
   `core/standards.py` (library of pure-element intensities built from a spec file, `edspresso standards build|show`,
   stored as `standards.json` in the config folder, never in the repository; `calibration(lib)` feeds
   `composition.compose`, which then applies the matrix correction) + Method menu of the composition panel (settings
   `composition/method`). A reference needs a peak >= 3 sigma (`MIN_REF_SIGNIFICANCE`); `Library.notes` says what the
-  build did to its input; unmeasured elements (B) are absent from the matrix (limit in docs/STANDARDS.md).
+  build did to its input; an unmeasured element (B) is absent from the matrix unless entered in the panel's Not
+  measured field (`composition.parse_not_measured` -> `compose(..., not_measured)` -> `standards.quantify(...,
+  fixed=)`; standards method only, per panel, not stored in settings; limit in docs/STANDARDS.md).
   Unexplained-peak candidates: an element with a second family seen goes first (`COMPANION_SIGMA`); the panel
   gives one Mark link per candidate. Spec format: `docs/STANDARDS.md`. Tests: `tests/test_matrix_standards.py` (PAP k-ratio
   database and the real standards from `local_paths.json: pap_database, standards_check`).

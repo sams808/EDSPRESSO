@@ -116,5 +116,17 @@ def atomic_weight(z: int) -> float:
     return float(xrl.AtomicWeight(z))
 
 
+def compound_molar_mass(formula: str) -> float:
+    """Mass (g/mol) of one formula unit such as "B2O3" (xraylib's compound parser, its atomic weights)."""
+    return float(xrl.CompoundParser(formula)["molarMass"])
+
+
+def compound_mass_fractions(formula: str) -> dict[int, float]:
+    """{Z: mass fraction} of a chemical formula such as "B2O3" (xraylib's compound parser, its atomic weights).
+    ValueError when the formula cannot be read."""
+    c = xrl.CompoundParser(formula)
+    return {int(z): float(w) for z, w in zip(c["Elements"], c["massFractions"])}
+
+
 def has_lines(z: int) -> bool:
     return Z_MIN <= z <= Z_MAX and bool(element_lines(z))

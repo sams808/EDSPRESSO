@@ -117,6 +117,8 @@ class QuantResult:
     raw: dict[str, Any]
     source: str
     processing: list[str] = field(default_factory=list)  # conversions applied to the stored values (shown in GUI)
+    # compounds typed as not measured (Composition tab): {Z of their element: (formula, wt fraction of the sample)}
+    entered: dict[int, tuple[str, float]] = field(default_factory=dict)
 
     @property
     def symbols(self) -> list[str]:

@@ -199,12 +199,53 @@ def test_composition_tab_method_menu_uses_the_library(monkeypatch):
         assert panel.results and panel.results[0][1] is not None, panel.results
         assert panel.results[0][1].record["calibration"]["matrix"]["kv"] == kv
         assert "Standards library" in panel.notes.text()
+        # a compound entered as not measured: its row and the record; a wrong entry says why and is not used
+        assert panel.not_measured.isEnabled()
+        panel.basis.setCurrentIndex(panel.basis.findData("oxwt"))
+        assert 5 in panel.zs and 3 not in panel.zs  # B is marked in this file, Li is not
+        panel.not_measured.setText("B2O3 17.3")  # entered and marked: refused with the way out
+        panel._not_measured_changed()
+        w.jobs.wait(60)
+        app.processEvents()
+        assert panel.results[0][1] is None and "unmark it or remove the entry" in panel.results[0][2]
+        panel.not_measured.setText("Li2O 4.2")
+        panel._not_measured_changed()
+        w.jobs.wait(60)
+        app.processEvents()
+        assert panel.results[0][1] is not None, panel.results
+        assert panel.results[0][1].record["not_measured"] == [{"formula": "Li2O", "wt_pct_of_sample": 4.2}]
+        names, cells = panel.rows()
+        assert cells[names.index("Li2O")][0][1] == "entered", cells[names.index("Li2O")]
+        panel.not_measured.setText("b2o3")
+        panel._not_measured_changed()
+        w.jobs.wait(60)
+        app.processEvents()
+        assert "Not measured:" in panel.notes.text() and "Li2O" not in panel.rows()[0]
+        assert "not_measured" not in panel.results[0][1].record
+        panel.not_measured.clear()  # what the clear button does: no end of edit, applied all the same
+        w.jobs.wait(60)
+        app.processEvents()
+        assert "Not measured:" not in panel.notes.text() and panel._nm == []
+        panel.not_measured.setText("Li2O 4.2")  # typed, not confirmed: a copy or an export applies it first
+        assert "Li2O" not in panel.rows()[0]
+        panel._settle()
+        assert panel.results[0][1].record["not_measured"] == [{"formula": "Li2O", "wt_pct_of_sample": 4.2}]
+        assert "Li2O" in panel.rows()[0]
+        from edspresso.gui.composition_panel import _Results
+        shown = list(panel.results)
+        panel._done(_Results(panel._gen - 1))  # a computation asked before the last change comes back late
+        assert panel.results == shown and "Li2O" in panel.rows()[0]
         S.save_libraries([_library(kv + 5.0, 35.0)], lib_path)  # no library at this beam energy: said so
         panel.refresh(wait=True)
         assert panel.results[0][1] is None and "no standards library" in panel.results[0][2]
         panel.method.setCurrentIndex(panel.method.findData("file"))
         panel.refresh(wait=True)
         assert panel.results[0][1] is not None and not panel.results[0][1].record["calibration"]["matrix"]
+        # the entry is still in the (greyed) field: the other method says it leaves it out, and lists no row for it
+        assert "not_measured" not in panel.results[0][1].record and "Li2O" not in panel.rows()[0]
+        assert "left out here" in panel.notes.text()
+        w.jobs.wait(60)
+        assert not panel.not_measured.isEnabled() and panel.not_measured.toolTip().startswith("Not available")
     finally:
         settings().setValue("composition/method", "file")
         lib_path.unlink(missing_ok=True)
@@ -234,6 +275,15 @@ def test_real_standards_leave_one_out_and_a_reference_glass(local_values):
             ox = {r.oxide: 100 * r.oxide_wt_frac for r in quant_table(comp.quant, sp.label).rows if r.oxide}
             for name, tol in chk["glass_tolerance"].items():
                 assert abs(ox[name] / (100 * ref_ox[name] / tot) - 1) < tol, (name, ox[name], json.dumps(ox))
+            ent = chk.get("glass_entered")
+            if ent:  # a compound entered as not measured: every oxide, not renormalised, against what is published
+                comp = C.compose(sp, [xrl.SymbolToAtomicNumber(s) for s in chk["glass_elements"]], cal,
+                                 C.parse_not_measured(ent["entry"]))
+                ox = {r.oxide: 100 * r.oxide_wt_frac for r in quant_table(comp.quant, sp.label).rows if r.oxide}
+                assert sum(ox.values()) == pytest.approx(100.0, abs=1e-6)
+                for name, lo in ent["published_min"].items():
+                    hi = ent["published_max"][name]
+                    assert lo * (1 - ent["tolerance"]) <= ox[name] <= hi * (1 + ent["tolerance"]), (name, ox[name])
 
 
 def test_quantify_refuses_what_it_cannot_quantify():
@@ -266,3 +316,163 @@ def test_a_spec_that_cannot_be_used_is_refused_in_plain_words(tmp_path, capsys):
     # a spec with no usable spectrum writes nothing (an empty library would replace a good one)
     assert cli_main(["standards", "build", str(write(spec)), "--out", str(out)]) == 1
     assert not out.exists()
+
+
+def test_parse_not_measured_reads_formulas_and_refuses_the_rest():
+    (e,) = C.parse_not_measured("B2O3 17.3")
+    # by hand: two B for three O (atomic weights of xraylib)
+    w_b = 2 * xrl.AtomicWeight(5) / (2 * xrl.AtomicWeight(5) + 3 * xrl.AtomicWeight(O))
+    fx = C.fixed_fractions([e])
+    assert e.z == 5 and fx[5] == pytest.approx(0.173 * w_b, rel=1e-9) and fx[5] + fx[O] == pytest.approx(0.173)
+    assert [x.formula for x in C.parse_not_measured("B2O3: 17.3 wt%, Li2O 2")] == ["B2O3", "Li2O"]
+    assert C.parse_not_measured("  ") == []
+    # no number (must not read as B2O at 3 wt %), wrong case, two elements, 0 %, over 100 %, twice, no formula
+    for bad in ("B2O3", "b2o3 17.3", "NaCl 5", "B2O3 0", "B2O3 60, Li2O 45", "B2O3 5, B 1", "17.3"):
+        with pytest.raises(ValueError):
+            C.parse_not_measured(bad)
+    # a zero typed for the letter O reads as the element alone (203 boron atoms): refused, with the element named
+    for bad, alone in (("B203 17.3", "B"), ("Si02 5", "Si"), ("H20 3", "H")):
+        with pytest.raises(ValueError, match=f"reads as {alone} alone"):
+            C.parse_not_measured(bad)
+    assert C.fixed_fractions(C.parse_not_measured("Li 2")) == {3: pytest.approx(0.02)}  # an element alone is one
+
+
+def test_a_compound_entered_as_not_measured_restores_the_composition():
+    # intensities emitted by a borosilicate glass, written from its composition; quantified without boron the
+    # cations are biased; with B2O3 entered they come back and boron takes its share
+    kv, toa = 20.0, 35.0
+    ox = {"Na2O": (NA, 2, 1, 12.0), "Al2O3": (AL, 2, 3, 6.0), "SiO2": (SI, 1, 2, 56.0), "CaO": (CA, 1, 1, 5.0),
+          "B2O3": (5, 2, 3, 21.0)}
+    true = _oxide_comp(ox)
+    cations = (NA, AL, SI, CA)
+
+    def k_of(z):
+        return true[z] * matrix.zaf(true, z, "K", kv, toa).intensity / matrix.zaf({z: 1.0}, z, "K", kv, toa).intensity
+
+    k = {(z, "K"): k_of(z) for z in cations}
+    refs = {key: 1.0 for key in k}
+    o_per = {z: y * xrl.AtomicWeight(O) / (x * xrl.AtomicWeight(z)) for z, x, y, _ in ox.values() if z != 5}
+    fixed = C.fixed_fractions(C.parse_not_measured("B2O3 21"))
+    blind = S.quantify(k, refs, kv, toa, o_by_stoichiometry=o_per)
+    got = S.quantify(k, refs, kv, toa, o_by_stoichiometry=o_per, fixed=fixed)
+    listed = sum(true[z] for z in (*cations, 5))
+    for z in (*cations, 5):
+        assert got[z] == pytest.approx(true[z] / listed, rel=1e-4), (z, got[z])
+    worst = max(abs(blind[z] / (true[z] / sum(true[c] for c in cations)) - 1) for z in cations)
+    assert worst > 0.02, worst  # the bias the entry removes
+    # O measured too: the oxygen of the entered compound is not counted twice, the fractions are those of the glass
+    k_o = {**k, (O, "K"): k_of(O)}
+    got = S.quantify(k_o, {key: 1.0 for key in k_o}, kv, toa, fixed=fixed)
+    for z in (O, *cations, 5):
+        assert got[z] == pytest.approx(true[z], rel=1e-4), (z, got[z])
+    with pytest.raises(RuntimeError, match="keep one"):
+        S.quantify({**k, (5, "K"): 0.01}, {**refs, (5, "K"): 1.0}, kv, toa, fixed=fixed)
+
+
+def _borosilicate_like(entered: tuple[str, int, int, int]) -> tuple[dict, dict]:
+    """Oxide wt % written by hand (83 of measured oxides + 17 of the compound entered) and its element fractions."""
+    name, z, x, y = entered
+    wrote = {"Na2O": (NA, 2, 1, 12.0), "Al2O3": (AL, 2, 3, 6.0), "SiO2": (SI, 1, 2, 60.0), "CaO": (CA, 1, 1, 5.0),
+             name: (z, x, y, 17.0)}
+    return wrote, _oxide_comp(wrote)
+
+
+def _emitted(template, true, zs, kv, toa, seed):
+    # 80 counts per (cps/nA): the weakest peak (Ca, 5 wt % CaO) is then known to 0.5 % (1 sigma, counting noise)
+    areas = {z: 80.0 * P_REF[z] * true[z] * matrix.zaf(true, z, "K", kv, toa).intensity
+             / matrix.zaf({z: 1.0}, z, "K", kv, toa).intensity for z in zs}
+    return make_spectrum(template, areas, label="entered", rng=np.random.default_rng(seed))
+
+
+@pytest.mark.parametrize("entered", [("B2O3", 5, 2, 3),  # the oxide of the valence table
+                                     ("H2O", 1, 2, 1),   # an element the valence table does not hold
+                                     ("Li", 3, 1, 0),    # an element alone: no oxygen comes with it
+                                     ("FeO", 26, 1, 1)])  # another oxide than the valence table's (Fe2O3)
+def test_compose_with_an_entered_compound_gives_back_the_glass_it_was_written_from(template, entered):
+    kv, toa = float(template.hv_kv), float(template.takeoff_deg)
+    name, z_ent = entered[0], entered[1]
+    wrote, true = _borosilicate_like(entered)
+    zs = [NA, AL, SI, CA]
+    sp = _emitted(template, true, zs, kv, toa, 12)
+    comp = C.compose(sp, zs, S.calibration(_library(kv, toa)), C.parse_not_measured(f"{name} 17"))
+    rows = [r for r in quant_table(comp.quant, sp.label).rows if r.oxide]
+    ox = {r.oxide: 100 * r.oxide_wt_frac for r in rows}
+    assert ox[name] == pytest.approx(17.0, abs=1e-9)  # the row is the compound typed, at the wt % typed
+    for oxide, (_z, _x, _y, wt) in wrote.items():
+        assert ox[oxide] == pytest.approx(wt, rel=0.02), (oxide, ox)
+    # oxide mol %: moles of formula units, by hand from the atomic weights
+    mol = {k: wt / (x * xrl.AtomicWeight(z) + y * xrl.AtomicWeight(O)) for k, (z, x, y, wt) in wrote.items()}
+    for r in rows:
+        assert 100 * r.oxide_mol_frac == pytest.approx(100 * mol[r.oxide] / sum(mol.values()), rel=0.02), r.oxide
+    # element fractions: over the measured cations and the entered element (O by stoichiometry is not listed)
+    listed = sum(true[z] for z in (*zs, z_ent))
+    got = {e.z: e.wt_frac for e in comp.elements}
+    for z in (*zs, z_ent):
+        assert got[z] == pytest.approx(true[z] / listed, rel=0.02), (z, got[z])
+    b = next(e for e in comp.elements if e.z == z_ent)
+    assert b.entered and "not measured" in b.note and comp.record["not_measured"][0]["formula"] == name
+    assert not any(" not quantified: " in f.message for f in comp.flags)  # no element reported as missing
+
+
+def test_an_entered_compound_with_oxygen_measured_and_in_the_export(template):
+    from edspresso.export.tables import composition_rows
+    kv, toa = float(template.hv_kv), float(template.takeoff_deg)
+    wrote, true = _borosilicate_like(("B2O3", 5, 2, 3))
+    zs = [O, NA, AL, SI, CA]
+    sp = _emitted(template, true, zs, kv, toa, 13)
+    cal = S.calibration(_library(kv, toa))
+    comp = C.compose(sp, zs, cal, C.parse_not_measured("B2O3 17"))
+    got = {e.z: e.wt_frac for e in comp.elements}
+    assert sum(got.values()) == pytest.approx(1.0, abs=1e-9)
+    # boron is the boron of the entry only: its oxygen is in the measured oxygen, not added a second time
+    assert got[5] == pytest.approx(0.17 * 2 * xrl.AtomicWeight(5) / (2 * xrl.AtomicWeight(5) + 3 * xrl.AtomicWeight(O)),
+                                   rel=1e-9)
+    for z in zs:
+        assert got[z] == pytest.approx(true[z], rel=0.02), (z, got[z])
+    assert any("its oxygen is part of the measured oxygen" in f.message for f in comp.flags)
+    ox = {r.oxide: 100 * r.oxide_wt_frac for r in quant_table(comp.quant, sp.label).rows if r.oxide}
+    assert ox["B2O3"] == pytest.approx(17.0, abs=1e-9) and sum(ox.values()) == pytest.approx(100.0, abs=1e-9)
+    for oxide, (_z, _x, _y, wt) in wrote.items():
+        assert ox[oxide] == pytest.approx(wt, rel=0.02), (oxide, ox)
+    # the export: an entered row is marked, and carries nothing in the columns of the peak fit
+    rows = {r["element"]: r for r in composition_rows([(sp.label, comp)])}
+    assert rows["B"]["entered"] is True and rows["B"]["oxide"] == "B2O3"
+    assert (rows["B"]["net_counts"], rows["B"]["net_sigma"], rows["B"]["detected"]) == ("", "", "")
+    assert rows["B"]["oxide_wt_pct"] == pytest.approx(17.0, abs=1e-9)
+    assert rows["Si"]["entered"] is False and rows["Si"]["net_counts"] > 0 and rows["Si"]["detected"] is True
+    # entered and marked: refused with the way out; nothing measured: the entry is said to be left out
+    with pytest.raises(RuntimeError, match="unmark it or remove the entry"):
+        C.compose(sp, [5, *zs], cal, C.parse_not_measured("B2O3 17"))
+    empty = C.compose(sp, [79], cal, C.parse_not_measured("B2O3 17"))  # Au: no reference in this library
+    assert empty.quant is None and not any(e.entered for e in empty.elements)
+    assert any("not listed" in f.message for f in empty.flags)
+
+
+def test_oxide_rows_with_an_entry_and_a_measured_element_that_is_no_oxide():
+    # a glass written by hand: 83 wt % of oxides, 12 of B2O3 (entered), 5 of fluorine (measured, no valence). With
+    # an entry the wt % are of the whole sample: the oxides must read what was written, and add up to 95 with B2O3.
+    from edspresso.io.model import QuantResult
+    wrote = {"Na2O": (NA, 2, 1, 12.0), "Al2O3": (AL, 2, 3, 6.0), "SiO2": (SI, 1, 2, 60.0), "CaO": (CA, 1, 1, 5.0)}
+    true = _oxide_comp({**wrote, "B2O3": (5, 2, 3, 12.0), "F": (9, 1, 0, 5.0)})
+    val = {"Na": 1, "Al": 3, "Si": 4, "Ca": 2, "B": 3, "F": None}
+
+    def table(zs, entered):
+        tot = sum(true[z] for z in zs)
+        nan = np.full(len(zs), np.nan)
+        q = QuantResult(z=np.array(zs), shell=["K"] * len(zs), net_cps=nan, net_rel_err=nan,
+                        wt_frac=np.array([true[z] / tot for z in zs]), wt_rel_unc=nan, bg_windows_kev=[], raw={},
+                        source="test", entered=entered)
+        return {r.symbol: r for r in quant_table(q, "t", valences=val, valence_files=["test"]).rows}
+
+    rows = table([NA, AL, SI, CA, 9, 5], {5: ("B2O3", 0.12)})
+    for name, (z, _x, _y, wt) in wrote.items():
+        r = next(r for r in rows.values() if r.z == z)
+        assert r.oxide == name and 100 * r.oxide_wt_frac == pytest.approx(wt, abs=1e-9), name
+    assert rows["B"].oxide == "B2O3" and 100 * rows["B"].oxide_wt_frac == pytest.approx(12.0, abs=1e-12)
+    assert rows["F"].oxide is None and rows["F"].oxide_wt_frac is None
+    assert 100 * sum(r.oxide_wt_frac for r in rows.values() if r.oxide) == pytest.approx(95.0, abs=1e-9)
+    # without an entry nothing changes: the oxides are normalised among themselves (F is missing from that total)
+    rows = table([NA, AL, SI, CA, 9], {})
+    assert 100 * sum(r.oxide_wt_frac for r in rows.values() if r.oxide) == pytest.approx(100.0, abs=1e-9)
+    assert 100 * rows["Si"].oxide_wt_frac == pytest.approx(100 * 60.0 / 83.0, abs=1e-9)
+

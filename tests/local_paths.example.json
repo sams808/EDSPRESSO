@@ -91,6 +91,16 @@
     "glass_tolerance": {
       "oxide": 0.0
     },
-    "_note": "standards library built from the spec: leave-one-standard-out error per element below loso_max; a reference glass against its published oxide composition (renormalised over the listed oxides)"
+    "glass_entered": {
+      "entry": "formula and wt % entered as not measured, e.g. B2O3 17.3",
+      "published_min": {
+        "oxide": 0.0
+      },
+      "published_max": {
+        "oxide": 0.0
+      },
+      "tolerance": 0.0
+    },
+    "_note": "standards library built from the spec: leave-one-standard-out error per element below loso_max; a reference glass against its published oxide composition (renormalised over the listed oxides); glass_entered: with that entry, every listed oxide (not renormalised) within the tolerance of the lowest and highest published values"
   }
 }

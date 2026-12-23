@@ -57,6 +57,14 @@ reading taken after them, spectra kept with a remark of the peak fit (listed per
 standards left out of the leave-one-out error. A spec with a missing entry, a cup reading of 0 pA or an unknown
 name stops the build with a sentence; a build with no usable spectrum writes nothing.
 
+A compound entered as not measured in the Composition tab (a formula with one element besides oxygen and its wt %
+of the whole sample) enters the matrix at that fixed fraction (`standards.quantify(..., fixed=...)`); the measured
+elements, with their oxygen by stoichiometry, share the rest. The entered element joins the reported fractions.
+When O is measured, the oxygen of the entry is part of the measured oxygen and is not added. In the oxide tables
+(`core.quant.quant_table`) an entered compound is its own row, named as typed and held at the wt % typed; the
+oxides of the measured elements are normalised to the rest. The composition CSV marks these rows in the `entered`
+column and leaves their net counts empty.
+
 ## Limits
 
 - No continuum fluorescence; mass absorption coefficients from xraylib. On Pouchou and Pichoir's database of
@@ -66,6 +74,8 @@ name stops the build with a sentence; a build with no usable spectrum writes not
 - An element that is not measured (B, Li, H) is missing from the matrix too, which changes the absorption of the
   soft lines. For a glass with 17 wt % B2O3 the correction computed without boron shifts the result by itself:
   oxygen measured directly reads 6 % low against Si, Na2O 4 % low and ZrO2 5 % high (computed with this module's
-  own model for exact intensities). Oxygen taken by stoichiometry avoids the first; the others remain.
+  own model for exact intensities). Oxygen taken by stoichiometry avoids the first; entering the compound in
+  the Composition tab (Not measured: `B2O3 17.3`) puts it in the matrix and in the total, which removes the others
+  as far as the entered content is right.
 - Light elements carry the largest errors; an element with a single standard has no spread and no
   leave-one-standard-out error (shown as unknown).

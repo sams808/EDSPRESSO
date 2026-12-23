@@ -125,7 +125,9 @@ def composition_rows(results) -> list[dict]:
             s = e.sens
             out.append({
                 "spectrum": label, "element": e.symbol, "Z": e.z, "line_family": e.family or "",
-                "net_counts": e.net, "net_sigma": e.sigma, "detected": e.detected,
+                # a compound typed as not measured has no peak: nothing in the three columns of the fit
+                "net_counts": "" if e.entered else e.net, "net_sigma": "" if e.entered else e.sigma,
+                "detected": "" if e.entered else e.detected, "entered": e.entered,
                 "wt_pct": "" if e.wt_frac is None else 100 * e.wt_frac,
                 "wt_pct_sigma": "" if e.wt_frac is None or e.rel_unc is None else (
                     100 * e.wt_frac * e.rel_unc if e.rel_unc == e.rel_unc else "unknown"),

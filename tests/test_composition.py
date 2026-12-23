@@ -60,6 +60,53 @@ def make_spectrum(tpl, areas: dict[int, float], shift_ev=0.0, background=3000.0,
 NA, MG, SI, P, CA = 11, 12, 14, 15, 20
 
 
+def test_the_sigma_of_the_net_counts_is_the_scatter_of_repeated_spectra(template):
+    # Monte Carlo, nothing in common with the formula: 150 Poisson realisations of one spectrum (weak and strong
+    # peaks on a high continuum). The standard deviation of the fitted nets must be the 1 sigma the fit reports
+    # (an SD from 150 samples is known to 6 %); the nets must be unbiased. Filtered channels taken as independent
+    # gave a sigma about 3 times too small here.
+    areas = {NA: 2.5e4, 13: 1.4e4, SI: 1.3e5, CA: 1.1e4}
+    fams = [(z, "K") for z in areas]
+    nets, sig = [], []
+    for seed in range(150):
+        r = fitnet.fit(make_spectrum(template, areas, rng=np.random.default_rng(5000 + seed)), fams)
+        nets.append([r.net_of(z).net for z in areas])
+        sig.append([r.net_of(z).sigma for z in areas])
+    nets, sig = np.array(nets), np.array(sig)
+    for i, (z, a) in enumerate(areas.items()):
+        sd = nets[:, i].std(ddof=1)
+        assert 0.8 < sd / sig[:, i].mean() < 1.25, (z, sd, sig[:, i].mean())
+        assert abs(nets[:, i].mean() - a) < 4 * sd / np.sqrt(len(nets)), (z, nets[:, i].mean(), a)
+        assert sig[:, i].mean() > np.sqrt(a)  # never below the Poisson noise of the peak's own counts
+
+
+def test_a_peak_left_out_of_the_model_does_not_change_the_sigma_of_the_others(template):
+    # Na, Si and Ca in the model; O K (0.52 keV) is in the spectrum and not in the model, as when oxides are taken
+    # by stoichiometry. The sigma is counting noise: it stays what it was, and never below the square root of the
+    # peak's own counts. (One reduced chi-square for the whole spectrum multiplied every sigma by about 10 here.)
+    areas = {NA: 2.0e5, SI: 4.0e5, CA: 1.0e5}
+    fams = [(z, "K") for z in areas]
+    clean = fitnet.fit(make_spectrum(template, areas, rng=np.random.default_rng(31)), fams)
+    far = fitnet.fit(make_spectrum(template, {**areas, 8: 3.0e5}, rng=np.random.default_rng(31)), fams)
+    assert far.chi2_reduced > 20 * clean.chi2_reduced  # the misfit is reported, apart from the sigma
+    for z in areas:
+        assert far.net_of(z).sigma == pytest.approx(clean.net_of(z).sigma, rel=0.02), z
+        assert np.sqrt(areas[z]) < far.net_of(z).sigma < 3 * np.sqrt(areas[z]), z
+        assert abs(far.net_of(z).net - areas[z]) < 4 * far.net_of(z).sigma, z
+
+
+def test_a_sparse_spectrum_gives_an_absent_element_a_finite_sigma_and_no_alarm(template):
+    # a map pixel: about 200 counts in all, none where the marked element (Ti) would be. Its net must read 0 within
+    # a sigma of the order of one count (not 0 +- 0), so that it is 'not detected' and nothing is flagged.
+    rng = np.random.default_rng(77)
+    for _ in range(40):
+        sp = make_spectrum(template, {SI: 150.0}, background=0.02, rng=rng)
+        r = fitnet.fit(sp, [(SI, "K"), (22, "K")])
+        ti = r.net_of(22)
+        assert np.isfinite(ti.sigma) and ti.sigma >= 0.5, ti
+        assert abs(ti.net) < 3 * ti.sigma, ti
+
+
 def test_fit_recovers_known_areas(template):
     areas = {NA: 2.0e5, SI: 4.0e5, CA: 1.0e5}
     sp = make_spectrum(template, areas)

@@ -245,6 +245,30 @@ def _core_checks(r: _Runner, ctx: dict) -> None:
                 f"Si {w:.4f} g/mol; {lines.SOURCE.split(' (')[0]}")
     r.check("line energies through core/lines.py (xraylib)", xray_lines)
 
+    def standards_quant():
+        # a borosilicate glass written from its oxides; the K intensities its elements emit are computed with the
+        # matrix correction, then quantified back with boron entered as not measured: the composition written
+        # here must come back, and the boron share must be the one of the entered oxide
+        from .core import composition as C
+        from .core import lines, matrix
+        from .core import standards as S
+        kv, toa_deg = 20.0, 35.0
+        oxides_wt = {"Na2O": 12.0, "Al2O3": 6.0, "SiO2": 61.0, "CaO": 5.0, "B2O3": 16.0}
+        true: dict[int, float] = {}
+        for formula, wt in oxides_wt.items():
+            for z, f in lines.compound_mass_fractions(formula).items():
+                true[z] = true.get(z, 0.0) + wt / 100.0 * f
+        assert abs(sum(true.values()) - 1.0) < 1e-12, true
+        k = {(z, "K"): true[z] * matrix.zaf(true, z, "K", kv, toa_deg).intensity
+             / matrix.zaf({z: 1.0}, z, "K", kv, toa_deg).intensity for z in true if z != 5}
+        got = S.quantify(k, {key: 1.0 for key in k}, kv, toa_deg,
+                         fixed=C.fixed_fractions(C.parse_not_measured("B2O3 16")))
+        worst = max(abs(got[z] / true[z] - 1.0) for z in true)
+        assert set(got) == set(true) and worst < 1e-3, (got, true)
+        return (f"{len(k)} K lines at {kv:g} kV, B2O3 entered as not measured: composition recovered within "
+                f"{100 * worst:.3f} % of each element")
+    r.check("standards quantification (matrix correction, compound entered as not measured)", standards_quant)
+
     def open_sample():
         from .io import open_project
         p = open_project(ctx["sample"])

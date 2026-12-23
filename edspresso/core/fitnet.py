@@ -13,9 +13,18 @@ K family = xraylib radiative rates of Kα and Kβ; L and M families = xraylib ph
 (CS_FluorLine_Kissel_Cascade) at the beam energy, an approximation for electron excitation (stated in every record).
 Each reference has unit area, so a fitted coefficient is the net counts of the whole family.
 
-The fitted net counts of the family are returned with a 1 sigma from the weighted least squares, inflated by the
-square root of the reduced chi-square when it exceeds 1. Filtered channels are correlated, so this sigma is
-approximate (Schamber 1977); it is stated as such. Escape and sum peaks are not modelled.
+The fitted net counts of the family are returned with a 1 sigma: the Poisson variance of the counts propagated
+through the filter and the least squares (the net counts are linear in the counts once the peak shapes are fixed).
+Neighbouring filtered channels share counts, so the diagonal of (A^T W A)^-1 is not that sigma: against the scatter
+of repeated noisy spectra it was about 3 times too small, where the propagated one agrees within the precision of
+the comparison (tests/test_composition.py). It is counting noise only. How well the model describes the spectrum
+is reported apart (reduced chi-square, remarks, negative nets) and is not multiplied into the sigma: one reduced
+chi-square for the whole spectrum let a peak left out of the model elsewhere (oxygen taken by stoichiometry, the
+carbon coat) enlarge every sigma, and a factor per family made a real but poorly shaped peak (B K) fall below the
+detection limit. Not in the sigma either: the scatter of the refined positions and widths. With three or more
+separated peaks it adds less than 15 %; for two families that overlap within their width (Si K with Ta M or W M,
+P K with Zr L) the split between them scatters 2 to 7 times more than the sigma says. Escape and sum peaks are not
+modelled.
 
 Drawing a fit (`decompose`): each family's fitted profile (net counts x its unit-area reference, with the refined
 energy axis and width) is stacked on a display continuum: by default SNIP clipping (Ryan, Clayton, Griffin, Sie &
@@ -40,10 +49,12 @@ from ..io.model import Spectrum
 from . import lines as xlines
 from .spectrum import fwhm_ev
 
-METHOD = ("top-hat filtered linear least squares (Schamber 1977): Gaussian references at xraylib line energies, "
+SHAPES = ("Gaussian references at xraylib line energies, "
           "FWHM from the detector resolution (Fiori & Newbury 1978); K-line weights = xraylib radiative rates, "
           "L/M-line weights = xraylib photon-excited cross sections at the beam energy (approximation); "
-          "escape and sum peaks not modelled; 1 sigma approximate (filtered channels are correlated)")
+          "escape and sum peaks not modelled")
+METHOD = (f"top-hat filtered linear least squares (Schamber 1977): {SHAPES}; 1 sigma = counting noise of the "
+          f"spectrum propagated through the filter and the fit, peak shapes taken as known (misfit not included)")
 
 # Lowest energy fitted (keV): below it the detector noise peak at 0 keV dominates. A fitting choice, not a constant.
 EMIN_KEV = 0.1
@@ -199,10 +210,10 @@ ANCHOR_MIN_SIGMA = 5.0  # an anchor shift at its limit is reported only when its
 SECONDARY_MIN_SIGMA = 3.0  # a main family below this many sigma is "not detected": its other families are not fitted
 
 
-def _solve_nonneg(cols, yf, wts, fitted, nonneg):
+def _solve_nonneg(cols, yf, wts, fitted, nonneg, counts, h):
     """`_solve` with the columns in `nonneg` held >= 0 (active set: a negative one is fixed at 0 and the rest
     refitted, until none is negative). Held columns keep the sigma of the free fit. Returns also the held indices."""
-    coef, cov, chi2, singular = _solve(cols, yf, wts, fitted)
+    coef, cov, chi2, singular = _solve(cols, yf, wts, fitted, counts, h)
     held: set[int] = set()
     while True:
         neg = [i for i in nonneg if i not in held and coef[i] < 0]
@@ -210,7 +221,7 @@ def _solve_nonneg(cols, yf, wts, fitted, nonneg):
             return coef, cov, chi2, singular, sorted(held)
         held |= set(neg)
         keep = [i for i in range(len(cols)) if i not in held]
-        c2, cov2, chi2, singular = _solve([cols[i] for i in keep], yf, wts, fitted)
+        c2, cov2, chi2, singular = _solve([cols[i] for i in keep], yf, wts, fitted, counts, h)
         sig_free = np.diag(cov).copy()
         coef = np.zeros(len(cols))
         coef[keep] = c2
@@ -218,9 +229,19 @@ def _solve_nonneg(cols, yf, wts, fitted, nonneg):
         cov[np.ix_(keep, keep)] = cov2
 
 
-def _solve(cols, yf, wts, fitted):
+def _solve(cols, yf, wts, fitted, counts=None, h=None):
+    """Weighted least squares of the filtered spectrum on the filtered references: coefficients, their covariance,
+    chi-square, and whether the normal matrix was singular.
+
+    With `counts` and the kernel `h`, the covariance is that of the coefficients under Poisson noise of the counts:
+    the coefficients are linear in the counts (coef = M (h * counts)), so cov = G diag(counts) G^T with G = M
+    correlated with h. Where the channels that determine a coefficient hold no count at all (a sparse map pixel),
+    its variance is that of one count in the channel it is most sensitive to, not zero. Without `counts` it is
+    (A^T W A)^-1, which takes the filtered channels as independent: enough to compare chi-squares, too small as an
+    uncertainty."""
     a = np.stack(cols, axis=1)[fitted]
-    ata = a.T @ (a * wts[:, None])
+    aw = a * wts[:, None]
+    ata = a.T @ aw
     atb = a.T @ (yf[fitted] * wts)
     singular = False
     try:
@@ -229,7 +250,15 @@ def _solve(cols, yf, wts, fitted):
         cov, singular = np.linalg.pinv(ata), True
     coef = cov @ atb
     r = yf[fitted] - a @ coef
-    return coef, cov, float(np.sum(r ** 2 * wts)), singular
+    chi2 = float(np.sum(r ** 2 * wts))
+    if counts is not None:
+        m = np.zeros((len(cols), len(yf)))
+        m[:, fitted] = cov @ aw.T
+        g = np.stack([np.convolve(row, h[::-1], mode="same") for row in m])
+        cov = (g * np.maximum(counts, 0.0)) @ g.T
+        i = np.diag_indices(len(cols))
+        cov[i] = np.maximum(cov[i], np.max(g ** 2, axis=1))
+    return coef, cov, chi2, singular
 
 
 _FIT_CACHE: "OrderedDict[tuple, FitResult]" = OrderedDict()
@@ -298,8 +327,8 @@ def _fit(spec: Spectrum, families: list[tuple[int, str]], emin_kev: float = EMIN
     main_set = {(z, fam) for z, fam, _ in main_fams}
     if any(ls and (z, fam) not in main_set and (z, default_family(z, beam)) in main_set for z, fam, ls in fams):
         c0, cov0, chi0, sing0 = _solve([np.convolve(reference(spec, ls), h, mode="same") for _, _, ls in main_fams],
-                                       yf, wts, fitted)
-        s0 = np.sqrt(np.clip(np.diag(cov0), 0, None) * max(1.0, chi0 / max(1, int(fitted.sum()) - len(c0))))
+                                       yf, wts, fitted, y, h)
+        s0 = np.sqrt(np.clip(np.diag(cov0), 0, None))
         seen = {(z, fam): bool(c >= SECONDARY_MIN_SIGMA * s) for (z, fam, _), c, s in zip(main_fams, c0, s0)}
         if not sing0:
             for i, (z, fam, ls) in enumerate(fams):
@@ -411,11 +440,11 @@ def _fit(spec: Spectrum, families: list[tuple[int, str]], emin_kev: float = EMIN
     chi2r = float("nan")
     if used:
         cols = columns(params)
-        coef, cov, chi2, singular, held = _solve_nonneg(cols, yf, wts, fitted, nonneg)
+        coef, cov, chi2, singular, held = _solve_nonneg(cols, yf, wts, fitted, nonneg, y, h)
         model = np.stack(cols, axis=1) @ coef
         dof = max(1, int(fitted.sum()) - len(coef) - (n_refined if refine else 0))
         chi2r = chi2 / dof
-        sig = np.sqrt(np.clip(np.diag(cov), 0, None) * max(1.0, chi2r))
+        sig = np.sqrt(np.clip(np.diag(cov), 0, None))
         if singular:  # two references the data cannot tell apart: their split, and every sigma, are undetermined
             sig = np.full(len(coef), np.nan)
             problems.append("references not separable (singular fit): net counts undetermined")

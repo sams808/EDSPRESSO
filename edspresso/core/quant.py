@@ -87,8 +87,19 @@ def quant_table(q: QuantResult, label: str, valences: dict[str, int | None] | No
     # oxides
     excluded, o_stoich, ox_unnorm = [], 0.0, {}
     a_o = xlines.atomic_weight(Z_O)
+    # compounds typed as not measured are listed as typed, at the wt % typed (of the whole sample), whatever the
+    # valence table says; the oxides of the measured elements share the rest
+    entered = {int(z): (f, float(w)) for z, (f, w) in q.entered.items()}
+    ent_unnorm = {}
     for r in rows:
         if r.z == Z_O:
+            continue
+        if r.z in entered:
+            fr = xlines.compound_mass_fractions(entered[r.z][0])
+            r.oxide = entered[r.z][0]
+            r.oxide_wt_frac_unnorm = r.wt_frac / fr[r.z]
+            ent_unnorm[r.z] = r.oxide_wt_frac_unnorm
+            o_stoich += r.wt_frac * fr.get(Z_O, 0.0) / fr[r.z]
             continue
         v = valences.get(r.symbol)
         if v is None:
@@ -104,15 +115,26 @@ def quant_table(q: QuantResult, label: str, valences: dict[str, int | None] | No
         ox_unnorm[r.z] = r.oxide_wt_frac_unnorm
         o_stoich += r.wt_frac * y * a_o / (x * aw[r.z])
     ox_sum = sum(ox_unnorm.values()) if ox_unnorm else None
+    # without an entry the oxides are normalised to 100 % among themselves (an element with no valence is missing
+    # from that total, and flagged). With an entry the wt % are of the whole sample: the oxides and the measured
+    # elements that are not converted share what the entries leave, so the oxide rows then add up to less than 100
+    rest = 1.0 - sum(w for _, w in entered.values())
+    share = (ox_sum or 0.0) + (sum(r.wt_frac for r in rows if r.symbol in excluded) if entered else 0.0)
     for r in rows:
-        if r.z in ox_unnorm and ox_sum:
-            r.oxide_wt_frac = ox_unnorm[r.z] / ox_sum
+        if r.z in ox_unnorm and share:
+            r.oxide_wt_frac = rest * ox_unnorm[r.z] / share
+        elif r.z in ent_unnorm:
+            r.oxide_wt_frac = entered[r.z][1]
+    if ent_unnorm:
+        ox_sum = (ox_sum or 0.0) + sum(ent_unnorm.values())
     # oxide mol%: moles of each oxide formula unit (e.g. Na2O, SiO2) = oxide mass / its molar mass
     ox_mol = {}
     for r in rows:
-        if r.z in ox_unnorm:
+        if r.z in ox_unnorm and r.oxide_wt_frac is not None:
             _, x, y = oxide_formula(r.symbol, int(valences[r.symbol]))
-            ox_mol[r.z] = ox_unnorm[r.z] / (x * aw[r.z] + y * a_o)
+            ox_mol[r.z] = r.oxide_wt_frac / (x * aw[r.z] + y * a_o)
+        elif r.z in ent_unnorm:
+            ox_mol[r.z] = r.oxide_wt_frac / xlines.compound_molar_mass(entered[r.z][0])
     mol_sum = sum(ox_mol.values())
     for r in rows:
         if r.z in ox_mol and mol_sum > 0:
@@ -122,7 +144,8 @@ def quant_table(q: QuantResult, label: str, valences: dict[str, int | None] | No
         flags.append(Flag("error", label, "negative weight fraction"))
     return QuantTable(
         label=label, source=q.source, rows=rows, wt_sum=wt_sum, at_sum=sum(r.at_frac for r in rows),
-        oxide_sum_unnorm=ox_sum, o_measured_wt_frac=o_meas, o_stoich_wt_frac=o_stoich if ox_unnorm else None,
+        oxide_sum_unnorm=ox_sum, o_measured_wt_frac=o_meas,
+        o_stoich_wt_frac=o_stoich if (ox_unnorm or ent_unnorm) else None,
         excluded=excluded, flags=flags,
         sources={"wt_frac, uncertainties, net intensities": "EDAX SPCXML (file)",
                  "processing of the stored values": list(q.processing),

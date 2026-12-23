@@ -15,7 +15,7 @@ import threading
 import numpy as np
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QGuiApplication
-from PySide6.QtWidgets import (QCheckBox, QComboBox, QFrame, QHBoxLayout, QHeaderView, QLabel, QScrollArea,
+from PySide6.QtWidgets import (QCheckBox, QComboBox, QFrame, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QScrollArea,
                                QTableWidget, QTableWidgetItem, QToolButton, QVBoxLayout, QWidget)
 
 from ..core import composition as C
@@ -92,6 +92,19 @@ def _pm(v: float | None, rel: float | None) -> str:
     return _pct(v * rel) if np.isfinite(rel) else "?"
 
 
+class _Results(list):
+    """Results of one computation, with the number of the request they answer."""
+
+    def __init__(self, gen: int):
+        super().__init__()
+        self.gen = gen
+
+
+NOT_MEASURED_TIP = ("A compound known to be in the sample that the spectrum cannot give (B2O3, Li2O): its formula "
+                    "and its wt % of the whole sample, for example B2O3 17.3; several separated by commas. It "
+                    "enters the matrix correction and the total. Not remembered when the app closes.")
+
+
 class CompositionPanel(QWidget):
     filled = Signal()  # the table has new content
 
@@ -103,6 +116,11 @@ class CompositionPanel(QWidget):
         self.zs: list[int] = []
         self.results: list[tuple[str, C.Composition | None, str]] = []  # (label, composition, error)
         self._dirty = False
+        self._nm: list[C.NotMeasured] = []  # compounds entered as not measured (this panel, this session)
+        self._nm_text = ""
+        self._nm_error = ""
+        self._computing = False  # a computation runs in the background: the table shows the previous one
+        self._gen = 0  # number of the last computation asked for: an older one coming back late is dropped
         lay = QVBoxLayout(self)
         lay.setContentsMargins(6, 4, 6, 4)
         row = QHBoxLayout()
@@ -133,6 +151,17 @@ class CompositionPanel(QWidget):
         self.leave_c.setChecked(str(settings().value("composition/leave_out_c", "true")).lower() == "true")
         self.leave_c.toggled.connect(self._leave_c_changed)
         row.addWidget(self.leave_c)
+        row2 = QHBoxLayout()  # its own line: the first one is as wide as a narrow window allows
+        row2.addWidget(QLabel("Not measured"))
+        self.not_measured = QLineEdit()
+        self.not_measured.setPlaceholderText("e.g. B2O3 17.3")
+        self.not_measured.setClearButtonEnabled(True)
+        self.not_measured.setFixedWidth(self.fontMetrics().horizontalAdvance("B2O3 17.3, Li2O 2.5") + 34)
+        self.not_measured.editingFinished.connect(self._not_measured_changed)
+        self.not_measured.textChanged.connect(self._not_measured_cleared)  # the clear button ends no edit
+        row2.addWidget(self.not_measured)
+        row2.addStretch()
+        self._sync_not_measured()
         row.addStretch()
         self.copy_button = QToolButton()
         self.copy_button.setText("Copy")
@@ -145,6 +174,7 @@ class CompositionPanel(QWidget):
         self.export_button.clicked.connect(self.export_dialog)
         row.addWidget(self.export_button)
         lay.addLayout(row)
+        lay.addLayout(row2)
         self.table = QTableWidget(0, 0)
         self.table.verticalHeader().setVisible(False)
         self.table.verticalHeader().setDefaultSectionSize(self.fontMetrics().lineSpacing() + 8)  # compact rows
@@ -188,6 +218,8 @@ class CompositionPanel(QWidget):
 
     def refresh(self, wait: bool = False):
         self._dirty = False
+        self._gen += 1  # also when nothing is computed below: a computation still running is then out of date
+        gen = self._gen
         zs = self.used_zs()
         items = [(lab, sp, p) for lab, sp, p in self.items if sp is not None]
         if not items:
@@ -198,9 +230,10 @@ class CompositionPanel(QWidget):
             return
 
         use_standards = self.method.currentData() == "standards"
+        not_measured = list(self._nm)  # the other method says in its notes that it leaves them out
 
         def work(progress, cancelled):
-            out = []
+            out = _Results(gen)
             libs = standards_libraries() if use_standards else []
             for i, (lab, sp, proj) in enumerate(items):
                 if use_standards:
@@ -213,7 +246,7 @@ class CompositionPanel(QWidget):
                             f"build one with 'edspresso standards build')")))
                     else:
                         try:
-                            out.append((lab, C.compose(sp, zs, S.calibration(lib)), ""))
+                            out.append((lab, C.compose(sp, zs, S.calibration(lib), not_measured), ""))
                         except RuntimeError as exc:  # references or matrix iteration: this spectrum only
                             out.append((lab, None, f"no composition: {exc}"))
                     progress((i + 1) / len(items))
@@ -225,7 +258,7 @@ class CompositionPanel(QWidget):
                     out.append((lab, None, "beam energy not recorded: no calibration at a known kV"))
                     continue
                 cal = calibration_for(proj, sp.hv_kv)
-                out.append((lab, C.compose(sp, zs, cal), ""))
+                out.append((lab, C.compose(sp, zs, cal, not_measured), ""))
                 progress((i + 1) / len(items))
             return out
 
@@ -233,14 +266,28 @@ class CompositionPanel(QWidget):
         if wait:
             self._done(self.ws.jobs.run_now(work))
         else:
+            self._computing = True
             self.ws.jobs.submit(f"comp:{self.key}", "Composition", work, self._done, self._error)
 
     def _done(self, results):
-        self.results = results
+        if results.gen != self._gen:
+            return  # asked before the last change (an entry, the method, the elements): a newer one is the answer
+        self._computing = False
+        self.results = list(results)
         self.render()
 
     def _error(self, text: str):
+        self._computing = False
         self._empty(f"Could not compute the composition: {text}")
+
+    def _settle(self):
+        """Before a copy or an export: apply an entry still being typed and wait for a running computation, so that
+        what leaves the tab is what the tab shows."""
+        typed = self.not_measured.isEnabled() and self.not_measured.text().strip() != self._nm_text
+        if typed:
+            self._read_not_measured()
+        if typed or self._computing:
+            self.refresh(wait=True)
 
     def _basis_changed(self, *_):
         settings().setValue("composition/basis", self.basis.currentData())
@@ -248,7 +295,35 @@ class CompositionPanel(QWidget):
 
     def _method_changed(self, *_):
         settings().setValue("composition/method", self.method.currentData())
+        self._sync_not_measured()
         self.refresh()
+
+    def _sync_not_measured(self):
+        on = self.method.currentData() == "standards"
+        self.not_measured.setEnabled(on)
+        self.not_measured.setToolTip(NOT_MEASURED_TIP if on else
+                                     "Not available: needs the Standards library method (the entry is part of its "
+                                     "matrix correction)")
+
+    def _read_not_measured(self) -> bool:
+        """Read the field; True when it changed."""
+        text = self.not_measured.text().strip()
+        if text == self._nm_text:
+            return False
+        self._nm_text = text
+        try:
+            self._nm, self._nm_error = C.parse_not_measured(text), ""
+        except ValueError as exc:
+            self._nm, self._nm_error = [], str(exc)
+        return True
+
+    def _not_measured_changed(self):
+        if self._read_not_measured():
+            self.refresh()
+
+    def _not_measured_cleared(self, text: str):
+        if not text.strip():
+            self._not_measured_changed()
 
     def _leave_c_changed(self, on: bool):
         settings().setValue("composition/leave_out_c", "true" if on else "false")
@@ -312,6 +387,8 @@ class CompositionPanel(QWidget):
                         vv = load_valences()[0].get(e.symbol)
                         name = oxide_formula(e.symbol, int(vv))[0] if vv else f"{e.symbol} (not an oxide)"
                         val, pm = ("n.d." if (e.wt_frac is not None and not e.detected) else "—"), ""
+                if e.entered:  # typed, not measured: said in the ± cell and the tooltip
+                    pm, tip = "entered", e.note
                 if name not in cells:
                     names.append(name)
                     cells[name] = {}
@@ -354,7 +431,8 @@ class CompositionPanel(QWidget):
                           if cells[k][i][0] not in ("", "—", "n.d."))
                 it = QTableWidgetItem(f"{tot:.2f}")
                 it.setTextAlignment(right)
-                it.setToolTip("Normalized to 100 % over the quantified elements")
+                it.setToolTip("Normalized to 100 % over the quantified elements"
+                              + (" and the compounds entered as not measured" if self._nm else ""))
                 t.setItem(r, 1 + 2 * i, it)
         t.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
         self.notes.setText(self.notes_html(comps, errors))
@@ -366,11 +444,15 @@ class CompositionPanel(QWidget):
         table = (t.horizontalHeader().sizeHint().height() + t.rowCount() * t.verticalHeader().defaultSectionSize()
                  + 2 * t.frameWidth() + t.horizontalScrollBar().sizeHint().height())
         m = lay.contentsMargins()
-        return (m.top() + self.basis.sizeHint().height() + lay.spacing() + table + lay.spacing()
+        return (m.top() + self.basis.sizeHint().height() + lay.spacing() + self.not_measured.sizeHint().height()
+                + lay.spacing() + table + lay.spacing()
                 + self.notes_area.maximumHeight() + m.bottom())
 
     def notes_html(self, comps, errors) -> str:
         parts = []
+        if self._nm_error:
+            parts.append(f"<span style='color:{theme.tone_color('warning')}'>! Not measured: {self._nm_error}. "
+                         f"Nothing entered is used.</span>")
         cals = {}
         same: dict[tuple[str, str, str], list[str]] = {}  # (level, message, link) -> spectra: one line per message
         for lab, comp in comps:
@@ -406,7 +488,7 @@ class CompositionPanel(QWidget):
                 parts.append(f"<i>Standards library at {kv:g} kV ({n} standards): pure-element references, XPP "
                              f"matrix correction, normalized to 100 % (no beam current on the sample). "
                              f"{'Median error on the standards, each predicted from the others: ' + errs + '. ' if errs else ''}"
-                             f"Elements not marked (B, Li, H) are not in the total."
+                             f"Elements neither marked nor entered as not measured (B, Li, H) are not in the total."
                              f"{' C left out (coating).' if self.leave_c.isChecked() and Z_C in self.zs else ''}"
                              f"{' Oxides: O by stoichiometry from the valence table.' if self.basis.currentData() in ('oxwt', 'oxmol') else ''}</i>")
                 continue
@@ -437,6 +519,7 @@ class CompositionPanel(QWidget):
 
     # ------------------------------------------------------------------ copy / export
     def copy(self):
+        self._settle()
         QGuiApplication.clipboard().setText(table_tsv(self.table, False))
         self.ws.statusBar().showMessage("composition table copied", 4000)
 
@@ -448,6 +531,7 @@ class CompositionPanel(QWidget):
         return write_composition(res, path)
 
     def export_dialog(self):
+        self._settle()
         res = [(lab, c) for lab, c, _ in self.results if c is not None]
         if not res:
             self.ws.statusBar().showMessage("nothing to export: no composition computed", 5000)

@@ -26,6 +26,7 @@ the main group (the scale between unlinked groups is undetermined). A listed ele
 from __future__ import annotations
 
 import logging
+import re
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -404,10 +405,70 @@ class ElementResult:
     rel_unc: float | None  # relative 1 sigma of wt_frac (counting + calibration spread)
     detected: bool
     note: str = ""  # why not quantified / not detected
+    entered: bool = False  # typed by the user as known and not measured: in the matrix and the total, no peak
 
     @property
     def symbol(self) -> str:
         return symbol(self.z)
+
+
+@dataclass(frozen=True)
+class NotMeasured:
+    """A compound known to be in the sample that the spectrum cannot give (B2O3, Li2O ...)."""
+    formula: str
+    wt_pct: float  # of the whole sample
+    fractions: tuple[tuple[int, float], ...]  # (Z, mass fraction of the compound), from the formula
+
+    @property
+    def z(self) -> int:
+        """Its element other than oxygen."""
+        return next(z for z, _ in self.fractions if z != 8)
+
+
+# a formula, then a space or a colon, then a number: without the separator "B2O3" would read as B2O at 3 wt %
+_NOT_MEASURED = re.compile(r"([A-Za-z][A-Za-z0-9()]*)(?:\s*[:=]\s*|\s+)([0-9]*\.?[0-9]+)\s*(?:wt\s*)?%?")
+
+
+def parse_not_measured(text: str) -> list[NotMeasured]:
+    """'B2O3 17.3' or 'B2O3 17.3, Li2O 2' -> entries (wt % of the whole sample). A formula holds one element, alone
+    or with oxygen. ValueError with a sentence for the user otherwise."""
+    out: list[NotMeasured] = []
+    for part in re.split(r"[,;\n]+", text or ""):
+        part = part.strip()
+        if not part:
+            continue
+        m = _NOT_MEASURED.fullmatch(part)
+        if not m:
+            raise ValueError(f"'{part}': write a formula and its wt %, for example B2O3 17.3")
+        formula, wt = m.group(1), float(m.group(2))
+        try:
+            fr = xlines.compound_mass_fractions(formula)
+        except ValueError as exc:
+            raise ValueError(f"'{formula}' is not a formula that can be read (capital letters matter: B2O3)") from exc
+        if len([z for z in fr if z != 8]) != 1:
+            raise ValueError(f"'{formula}': one element, alone or as its oxide (B2O3, Li2O, H2O)")
+        if len(fr) == 1 and formula != symbol(next(iter(fr))):  # "B203": a zero typed for the letter O
+            only = symbol(next(iter(fr)))
+            raise ValueError(f"'{formula}' reads as {only} alone: write {only}, or its oxide with the letter O")
+        if not 0.0 < wt < 100.0:
+            raise ValueError(f"'{part}': the wt % must be above 0 and below 100")
+        out.append(NotMeasured(formula, wt, tuple(sorted(fr.items()))))
+    zs = [e.z for e in out]
+    twice = sorted({symbol(z) for z in zs if zs.count(z) > 1})
+    if twice:
+        raise ValueError(f"{', '.join(twice)} is entered twice")
+    if sum(e.wt_pct for e in out) >= 100.0:
+        raise ValueError("the entered compounds add up to 100 wt % or more")
+    return out
+
+
+def fixed_fractions(entries) -> dict[int, float]:
+    """{Z: mass fraction of the whole sample} of the atoms of the entered compounds (their oxygen included)."""
+    out: dict[int, float] = {}
+    for e in entries or []:
+        for z, f in e.fractions:
+            out[z] = out.get(z, 0.0) + f * e.wt_pct / 100.0
+    return out
 
 
 @dataclass
@@ -424,9 +485,11 @@ class Composition:
     record: dict = field(default_factory=dict)
 
 
-def _matrix_corrected(use: list[ElementResult], cal: Calibration, flags: list[Flag], where: str) -> np.ndarray:
+def _matrix_corrected(use: list[ElementResult], cal: Calibration, flags: list[Flag], where: str,
+                      fixed: dict[int, float] | None = None) -> tuple[np.ndarray, dict[int, float]]:
     """Normalised wt fractions with the XPP matrix correction (core.standards.quantify); O enters the matrix by
-    stoichiometry (valence table) when it is not quantified."""
+    stoichiometry (valence table) when it is not quantified. fixed: atoms entered as not measured (mass fractions of
+    the sample). Returns the fractions of `use` and those of the entered elements, normalised together."""
     from .quant import Z_O, load_valences, oxide_formula
     from .standards import quantify
     o_stoich = None
@@ -439,15 +502,18 @@ def _matrix_corrected(use: list[ElementResult], cal: Calibration, flags: list[Fl
                 _, x, y = oxide_formula(symbol(r.z), int(v))
                 o_stoich[r.z] = y * a_o / (x * xlines.atomic_weight(r.z))
     c = quantify({(r.z, r.family): r.net for r in use}, {(r.z, r.family): r.sens.a for r in use},
-                 cal.matrix["kv"], cal.matrix["toa_deg"], o_by_stoichiometry=o_stoich)
+                 cal.matrix["kv"], cal.matrix["toa_deg"], o_by_stoichiometry=o_stoich, fixed=fixed)
     if o_stoich is not None:
         flags.append(Flag("info", where, "matrix correction: O not quantified, taken by stoichiometry from the "
                                          "valence table for the matrix only"))
-    return np.array([c[r.z] for r in use])
+    mine = {r.z for r in use}
+    return np.array([c[r.z] for r in use]), {z: w for z, w in c.items() if z not in mine}
 
 
-def compose(spec: Spectrum, zs, cal: Calibration) -> Composition:
-    """Composition of a spectrum over the elements zs, with the sensitivities of `cal` (same beam energy)."""
+def compose(spec: Spectrum, zs, cal: Calibration, not_measured: list[NotMeasured] | None = None) -> Composition:
+    """Composition of a spectrum over the elements zs, with the sensitivities of `cal` (same beam energy).
+    not_measured: compounds known to be in the sample that the spectrum cannot give (`parse_not_measured`); used
+    with a calibration that has a matrix correction (standards), where they enter the matrix and the total."""
     beam = spec.hv_kv if spec.hv_kv and spec.hv_kv > 0 else float(spec.energy_kev[-1])
     zs = sorted({int(z) for z in zs})
     fams, results = [], {}
@@ -462,6 +528,14 @@ def compose(spec: Spectrum, zs, cal: Calibration) -> Composition:
     fit = fitnet.fit(spec, fams)
     where = spec.label
     flags: list[Flag] = []
+    not_measured = list(not_measured or [])
+    if not_measured and cal.matrix is None:
+        flags.append(Flag("info", where, "compounds entered as not measured are used with the standards library "
+                                         "method only: left out here"))
+        not_measured = []
+    clash = sorted(symbol(e.z) for e in not_measured if e.z in zs)
+    if clash:
+        raise RuntimeError(f"{', '.join(clash)} is entered as not measured and marked: unmark it or remove the entry")
     total = float(np.sum(spec.counts))
     for f in fit.families:
         s = cal.sens.get((f.z, f.family))
@@ -483,11 +557,12 @@ def compose(spec: Spectrum, zs, cal: Calibration) -> Composition:
         results[f.z] = ElementResult(f.z, f.family, f.net, f.sigma, s, None, None, detected, note)
     use = [r for r in results.values() if r.sens is not None and r.detected]
     q = None
+    entered: dict[int, float] = {}
     if use:
         raw = np.array([r.net / r.sens.a for r in use])
         wt = raw / raw.sum()
         if cal.matrix is not None:
-            wt = _matrix_corrected(use, cal, flags, where)
+            wt, entered = _matrix_corrected(use, cal, flags, where, fixed_fractions(not_measured))
         for r, w in zip(use, wt):
             # one calibration analysis: its spread is unknown, so is the uncertainty (nan, shown as unknown)
             r.wt_frac, r.rel_unc = float(w), float(np.hypot(r.sigma / r.net, r.sens.log_sd))
@@ -495,18 +570,33 @@ def compose(spec: Spectrum, zs, cal: Calibration) -> Composition:
             if r.sens is not None and not r.detected and np.isfinite(r.net):
                 r.wt_frac = 0.0
         live = spec.live_time_s if spec.live_time_s > 0 else float("nan")
-        q = QuantResult(z=np.array([r.z for r in use]), shell=[r.family for r in use],
-                        net_cps=np.array([r.net / live for r in use]),
-                        net_rel_err=np.array([r.sigma / r.net for r in use]),
-                        wt_frac=wt, wt_rel_unc=np.array([r.rel_unc for r in use]), bg_windows_kev=[], raw={},
-                        source=spec.source, processing=[])
+        for e in not_measured:  # the entered elements: rows of the tables, no peak, no uncertainty of ours
+            results[e.z] = ElementResult(e.z, None, float("nan"), float("nan"), None, float(entered[e.z]), None, True,
+                                         f"entered: {e.formula} {e.wt_pct:g} wt % of the sample, not measured",
+                                         entered=True)
+            own_o = any(z == 8 for z, _ in e.fractions) and any(r.z == 8 for r in use)
+            flags.append(Flag("info", where, f"{e.formula} {e.wt_pct:g} wt % entered, not measured: included in "
+                                             f"the matrix correction and in the total"
+                                             + ("; its oxygen is part of the measured oxygen" if own_o else "")))
+        nan = float("nan")
+        ent = [results[e.z] for e in not_measured]
+        q = QuantResult(z=np.array([r.z for r in use + ent]), shell=[r.family or "" for r in use + ent],
+                        net_cps=np.array([r.net / live for r in use] + [nan] * len(ent)),
+                        net_rel_err=np.array([r.sigma / r.net for r in use] + [nan] * len(ent)),
+                        wt_frac=np.concatenate([wt, [r.wt_frac for r in ent]]),
+                        wt_rel_unc=np.array([r.rel_unc for r in use] + [nan] * len(ent)), bg_windows_kev=[], raw={},
+                        source=spec.source, processing=[],
+                        entered={e.z: (e.formula, e.wt_pct / 100.0) for e in not_measured})
+    elif not_measured:
+        flags.append(Flag("info", where, "compounds entered as not measured are not listed: no measured element "
+                                         "to complete them"))
     if cal.matrix is not None and abs(spec.takeoff_deg - cal.matrix["toa_deg"]) > 1.0:
         flags.append(Flag("warning", where, f"take-off angle {spec.takeoff_deg:g} deg, standards measured at "
                                             f"{cal.matrix['toa_deg']:g} deg: the references may not apply"))
     if total < FEW_COUNTS:
         flags.append(Flag("warning", where, f"{int(total):,} counts in this spectrum: the composition is dominated "
                                             f"by counting noise (see ±)"))
-    nq = [r for r in results.values() if r.sens is None]
+    nq = [r for r in results.values() if r.sens is None and not r.entered]
     for r in nq:
         flags.append(Flag("warning", where, f"{r.symbol} not quantified: {r.note}"))
     nd = [r.symbol for r in results.values() if r.sens is not None and not r.detected]
@@ -530,4 +620,8 @@ def compose(spec: Spectrum, zs, cal: Calibration) -> Composition:
         flags.append(Flag("warning", where, f"{p.text()}"))
     rec = {"method": cal.method, "fit": fit.record(), "calibration": cal.record(),
            "elements": [symbol(z) for z in zs], "detection": f"net >= {DETECT_SIGMA:g} sigma"}
-    return Composition(spec.label, spec.source, total, [results[z] for z in zs if z in results], q, up, flags, rec)
+    shown = [e for e in not_measured if e.z in results and results[e.z].entered]
+    if shown:
+        rec["not_measured"] = [{"formula": e.formula, "wt_pct_of_sample": e.wt_pct} for e in shown]
+    return Composition(spec.label, spec.source, total,
+                       [results[z] for z in zs if z in results] + [results[e.z] for e in shown], q, up, flags, rec)

@@ -166,6 +166,22 @@ def test_window_from_the_header_matches_a_hand_built_si3n4_window_and_is_used(te
     assert c.params["m_C_g_cm2"] < 5e-6 and "Si3N4" in c.params["window"]
 
 
+def test_joint_fit_sigma_is_the_scatter_of_repeated_spectra(template):
+    # Monte Carlo (nothing in common with the formula): 60 Poisson realisations of one spectrum. The standard
+    # deviation of the joint fit's nets must be the 1 sigma it reports (an SD from 60 samples is known to 9 %).
+    # Multiplied by the square root of the reduced deviance, that sigma was 3.7 times too large here.
+    zs = [O, NA, SI, CA]
+    nets, sig = [], []
+    for seed in range(60):
+        sp, _truth, _e0 = _synthetic(template, seed=300 + seed, header_window=True)
+        fit = fitnet.decompose(sp, zs, background="joint").fit
+        nets.append([fit.net_of(z).net for z in zs])
+        sig.append([fit.net_of(z).sigma for z in zs])
+    nets, sig = np.array(nets), np.array(sig)
+    for i, z in enumerate(zs):
+        assert 0.7 < nets[:, i].std(ddof=1) / sig[:, i].mean() < 1.4, (z, nets[:, i].std(ddof=1), sig[:, i].mean())
+
+
 def test_joint_fit_recovers_the_peak_areas_and_the_continuum(template):
     sp, truth, e0 = _synthetic(template, seed=9, header_window=True)
     zs = [O, NA, SI, CA]

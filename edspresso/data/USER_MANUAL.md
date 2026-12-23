@@ -171,7 +171,11 @@ A name or colour given to a stored spectrum is kept: it comes back when the file
 restores the stored one; **Default colour** the automatic one). The name is used in the legend, in figure exports and
 in data exports. The **Net intensities**
 tab gives, for every marked element, the fitted net counts per second of its line family (all its lines) in every
-spectrum, ± 1 σ: the shaded peak areas. Hover a cell for the lines, the net counts, the reduced chi-square and the
+spectrum, ± 1 σ: the shaded peak areas. The ± is the counting noise of the spectrum carried through the fit (the
+scatter that repeated acquisitions of the same spectrum would give). It does not say how well the fit describes the
+peak (the reduced chi-square and the "!" do), and for two elements whose lines overlap within their width (Si K
+with Ta M or W M, P K with Zr L) the split between them is less certain than the ± says. Hover a cell for the
+lines, the net counts, the reduced chi-square and the
 energy and width refinement. A "!" means a check fired: a strongly negative net (the fit does not describe the
 spectrum there: an overlap, or an element that is not marked), or a fit problem such as a refinement at its search
 limit (often overlapping L or M lines). The fits run in the background ("…" until they are back). The ROI-window
@@ -185,6 +189,13 @@ The **Composition** tab (map view, and Compare/spectra tabs) is a table of the c
 - **Basis ▾**: wt % or at % of the elements, oxide wt % or oxide mol % (each cation written as its oxide with the
   valences of Tools > Oxide valences…, O by stoichiometry). Changing the basis recomputes nothing.
 - **Leave out C (coating)**: carbon from the conductive coat is left out of the normalization (on by default).
+- **Not measured**: a compound the detector cannot measure but whose content is known, written as its formula and
+  its wt % of the whole sample (boron in a borosilicate glass: `B2O3 17.3`; several entries separated by commas).
+  It is included in the matrix correction and in the total, and its row reads "entered". In the oxide bases the
+  row is the compound as typed, at the wt % typed, whatever the valence table says; the measured oxides share the
+  rest. Standards library method only (the other method says in its notes that it leaves the entry out). The
+  formula holds one element, alone or with oxygen (`B2O3`, `H2O`, `Li`), and that element cannot be marked at the
+  same time. The entry belongs to the tab: it is not remembered between sessions.
 - **Copy** pastes into Excel; **Export…** writes every basis as CSV with a JSON record of the method and the
   calibration.
 
@@ -207,6 +218,9 @@ own (XPP, Pouchou & Pichoir 1991, with Reed's characteristic fluorescence). A sa
 current, so the result is normalized to 100 % over the marked elements: an element that is not marked or cannot be
 measured (B, Li, H) is missing from the total, and the others are too high by that share; it is missing from the
 matrix correction as well, which moves the soft lines by a few % in a boron-rich glass (docs/STANDARDS.md, Limits).
+When its content is known, **Not measured** puts it back in both: the measured elements then share what is left of
+the 100 %, and the result is as good as the entered value. When O is marked, the oxygen of an entered compound is
+part of the measured oxygen and is not added a second time.
 When O is not marked it is
 taken by stoichiometry for the matrix correction; mark O to use the measured oxygen instead. The library must have
 been measured at the same beam energy and take-off angle; the note says when it was not. The note gives, per
