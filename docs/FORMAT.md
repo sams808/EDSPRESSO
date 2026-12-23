@@ -122,7 +122,7 @@ Energy axis and acquisition:
 | `ElevationAngle` / `ElevationAngleActual` | (float) | degrees; equal in some fields, not in others | V values; difference **?** |
 | `DetectorResoultion` (sic) | (float) | eV, FWHM at Mn Kα | **H (strong)**: with this value as the Mn Kα FWHM, the Fiori–Newbury model FWHM² = FWHM_Mn² + 2.5 eV·(E − E_MnKα) gives three measured Kα widths within 3 % (O Kα measured 11 % broader) |
 | `DetectorType` | 113 | code **?** |
-| `AlThickness`, `AuThickness`, `SiDeadThickness`, `SiLiveThickness`, `ApThickness`, `BeWinThickness`, `ParThickness` | 0.03, 0.03, 0.03, 0.05, 0.04, 0, 0 | units **?** (µm and mm are both conceivable); shown raw only |
+| `AlThickness`, `AuThickness`, `SiDeadThickness`, `SiLiveThickness`, `ApThickness`, `BeWinThickness`, `ParThickness` | 0.03, 0.03, 0.03, 0.05, 0.04, 0, 0 | µm **H**: `ApThickness` 0.04 and `AlThickness` 0.03 are the 40 nm Si3N4 film and 30 nm Al of a silicon-nitride window (the values of the "C2" window in NIST EPQ); used as such by the physical continuum (`core.background.window_transmission`), where this window described the continuum of standards better than no window, while adding `AuThickness` or `SiDeadThickness` as layers made it worse (not used). `SiLiveThickness` 0.05: unit **?** |
 | `SolidAngle`, `SolidAngleFactor` | 1.0, 0.392 | **?** |
 | `DPPpulsePairRecognitionTime/Threshold`, `DPPshapingTimeFactor` | 0.64, 0.9, 3.0 | DPP settings, units **?** |
 | `MaxPeak`, `MaxPeakChannelNumber` | (int) | max counts and its channel (= `argmax(SpectrumCounts)`) | V (all 8 fields) |

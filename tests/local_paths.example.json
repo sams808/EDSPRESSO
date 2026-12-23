@@ -70,5 +70,27 @@
     "tolerance_kev": 0.6,
     "_note": "spectra with a clear Duane-Hunt cut-off: fitted limit vs a straight-line extrapolation of the falling continuum",
     "smeared": []
+  },
+  "pap_database": {
+    "file": "C:/path/to/PandPdb.csv",
+    "_note": "Pouchou & Pichoir binary k-ratio database as distributed with NIST EPQ (DTSA-II)"
+  },
+  "standards_check": {
+    "spec": "C:/path/to/standards_spec.json",
+    "loso_max": {
+      "Si": 0.0
+    },
+    "glass_file": "C:/path/to/a file with a reference glass.edaxh5",
+    "glass_field": "field of the glass",
+    "glass_elements": [
+      "symbols quantified"
+    ],
+    "glass_oxides_wt": {
+      "oxide": 0.0
+    },
+    "glass_tolerance": {
+      "oxide": 0.0
+    },
+    "_note": "standards library built from the spec: leave-one-standard-out error per element below loso_max; a reference glass against its published oxide composition (renormalised over the listed oxides)"
   }
 }

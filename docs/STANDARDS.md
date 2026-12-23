@@ -1,0 +1,71 @@
+# Standards library: spec file
+
+`edspresso standards build SPEC.json` builds the library used by the Composition tab (Method > Standards library).
+The method is described in `edspresso/core/standards.py` and in the user manual (section 15). The spec file and the
+library hold measured values: keep them outside the repository.
+
+## Spec file
+
+```json
+{
+  "kv": 20.0,
+  "toa_deg": 35.0,
+  "min_wt": 0.01,
+  "files": ["standards_2025", "more/one_file.edaxh5"],
+  "compositions": "standards_compositions.json",
+  "aliases": {"caf2": "Fluorite"},
+  "cup_pa": [["2025-01-15 10:05", 800.0], ["2025-01-15 11:40", 806.5]],
+  "exclude": [
+    {"field": "S1_Example-2", "reason": "other probe current, no cup reading"},
+    {"field_contains": ["fluor"], "unless_contains": "amp096", "reason": "wrong amplifier time"}
+  ],
+  "leave_out": {"O": {"TiO2": "O K at the Ti L edge"}}
+}
+```
+
+| Key | Meaning |
+|---|---|
+| `kv` | beam energy of the library; spectra at another energy are skipped (counted in the summary) |
+| `toa_deg` | take-off angle (degrees) of the spectra; others are skipped |
+| `min_wt` | an element below this mass fraction of a standard gives no reference (default 0.01) |
+| `files` | `.edaxh5` files, or folders searched for them; relative to the spec file |
+| `compositions` | `{standard: {element symbol: wt %}}`, inline or the name of a JSON file next to the spec; each composition is normalised to 100 % |
+| `aliases` | field-name spelling (lower case) to standard name |
+| `cup_pa` | Faraday-cup readings `["YYYY-MM-DD hh:mm", pA]` on the instrument clock of the files; a spectrum takes the latest reading of its day before it, else the first after it (counted in the notes) |
+| `exclude` | fields left out, each with its reason: `field` (exact name) or `field_contains` (any of the strings) with an optional `unless_contains` |
+| `leave_out` | per element, standards left out of that element's reference, each with its reason; a name that is not in `compositions` is an error |
+
+A field names its standard by an optional prefix (`S12_`, `MAC3_`, `12_`) followed by the standard's name up to the
+first `-`, `_` or space, compared without case. Fields that name no standard are skipped and counted.
+
+## What is computed
+
+For every spectrum of a standard, every excited line family of its elements (and C, for the coat) is fitted
+(`core.fitnet`). For each element at or above `min_wt`, the pure-element equivalent intensity is
+
+    P = (net counts / live time / beam current) / (C * ZAF_standard / ZAF_pure)
+
+with the XPP matrix correction and Reed's characteristic fluorescence (`core.matrix`). The reference of an element
+is the median over standards of the per-standard medians. The spread between standards and the
+leave-one-standard-out error (each standard quantified from the others, against its certified composition
+renormalised over the quantified elements) are stored with it and shown in the Composition tab.
+
+A peak gives a reference only when its net counts are determined and at least 3 sigma above zero; the others are
+counted per line in the "skipped" list of the summary. The summary ends with notes on what the build did to its
+input: certificates whose total is more than 1 % away from 100 (renormalised), spectra normalised with a cup
+reading taken after them, spectra kept with a remark of the peak fit (listed per spectrum in the spectra file),
+standards left out of the leave-one-out error. A spec with a missing entry, a cup reading of 0 pA or an unknown
+name stops the build with a sentence; a build with no usable spectrum writes nothing.
+
+## Limits
+
+- No continuum fluorescence; mass absorption coefficients from xraylib. On Pouchou and Pichoir's database of
+  measured binary k-ratios the correction reproduces the compositions within 1.2 % (lines above 3 keV), 3 %
+  (1 to 3 keV) and 15 % (below 1 keV, mostly rows next to an absorption edge), 1 sigma.
+- A sample spectrum has no beam-current reading, so unknowns are normalised to 100 %.
+- An element that is not measured (B, Li, H) is missing from the matrix too, which changes the absorption of the
+  soft lines. For a glass with 17 wt % B2O3 the correction computed without boron shifts the result by itself:
+  oxygen measured directly reads 6 % low against Si, Na2O 4 % low and ZrO2 5 % high (computed with this module's
+  own model for exact intensities). Oxygen taken by stoichiometry avoids the first; the others remain.
+- Light elements carry the largest errors; an element with a single standard has no spread and no
+  leave-one-standard-out error (shown as unknown).

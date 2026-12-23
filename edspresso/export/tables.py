@@ -148,8 +148,9 @@ def write_composition(results, path: Path) -> list[Path]:
     path.parent.mkdir(parents=True, exist_ok=True)
     rows = composition_rows(results)
     with path.open("w", newline="", encoding="utf-8") as fh:
-        fh.write(f"# {provenance()}\n# composition calibrated on EDAX quantifications of the same file; "
-                 f"see the .json sidecar for the method, the calibration and every flag\n")
+        methods = sorted({str(comp.record["method"]) for _, comp in results if comp.record.get("method")})
+        fh.write(f"# {provenance()}\n# composition method: {' | '.join(methods) or 'not recorded'}; "
+                 f"see the .json sidecar for the calibration, the fit and every flag\n")
         w = csv.DictWriter(fh, fieldnames=list(rows[0].keys()))
         w.writeheader()
         w.writerows(rows)

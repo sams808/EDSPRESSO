@@ -52,6 +52,7 @@ UNEXPLAINED_MIN_SHARE = 0.002
 UNEXPLAINED_REL_NEIGHBOUR = 0.10
 # Below this energy the background under the light-element peaks is not linear over the kernel width (detector
 # window absorption edges), so residuals and absent-peak tests are not reliable there: no check is made.
+COMPANION_SIGMA = 4.0  # filtered residual above this at another family's alpha line counts as "also seen" (a choice)
 CHECK_EMIN_KEV = 0.6
 ABSENT_SIGMA = 3.0
 ABSENT_WARN_WT = 0.01  # listed-without-peak elements holding this much of EDAX's result in total: amber, else info
@@ -131,8 +132,28 @@ def unexplained_peaks(spec: Spectrum, zs, fit: fitnet.FitResult | None = None) -
         if not area > UNEXPLAINED_MIN_SHARE * total:
             continue
         tol = fwhm_ev(spec, max(ek, 0.1)) / 2000
-        cands = [f"{c.line.name}" for c in candidates(ek, beam, tol) if c.line.rank <= 2]
-        out.append(UnexplainedPeak(ek, area, float(sig[k]) * wc, cands))
+
+        def other_family_seen(c) -> bool:
+            """The alpha line of another family of the candidate's element is a peak of the residual too (Zr Kα for a
+            peak at Zr Lα; Pt Lα for the same peak read as Pt Mα): the highest residual within 1.5 FWHM of that line
+            lies within FWHM/2 of it (the flank of a neighbouring peak does not count) and stands out."""
+            for ln in c.companions:
+                if ln.family == c.line.family or ln.rank != 1 or ln.energy_kev < CHECK_EMIN_KEV:
+                    continue
+                kc = int(np.argmin(np.abs(e - ln.energy_kev)))
+                half = fwhm_ev(spec, ln.energy_kev) / 2 / spec.ev_per_channel
+                w = max(2, int(round(3 * half)))
+                lo = max(0, kc - w)
+                seg = np.where(ok[lo:kc + w + 1], res[lo:kc + w + 1], -np.inf)
+                km = lo + int(np.argmax(seg))
+                if abs(km - kc) <= max(1.0, half) and res[km] > COMPANION_SIGMA * sig[km] and ok[km]:
+                    return True
+            return False
+
+        # the order stays a reading aid: an element with a second family in the spectrum first, then as listed
+        found = sorted((c for c in candidates(ek, beam, tol) if c.line.rank <= 2),
+                       key=lambda c: not other_family_seen(c))
+        out.append(UnexplainedPeak(ek, area, float(sig[k]) * wc, [c.line.name for c in found]))
     return out
 
 
@@ -213,12 +234,15 @@ class Calibration:
     used: list[str]  # analyses used (labels)
     left_out: list[tuple[str, str]]  # (label, reason)
     method: str = ""
+    # set for a standards library (core.standards): {"kv", "toa_deg"}; a is then the pure-element intensity and
+    # compose applies the XPP matrix correction
+    matrix: dict | None = None
 
     def of(self, z: int) -> Sensitivity | None:
         return next((s for (zz, _), s in self.sens.items() if zz == z), None)
 
     def record(self) -> dict:
-        return {"beam_kv": self.kv, "method": self.method, "analyses_used": self.used,
+        return {"beam_kv": self.kv, "method": self.method, "matrix": self.matrix, "analyses_used": self.used,
                 "analyses_left_out": [f"{a}: {r}" for a, r in self.left_out],
                 "left_out_reasons": [r for _, r in self.left_out],
                 "sensitivities": {s.name: {"a": s.a, "log_sd": s.log_sd, "n": s.n,
@@ -400,6 +424,28 @@ class Composition:
     record: dict = field(default_factory=dict)
 
 
+def _matrix_corrected(use: list[ElementResult], cal: Calibration, flags: list[Flag], where: str) -> np.ndarray:
+    """Normalised wt fractions with the XPP matrix correction (core.standards.quantify); O enters the matrix by
+    stoichiometry (valence table) when it is not quantified."""
+    from .quant import Z_O, load_valences, oxide_formula
+    from .standards import quantify
+    o_stoich = None
+    if all(r.z != Z_O for r in use):
+        valences, _ = load_valences()
+        o_stoich, a_o = {}, xlines.atomic_weight(Z_O)
+        for r in use:
+            v = valences.get(symbol(r.z))
+            if v:
+                _, x, y = oxide_formula(symbol(r.z), int(v))
+                o_stoich[r.z] = y * a_o / (x * xlines.atomic_weight(r.z))
+    c = quantify({(r.z, r.family): r.net for r in use}, {(r.z, r.family): r.sens.a for r in use},
+                 cal.matrix["kv"], cal.matrix["toa_deg"], o_by_stoichiometry=o_stoich)
+    if o_stoich is not None:
+        flags.append(Flag("info", where, "matrix correction: O not quantified, taken by stoichiometry from the "
+                                         "valence table for the matrix only"))
+    return np.array([c[r.z] for r in use])
+
+
 def compose(spec: Spectrum, zs, cal: Calibration) -> Composition:
     """Composition of a spectrum over the elements zs, with the sensitivities of `cal` (same beam energy)."""
     beam = spec.hv_kv if spec.hv_kv and spec.hv_kv > 0 else float(spec.energy_kev[-1])
@@ -425,6 +471,8 @@ def compose(spec: Spectrum, zs, cal: Calibration) -> Composition:
             note = f"{f.family} lines outside the fitted range"
         elif not (np.isfinite(f.sigma) and f.sigma > 0):
             note = "net counts undetermined (peak fit problem)"
+        elif s is None and cal.matrix is not None:
+            note = f"no standard for {symbol(f.z)} {f.family} at {cal.kv:g} kV in the standards library"
         elif s is None:
             note = (f"no EDAX quantification with {symbol(f.z)} {f.family} at {cal.kv:g} kV in this file to "
                     f"calibrate on")
@@ -438,6 +486,8 @@ def compose(spec: Spectrum, zs, cal: Calibration) -> Composition:
     if use:
         raw = np.array([r.net / r.sens.a for r in use])
         wt = raw / raw.sum()
+        if cal.matrix is not None:
+            wt = _matrix_corrected(use, cal, flags, where)
         for r, w in zip(use, wt):
             # one calibration analysis: its spread is unknown, so is the uncertainty (nan, shown as unknown)
             r.wt_frac, r.rel_unc = float(w), float(np.hypot(r.sigma / r.net, r.sens.log_sd))
@@ -450,6 +500,9 @@ def compose(spec: Spectrum, zs, cal: Calibration) -> Composition:
                         net_rel_err=np.array([r.sigma / r.net for r in use]),
                         wt_frac=wt, wt_rel_unc=np.array([r.rel_unc for r in use]), bg_windows_kev=[], raw={},
                         source=spec.source, processing=[])
+    if cal.matrix is not None and abs(spec.takeoff_deg - cal.matrix["toa_deg"]) > 1.0:
+        flags.append(Flag("warning", where, f"take-off angle {spec.takeoff_deg:g} deg, standards measured at "
+                                            f"{cal.matrix['toa_deg']:g} deg: the references may not apply"))
     if total < FEW_COUNTS:
         flags.append(Flag("warning", where, f"{int(total):,} counts in this spectrum: the composition is dominated "
                                             f"by counting noise (see ±)"))
@@ -470,7 +523,8 @@ def compose(spec: Spectrum, zs, cal: Calibration) -> Composition:
         flags.append(Flag("warning", where, f"peak fit: {p}"))
     unc = [r.symbol for r in results.values() if r.wt_frac and r.rel_unc is not None and not np.isfinite(r.rel_unc)]
     if unc:
-        flags.append(Flag("info", where, f"± unknown for {', '.join(unc)}: calibrated on a single EDAX analysis"))
+        why = "one standard only" if cal.matrix is not None else "calibrated on a single EDAX analysis"
+        flags.append(Flag("info", where, f"± unknown for {', '.join(unc)}: {why}"))
     up = unexplained_peaks(spec, zs, fit)
     for p in up:
         flags.append(Flag("warning", where, f"{p.text()}"))

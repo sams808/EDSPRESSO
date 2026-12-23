@@ -928,6 +928,8 @@ def add_background_menu(menu: QMenu, plot: SpectrumPlot, energy_kev: float = flo
                     "the channels free of peaks; gives the Duane-Hunt limit (charging)",
         "edax": "The physical model passed through the background points EDAX stored with the spectrum",
         "manual": "The physical model passed through your points: Ctrl + click on the spectrum to add one",
+        "joint": "Peaks and the physical model fitted together to the spectrum: the Net intensities table then shows "
+                 "the counts of this fit (the Composition tab keeps the filtered fit)",
     }
     for mode, label in MODES.items():
         a = sub.addAction(label, lambda m=mode: plot.set_background_mode(m))
@@ -938,7 +940,8 @@ def add_background_menu(menu: QMenu, plot: SpectrumPlot, energy_kev: float = flo
     a = sub.addAction("Show background curve", lambda: plot.set_background_visible(not plot.show_background))
     a.setCheckable(True)
     a.setChecked(plot.show_background)
-    a.setToolTip("The continuum as a dashed curve under each spectrum (display only: no net count depends on it)")
+    a.setToolTip("The continuum as a dashed curve under each spectrum (display only: no net count depends on it, "
+                 "except in 'fitted together', where peaks and continuum are one fit)")
     a = sub.addAction("Show EDAX background points", lambda: plot.set_edax_points_visible(not plot.show_edax_points))
     a.setCheckable(True)
     a.setChecked(plot.show_edax_points or plot.background_mode == "edax")

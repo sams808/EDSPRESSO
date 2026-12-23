@@ -113,6 +113,7 @@ class FitResult:
     method: str = METHOD
     refined: dict = field(default_factory=dict)  # per-spectrum energy offset, gain and FWHM^2 addition
     problems: list = field(default_factory=list)  # fit problems in words (refinement not converged, at a limit, singular)
+    held_at_zero: list = field(default_factory=list)  # secondary families (L/M next to a main family) held at 0
 
     def net_of(self, z: int) -> FamilyNet | None:
         return next((f for f in self.families if f.z == z), None)
@@ -121,6 +122,7 @@ class FitResult:
         return {"method": self.method, "chi2_reduced": self.chi2_reduced,
                 "kernel_channels_centre_side": list(self.kernel_channels), "fit_range_kev": list(self.fit_range_kev),
                 "refined": dict(self.refined), "problems": list(self.problems),
+                "held_at_zero": list(self.held_at_zero),
                 "families": {f.name: {"net_counts": f.net, "sigma": f.sigma} for f in self.families},
                 "line_energies": xlines.SOURCE}
 
@@ -135,25 +137,85 @@ def top_hat(spec: Spectrum) -> np.ndarray:
     return np.concatenate([np.full(ws, -1.0 / (2 * ws)), np.full(wc, 1.0 / wc), np.full(ws, -1.0 / (2 * ws))])
 
 
-def reference(spec: Spectrum, lines, shift=(0.0, 0.0), width_add_ev2: float = 0.0) -> np.ndarray:
+# Lines below this energy get their own position shifts and width in the refinement. The APEX manual describes
+# separate "shift" and incomplete-charge corrections at low energy; on the oxide standards of one detector (20 kV)
+# O K sat 9 eV and C K 15 eV below their xraylib energies and O K needed about +3000 eV^2 more FWHM^2 than the
+# resolution model, while Na..Si K (1.04 keV and above) were within 1.5 eV: one offset, gain and width cannot
+# describe both. Each fitted light-element K alpha below this energy (an "anchor": B, C, N, O, F when their K family
+# is fitted) gets its own shift; the other lines below it (L and M lines) take the shift interpolated between the
+# anchors, 0 at LOW_LINE_KEV, constant below the lowest anchor. The limit is a fitting choice: with 1.0 keV the
+# pure-element references of 28 standards agreed best (O 3.8 % between 16 standards; 6.3 % with 0.7 keV, where
+# Fe L at 0.705 keV was left unbroadened next to O K).
+LOW_LINE_KEV = 1.0
+
+
+def low_width_add(e0_kev: float, anchors, width_add_ev2: float, low_width_add_ev2: float | None) -> float:
+    """FWHM^2 addition (eV^2) of a line at e0_kev: the low-line addition at and below the highest anchor, going
+    linearly to the addition of the other lines at LOW_LINE_KEV."""
+    if low_width_add_ev2 is None or e0_kev >= LOW_LINE_KEV or not anchors:
+        return width_add_ev2
+    return float(np.interp(e0_kev, [anchors[-1][0], LOW_LINE_KEV], [low_width_add_ev2, width_add_ev2]))
+
+
+def low_shift_kev(e0_kev: float, anchors) -> float:
+    """Extra shift (keV) of a line at e0_kev from the anchors ((energy keV, shift keV), sorted by energy)."""
+    if not anchors or e0_kev >= LOW_LINE_KEV:
+        return 0.0
+    return float(np.interp(e0_kev, [a[0] for a in anchors] + [LOW_LINE_KEV], [a[1] for a in anchors] + [0.0]))
+
+
+def anchors_of(refined: dict) -> tuple:
+    """((energy keV, shift keV), ...) from a FitResult.refined record."""
+    return tuple((a["energy_kev"], a["shift_ev"] / 1000) for a in refined.get("low_line_shifts", []))
+
+
+def reference(spec: Spectrum, lines, shift=(0.0, 0.0), width_add_ev2: float = 0.0, anchors=(),
+              low_width_add_ev2: float | None = None) -> np.ndarray:
     """Unit-area spectrum (counts per channel) of a family: Gaussians at its lines, FWHM from the resolution model.
 
-    shift = (offset keV, relative gain) of the spectrum's energy axis against the tabulated energies, and
-    width_add_ev2 an addition to FWHM^2 (eV^2): both refined per spectrum by `fit` (refine=True) and recorded."""
+    shift = (offset keV, relative gain) of the spectrum's energy axis against the tabulated energies,
+    width_add_ev2 an addition to FWHM^2 (eV^2), anchors the extra shifts of lines below LOW_LINE_KEV
+    (`low_shift_kev`), low_width_add_ev2 the FWHM^2 addition of those lines (default: width_add_ev2): all refined
+    per spectrum by `fit` (refine=True) and recorded."""
     e = spec.energy_kev
     de = spec.ev_per_channel / 1000
     out = np.zeros_like(e, dtype=np.float64)
     for _, e0, w in lines:
-        f2 = fwhm_ev(spec, max(e0, 0.1)) ** 2 + width_add_ev2
+        f2 = fwhm_ev(spec, max(e0, 0.1)) ** 2 + low_width_add(e0, anchors, width_add_ev2, low_width_add_ev2)
         s = np.sqrt(max(f2, 100.0)) / 1000 / (2 * np.sqrt(2 * np.log(2)))
-        ec = e0 * (1 + shift[1]) + shift[0]
+        ec = e0 * (1 + shift[1]) + shift[0] + low_shift_kev(e0, anchors)
         out += w * de / (s * np.sqrt(2 * np.pi)) * np.exp(-0.5 * ((e - ec) / s) ** 2)
     return out
 
 
 # Bounds of the per-spectrum refinement (search limits, not physical values): +-30 eV offset, +-1 % gain,
-# FWHM^2 addition -1500..+3000 eV^2 (about -10..+20 eV on a 70 eV peak).
+# FWHM^2 addition -1500..+3000 eV^2 (about -10..+20 eV on a 70 eV peak), +-30 eV for each low-line anchor.
 _REFINE_BOUNDS = [(-0.03, 0.03), (-0.01, 0.01), (-1500.0, 3000.0)]
+_ANCHOR_BOUND_KEV = 0.03
+# FWHM^2 addition of the lines below LOW_LINE_KEV (search limits): incomplete charge collection broadens them well
+# beyond the resolution model (O K needed about +3000 eV^2 on one detector)
+_LOW_WIDTH_BOUNDS = (-1500.0, 10000.0)
+ANCHOR_MIN_SIGMA = 5.0  # an anchor shift at its limit is reported only when its peak is this significant
+SECONDARY_MIN_SIGMA = 3.0  # a main family below this many sigma is "not detected": its other families are not fitted
+
+
+def _solve_nonneg(cols, yf, wts, fitted, nonneg):
+    """`_solve` with the columns in `nonneg` held >= 0 (active set: a negative one is fixed at 0 and the rest
+    refitted, until none is negative). Held columns keep the sigma of the free fit. Returns also the held indices."""
+    coef, cov, chi2, singular = _solve(cols, yf, wts, fitted)
+    held: set[int] = set()
+    while True:
+        neg = [i for i in nonneg if i not in held and coef[i] < 0]
+        if not neg:
+            return coef, cov, chi2, singular, sorted(held)
+        held |= set(neg)
+        keep = [i for i in range(len(cols)) if i not in held]
+        c2, cov2, chi2, singular = _solve([cols[i] for i in keep], yf, wts, fitted)
+        sig_free = np.diag(cov).copy()
+        coef = np.zeros(len(cols))
+        coef[keep] = c2
+        cov = np.diag(sig_free)
+        cov[np.ix_(keep, keep)] = cov2
 
 
 def _solve(cols, yf, wts, fitted):
@@ -208,7 +270,8 @@ def _fit(spec: Spectrum, families: list[tuple[int, str]], emin_kev: float = EMIN
 
     refine: also fit the energy offset, gain and a FWHM^2 addition of the spectrum (Nelder-Mead on the chi-square
     of the linear fit), so that small calibration and width differences do not leak counts between neighbouring
-    peaks. The refined values are recorded in the result."""
+    peaks: first on the lines at or above LOW_LINE_KEV, then the shift of each light-element K line below it and
+    the width of the lines there. The refined values are recorded in the result."""
     beam = spec.hv_kv if spec.hv_kv and spec.hv_kv > 0 else float(spec.energy_kev[-1])
     emax_kev = min(beam, float(spec.energy_kev[-1])) if emax_kev is None else emax_kev
     y = np.asarray(spec.counts, dtype=np.float64)
@@ -227,39 +290,120 @@ def _fit(spec: Spectrum, families: list[tuple[int, str]], emin_kev: float = EMIN
         ls = family_lines(int(z), fam, float(beam))
         ls = tuple(l for l in ls if emin_kev <= l[1] <= emax_kev)
         fams.append((int(z), fam, ls))
+    # A secondary family (L or M lines of an element whose main family is fitted too) is fitted only when that main
+    # family is detected in a first pass (main families only, no refinement): the L lines of an absent element would
+    # otherwise take the counts of a neighbouring peak (K L at 0.26 keV under C K). It is reported with net 0.
+    not_fitted: dict[tuple[int, str], tuple] = {}
+    main_fams = [(z, fam, ls) for z, fam, ls in fams if ls and fam == default_family(z, beam)]
+    main_set = {(z, fam) for z, fam, _ in main_fams}
+    if any(ls and (z, fam) not in main_set and (z, default_family(z, beam)) in main_set for z, fam, ls in fams):
+        c0, cov0, chi0, sing0 = _solve([np.convolve(reference(spec, ls), h, mode="same") for _, _, ls in main_fams],
+                                       yf, wts, fitted)
+        s0 = np.sqrt(np.clip(np.diag(cov0), 0, None) * max(1.0, chi0 / max(1, int(fitted.sum()) - len(c0))))
+        seen = {(z, fam): bool(c >= SECONDARY_MIN_SIGMA * s) for (z, fam, _), c, s in zip(main_fams, c0, s0)}
+        if not sing0:
+            for i, (z, fam, ls) in enumerate(fams):
+                mk = (z, default_family(z, beam))
+                if ls and (z, fam) not in main_set and mk in main_set and not seen[mk]:
+                    not_fitted[(z, fam)] = ls
+                    fams[i] = (z, fam, ())
     used = [ls for _, _, ls in fams if ls]
 
-    def columns(p):
-        return [np.convolve(reference(spec, ls, (p[0], p[1]), p[2]), h, mode="same") for ls in used]
+    # anchors of the low-line shifts: K alpha of each fitted K family whose K alpha lies below LOW_LINE_KEV, when
+    # the fit also has a line above it (else the offset alone places the lines)
+    all_e = [e0 for ls in used for _, e0, _ in ls]
+    anchor_fams = []
+    if all_e and max(all_e) >= LOW_LINE_KEV:
+        for z, fam, ls in fams:
+            if fam == "K" and ls and max(ls, key=lambda l: l[2])[1] < LOW_LINE_KEV:
+                anchor_fams.append((max(ls, key=lambda l: l[2])[1], z))
+    anchor_fams.sort()
+    anchor_e = [a[0] for a in anchor_fams]
 
-    params = (0.0, 0.0, 0.0)
+    def columns(p, which=None):
+        """Filtered references for p = (offset, gain, width, low width, *anchor shifts); which: indices of `used`."""
+        anchors = tuple(zip(anchor_e, p[4:]))
+        return [np.convolve(reference(spec, used[i], (p[0], p[1]), p[2], anchors, p[3]), h, mode="same")
+                for i in (range(len(used)) if which is None else which)]
+
+    # An element's other families (L, M lines next to its main K or L family) cannot be negative: held >= 0.
+    main = {(z, fam) for z, fam, ls in fams if ls and fam == default_family(z, beam)}
+    used_keys = [(z, fam) for z, fam, ls in fams if ls]
+    nonneg = [i for i, (z, fam) in enumerate(used_keys)
+              if fam != default_family(z, beam) and (z, default_family(z, beam)) in main]
+
+    params = [0.0, 0.0, 0.0, 0.0] + [0.0] * len(anchor_e)
+    n_refined = 0
+    at_limit: list[int] = []
     problems: list[str] = []
     if used and refine:
         from scipy.optimize import minimize
-        # only channels near a fitted line change with the refinement: fit those (faster, same optimum)
-        near = np.zeros(n, dtype=bool)
-        for ls in used:
-            for _, e0, _ in ls:
-                near |= np.abs(spec.energy_kev - e0) <= 4 * fwhm_ev(spec, max(e0, 0.1)) / 1000
-        sub = fitted & near
-        wsub = 1.0 / var[sub]
-        scale = np.array([0.001, 0.0005, 100.0])  # 1 eV, 0.05 % gain, 100 eV^2: steps of similar effect
+        e_axis = spec.energy_kev
 
-        def clip(q):
-            return [min(max(v, lo), hi) for v, (lo, hi) in zip(q * scale, _REFINE_BOUNDS)]
+        def near(lines_ok):
+            m = np.zeros(n, dtype=bool)
+            for ls in used:
+                for _, e0, _ in ls:
+                    if lines_ok(e0):
+                        m |= np.abs(e_axis - e0) <= 4 * fwhm_ev(spec, max(e0, 0.1)) / 1000
+            return fitted & m
 
-        def cost(q):
-            return _solve(columns(clip(q)), yf, wsub, sub)[2]
+        def run(which, sub, idx, scale, bounds, start_steps):
+            """Nelder-Mead on params[idx] (others fixed) from their current values, linear fit of the families
+            `which` on the channels `sub`: stops when the simplex is within 0.3 steps and chi-square changes by
+            < 1e-4 of its starting value. Returns the result and the values reached before clamping to `bounds`."""
+            wsub = 1.0 / var[sub]
+            scale = np.asarray(scale)
+            start = np.array([params[j] for j in idx], dtype=float)
 
-        # stop when the simplex is within 0.3 steps and chi-square changes by < 1e-4 of its starting value
-        res = minimize(cost, np.zeros(3), method="Nelder-Mead",
-                       options={"xatol": 0.3, "fatol": 1e-4 * cost(np.zeros(3)), "maxiter": 150,
-                                "initial_simplex": np.array([[0, 0, 0], [5, 0, 0], [0, 4, 0], [0, 0, 5.0]])})
-        params = tuple(float(v) for v in clip(res.x))
-        if not res.success:
-            problems.append(f"energy/width refinement did not converge in {res.nit} iterations")
+            def full(q):
+                pp = list(params)
+                for j, v, (lo, hi) in zip(idx, start + q * scale, bounds):
+                    pp[j] = min(max(v, lo), hi)
+                return pp
+
+            def cost(q):
+                return _solve(columns(full(q), which), yf, wsub, sub)[2]
+
+            k = len(idx)
+            res = minimize(cost, np.zeros(k), method="Nelder-Mead",
+                           options={"xatol": 0.3, "fatol": 1e-4 * cost(np.zeros(k)), "maxiter": 150 + 50 * k,
+                                    "initial_simplex": np.vstack([np.zeros(k), np.diag(start_steps)])})
+            pp = full(res.x)
+            for j in idx:
+                params[j] = float(pp[j])
+            return res, start + res.x * scale
+
+        # Stage 1: offset, gain and the FWHM^2 addition from the lines at or above LOW_LINE_KEV (all lines when the
+        # fit has none there): marking a light element does not move or reshape the other peaks.
+        has_high = any(e0 >= LOW_LINE_KEV for ls in used for _, e0, _ in ls)
+        hi_ok = (lambda e0: e0 >= LOW_LINE_KEV) if has_high else (lambda e0: True)
+        which1 = [i for i, ls in enumerate(used) if any(hi_ok(e0) for _, e0, _ in ls)]
+        # 1 eV, 0.05 % gain, 100 eV^2: steps of similar effect
+        res1, raw1 = run(which1, near(hi_ok), [0, 1, 2], [0.001, 0.0005, 100.0], _REFINE_BOUNDS, [5.0, 4.0, 5.0])
+        params[3] = params[2]  # the lines below LOW_LINE_KEV take the same width unless stage 2 refines theirs
+        n_refined = 3
+        if not res1.success:
+            problems.append(f"energy/width refinement did not converge in {res1.nit} iterations")
         names = ("energy offset", "gain", "peak width")
-        hit = [nm for nm, v, (lo, hi) in zip(names, res.x * scale, _REFINE_BOUNDS) if v <= lo or v >= hi]
+        hit = [nm for nm, v, (lo, hi) in zip(names, raw1, _REFINE_BOUNDS) if v <= lo or v >= hi]
+        # Stage 2: the shift of each anchor and one FWHM^2 addition for the lines below LOW_LINE_KEV, on the
+        # channels near those lines, stage 1 kept.
+        if anchor_e:
+            which2 = [i for i, ls in enumerate(used) if any(e0 < LOW_LINE_KEV for _, e0, _ in ls)]
+            idx2 = [3] + [4 + i for i in range(len(anchor_e))]
+            # the low-line width starts from the stage-1 width (params[3], set above) and is searched around it
+            res2, raw2 = run(which2, near(lambda e0: e0 < LOW_LINE_KEV), idx2,
+                             [100.0] + [0.001] * len(anchor_e),
+                             [_LOW_WIDTH_BOUNDS] + [(-_ANCHOR_BOUND_KEV, _ANCHOR_BOUND_KEV)] * len(anchor_e),
+                             [5.0] * len(idx2))
+            if params[3] in _LOW_WIDTH_BOUNDS:
+                hit.append(f"width of the lines below {LOW_LINE_KEV:g} keV")
+            raw2 = raw2[1:]
+            n_refined += len(idx2)
+            if not res2.success:
+                problems.append(f"low-energy line refinement did not converge in {res2.nit} iterations")
+            at_limit = [i for i, v in enumerate(raw2) if abs(v) >= _ANCHOR_BOUND_KEV]
         if hit:
             problems.append(f"refined {', '.join(hit)} at the search limit: peak positions or shapes poorly described (often overlapping L or M lines); net counts of overlapping elements uncertain")
     out: list[FamilyNet] = []
@@ -267,9 +411,9 @@ def _fit(spec: Spectrum, families: list[tuple[int, str]], emin_kev: float = EMIN
     chi2r = float("nan")
     if used:
         cols = columns(params)
-        coef, cov, chi2, singular = _solve(cols, yf, wts, fitted)
+        coef, cov, chi2, singular, held = _solve_nonneg(cols, yf, wts, fitted, nonneg)
         model = np.stack(cols, axis=1) @ coef
-        dof = max(1, int(fitted.sum()) - len(coef) - (3 if refine else 0))
+        dof = max(1, int(fitted.sum()) - len(coef) - (n_refined if refine else 0))
         chi2r = chi2 / dof
         sig = np.sqrt(np.clip(np.diag(cov), 0, None) * max(1.0, chi2r))
         if singular:  # two references the data cannot tell apart: their split, and every sigma, are undetermined
@@ -286,7 +430,23 @@ def _fit(spec: Spectrum, families: list[tuple[int, str]], emin_kev: float = EMIN
         out = [FamilyNet(z, fam, float("nan"), float("nan"), ls) for z, fam, ls in fams]
     r = FitResult(spec.label, out, chi2r, (int(np.sum(h > 0)), int(np.sum(h < 0)) // 2),
                   (float(emin_kev), float(emax_kev)), spec.energy_kev, yf, var, model, fitted)
-    r.refined = {"offset_ev": 1000 * params[0], "gain_rel": params[1], "fwhm2_add_ev2": params[2]}
+    r.refined = {"offset_ev": 1000 * params[0], "gain_rel": params[1], "fwhm2_add_ev2": params[2],
+                 "low_fwhm2_add_ev2": params[3],
+                 "low_line_shifts": [{"line": f"{symbol(z)} K", "energy_kev": e0, "shift_ev": 1000 * s}
+                                     for (e0, z), s in zip(anchor_fams, params[4:])]}
+    for i in at_limit:
+        # the shift of a peak that is not there is undetermined: recorded, but no warning
+        f = next(f for f in out if f.z == anchor_fams[i][1] and f.family == "K")
+        if np.isfinite(f.net) and np.isfinite(f.sigma) and f.sigma > 0 and f.net >= ANCHOR_MIN_SIGMA * f.sigma:
+            problems.append(f"refined position of {f.name} at the search limit ({1000 * params[4 + i]:+.0f} eV): "
+                            f"its peak is not where the line is, or it overlaps another line; its net counts are "
+                            f"uncertain")
+    if used:
+        r.held_at_zero = [f"{symbol(used_keys[i][0])} {used_keys[i][1]}" for i in held]
+    for i, f in enumerate(r.families):
+        if (f.z, f.family) in not_fitted:
+            r.families[i] = FamilyNet(f.z, f.family, 0.0, float("nan"), not_fitted[(f.z, f.family)])
+            r.held_at_zero.append(f"{f.name} (main {default_family(f.z, beam)} family not detected)")
     r.problems = problems
     return r
 
@@ -340,7 +500,8 @@ class Decomposition:
 
     def record(self) -> dict:
         bg = self.continuum.record() if self.continuum is not None else {"method": SNIP_SOURCE}
-        return {"fit": self.fit.record(), "background (display only)": bg}
+        key = "background (fitted with the peaks)" if bg.get("mode") == "joint" else "background (display only)"
+        return {"fit": self.fit.record(), key: bg}
 
 
 def display_families(zs, beam_kev: float) -> list[tuple[int, str]]:
@@ -357,15 +518,21 @@ def decompose(spec: Spectrum, zs, families: list[tuple[int, str]] | None = None,
               points_kev=()) -> Decomposition:
     """Fit the elements zs (their default families, or the given ones) and split the result into one profile per
     family, on the display continuum `background` (a `core.background.MODES` key; points_kev for "manual").
-    Families with no line in the fitted range have no component."""
-    from .background import continuum
+    Families with no line in the fitted range have no component. In the "joint" mode the peaks and the physical
+    continuum are fitted together (`core.background.fit_joint`) and the net counts are those of that fit."""
+    from .background import continuum, fit_joint
     beam = spec.hv_kv if spec.hv_kv and spec.hv_kv > 0 else float(spec.energy_kev[-1])
     fams = display_families(zs, beam) if families is None else list(families)
-    r = fit(spec, fams)
+    if background == "joint":
+        r, cont = fit_joint(spec, zs, fams)
+    else:
+        r, cont = fit(spec, fams), None
     sh = (r.refined.get("offset_ev", 0.0) / 1000, r.refined.get("gain_rel", 0.0))
-    comps = [Component(f, f.net * reference(spec, f.lines, sh, r.refined.get("fwhm2_add_ev2", 0.0)))
+    comps = [Component(f, f.net * reference(spec, f.lines, sh, r.refined.get("fwhm2_add_ev2", 0.0),
+                                            anchors_of(r.refined), r.refined.get("low_fwhm2_add_ev2")))
              for f in r.families if f.lines and np.isfinite(f.net)]
-    cont = continuum(spec, zs, background, points_kev)
+    if cont is None:
+        cont = continuum(spec, zs, background, points_kev)
     return Decomposition(r, cont.counts, comps, cont)
 
 

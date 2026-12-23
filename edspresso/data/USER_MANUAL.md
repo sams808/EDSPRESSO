@@ -118,7 +118,8 @@ Lγ1, Ll; Ca K: Kα and Kβ), and the shaded thickness is the counts the fit giv
 least squares (Schamber 1977), the same as the Composition tab: overlapping peaks are separated by their shapes, so a
 small peak on the tail of a big one (F Kα next to O Kα, Co L) gets its own counts. Each band sits on the continuum and
 on the overlapping peaks, so it hugs the peak you see. The continuum under it is the one chosen in **Background**
-(below); it is drawn only: the fit does not use it, so no net count changes with it. An element with a negative or zero
+(below); it is drawn only: the fit does not use it, so no net count changes with it (except with the last choice,
+"fitted together"). An element with a negative or zero
 fitted net is not shaded; its number is in the Net intensities tab. Hover a band to read its net counts. The figure
 export has the same option, and its JSON record lists every family, its lines and its net counts.
 
@@ -131,13 +132,24 @@ the peak areas, as a dashed curve in each spectrum's colour:
 | Physical continuum (automatic) | the bremsstrahlung of the sample: Kramers' law with Lifshin's correction, times the absorption in the sample (its composition from EDAX's result stored with the spectrum) and the detector window, fitted to the channels free of peaks. It never rises above the spectrum. It gives the **Duane-Hunt limit**, the energy at which the continuum ends |
 | Physical, through EDAX's points | the same curve passed through the background points EDAX stored with the spectrum (diamonds) |
 | Physical, through my points | the same curve passed through your points (dots): **Ctrl + click** on the spectrum adds one, right-click > Background removes one or all. Points are energies, kept per dataset, and each spectrum's level at a point is the mean of its counts within ±½ FWHM |
+| Peaks + physical continuum, fitted together | the peaks of the marked elements and the physical continuum are fitted at once to the spectrum itself (no filter). The Net intensities tab then shows the counts of this fit. The Composition tab keeps the filtered fit |
+
+The detector window in the physical continuum is the one the file records (a silicon nitride film and an aluminium
+layer on a silicon grid); the export record says which window was used. Files without that record get no fixed
+window, and a carbon and an aluminium layer are fitted instead.
+
+"Fitted together" and the filtered fit usually agree within a few percent on strong, separate peaks. They differ most
+for a small peak on the flank of a large one and for the light elements, whose peaks have a tail the Gaussian shape
+does not describe. Neither is the reference: compare both when a number matters.
 
 Put your own points where the spectrum shows only continuum: a point on a peak or on its tail cannot be met without the
 curve rising above the spectrum, and the hover line says so. Below about 2 keV, a glass spectrum with many marked
 elements has almost no channel free of peaks, so the automatic curve follows the SNIP level there; points between the
 peaks (for example around 0.9 and 1.3 keV) pin it down.
 
-The **Duane-Hunt limit** should equal the beam energy (within a few %). Well below it (more than 10 %), the sample
+The **Duane-Hunt limit** should equal the beam energy. The fitted value is usually 0 to 5 % under it and can be up
+to 12 % under on a spectrum that does not charge (the model leaves out the detector thickness). Well below it (more
+than 15 %), the sample
 charges: the electrons land slower, which also changes the peak ratios and therefore the composition. The hover line
 of the spectrum and the note under the spectra view say so ("! check: … the sample probably charges"). A charging
 spectrum often shows a flat plateau of a few counts per channel from the cut-off up to the beam energy (electrons
@@ -176,23 +188,44 @@ The **Composition** tab (map view, and Compare/spectra tabs) is a table of the c
 - **Copy** pastes into Excel; **Export…** writes every basis as CSV with a JSON record of the method and the
   calibration.
 
+- **Method ▾**: where the sensitivities come from (below). **EDAX results in this file** needs no preparation;
+  **Standards library** needs a library built once from measured standards.
+
 How it is computed. The net counts of each element are fitted on the selection's own spectrum (top-hat filtered
 least squares, Schamber 1977: Gaussian line references at xraylib energies, widths from the detector
-resolution, a small energy and width correction refined per spectrum). The file does not store APEX's k-ratios
-or ZAF factors, so the counts are turned into weight fractions with sensitivities learned from the file itself:
-every EDAX quantification at the same beam energy gives net counts and EDAX weight fractions, and one factor per
-element is fitted to all of them. The result therefore follows EDAX's standardless quantification; it is not an
-independent ZAF correction.
+resolution, a small energy and width correction refined per spectrum; the light-element lines below 1 keV get their
+own position and width, because detectors record them slightly low and broad).
 
-- The note under the table lists, per element, how many analyses calibrated it and the leave-one-out error (each
-  analysis predicted from the others). That error is the realistic accuracy of a region's composition.
+*EDAX results in this file.* The file does not store APEX's k-ratios or ZAF factors, so the counts are turned into
+weight fractions with sensitivities learned from the file itself: every EDAX quantification at the same beam energy
+gives net counts and EDAX weight fractions, and one factor per element is fitted to all of them. The result
+therefore follows EDAX's standardless quantification; it is not an independent ZAF correction.
+
+*Standards library.* Each element has a reference intensity measured on standards of known composition (counts per
+second per nA that the pure element would give), and the composition is computed with a matrix correction of its
+own (XPP, Pouchou & Pichoir 1991, with Reed's characteristic fluorescence). A sample spectrum carries no beam
+current, so the result is normalized to 100 % over the marked elements: an element that is not marked or cannot be
+measured (B, Li, H) is missing from the total, and the others are too high by that share; it is missing from the
+matrix correction as well, which moves the soft lines by a few % in a boron-rich glass (docs/STANDARDS.md, Limits).
+When O is not marked it is
+taken by stoichiometry for the matrix correction; mark O to use the measured oxygen instead. The library must have
+been measured at the same beam energy and take-off angle; the note says when it was not. The note gives, per
+element, the error found when each standard is quantified from the others: that is the accuracy to expect. Building
+a library: section 15.
+
+- The note under the table lists, per element, how many analyses (or standards) calibrated it and the
+  leave-one-out error (each analysis or standard predicted from the others). That error is the realistic accuracy of
+  a region's composition.
 - An element with no calibration (never quantified by EDAX at that beam energy, or never above the noise) is
   shown as "—" and left out of the totals; the note says why. **n.d.** = not detected (net counts below 3 σ).
 - ± is 1 σ: counting statistics of the fitted peak combined with the calibration spread.
 - A single pixel holds few counts: its composition is noisy. Sum pixels (Box, Lasso) for numbers worth quoting.
 - Light elements (B, C, N, O, F) carry the largest errors; B is often not measurable at all.
-- A peak in the selection that no marked element explains is reported in the note with candidate elements
-  (**Mark X** adds one).
+- A peak in the selection that no marked element explains is reported in the note with up to three candidate
+  elements, each with its own **Mark X** link. An element whose other line family also shows a peak (Zr Kα for a
+  peak at Zr Lα) is listed first; otherwise the order is by distance to the line and is not a probability. Peaks
+  below 0.6 keV (C, N, O) are not searched: mark those elements yourself.
+- Notes that hold for several spectra are written once ("All 3 spectra: …").
 
 ## 6. Identifying elements
 
@@ -483,3 +516,35 @@ different acquisitions.
 ---
 
 EDSPRESSO, by Sami Soudani. MIT licence. Line energies: xraylib.
+
+## 15. Standards library
+
+A standards library turns the Composition tab into a standards-based quantification (Method ▾ > Standards library).
+It is built once per detector and beam energy, from spectra of standards measured with a known beam current, with
+the command line:
+
+```
+edspresso standards build standards_spec.json
+edspresso standards show
+```
+
+`build` reads the spec file, fits every spectrum, prints one row per element (reference intensity, spread between
+standards, leave-one-standard-out error) and writes `standards.json` in the configuration folder (section 12), plus
+a table with one row per spectrum and element next to it. A library at another beam energy is added to the same
+file; building again at the same energy replaces it. `show` prints the libraries in use.
+
+What is needed:
+
+- spectra of each standard in `.edaxh5` files, the field named after the standard (`S12_Andradite-2`, `Andradite`,
+  `MAC3_NaCl area`: an optional prefix, then the name);
+- the certified composition of each standard, in wt %;
+- beam-current readings (Faraday cup, in pA) with their date and time: each spectrum uses the latest reading of the
+  same day before it;
+- the same beam energy, working distance and take-off angle as the samples.
+
+The spec file format, with an example, is in `docs/STANDARDS.md` of the repository.
+
+Reading the table: the spread between standards is each element's calibration uncertainty; the leave-one-standard-out
+error is what the method gives on a material it has not seen. A standard that disagrees with the others for one
+element (an overlap, a second phase, a composition by difference) can be left out for that element in the spec,
+with the reason; the table lists it.

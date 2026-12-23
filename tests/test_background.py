@@ -22,14 +22,34 @@ from tests.test_peak_areas import template  # noqa: F401  (fixture)
 O, NA, SI, CA = 8, 11, 14, 20
 
 
-def _synthetic(template, e0_frac=0.8, m_c=3e-5, a=4000.0, floor=1.0, seed=1):
+def _si3n4_window(e_kev: float, t_sin_um: float, t_al_um: float) -> float:
+    """Si3N4 film + Al layer on a Si grid (0.15 mm, 78 % open), written out here from xraylib elemental
+    attenuation and hand stoichiometry: Si3N4 mass fractions from the atomic weights, densities 3.44 (Si3N4,
+    NIST EPQ), xraylib element densities for Al and Si."""
+    from math import exp
+    a_si, a_n = xrl.AtomicWeight(14), xrl.AtomicWeight(7)
+    w_si = 3 * a_si / (3 * a_si + 4 * a_n)
+    mu_sin = w_si * xrl.CS_Total(14, e_kev) + (1 - w_si) * xrl.CS_Total(7, e_kev)
+    film = exp(-mu_sin * 3.44 * t_sin_um * 1e-4 - xrl.CS_Total(13, e_kev) * xrl.ElementDensity(13) * t_al_um * 1e-4)
+    grid = 0.78 + 0.22 * exp(-xrl.CS_Total(14, e_kev) * xrl.ElementDensity(14) * 0.015)
+    return film * grid
+
+
+def _synthetic(template, e0_frac=0.8, m_c=3e-5, a=4000.0, floor=1.0, seed=1, header_window=False):
+    """header_window=False: a carbon window only (the header's window fields are removed); True: the Si3N4 + Al
+    window of the template's header (ApThickness, AlThickness in um) and no carbon."""
     rng = np.random.default_rng(seed)
     e = np.asarray(template.energy_kev, dtype=np.float64)
     beam = template.hv_kv
     e0 = e0_frac * beam
     ok = (e >= 0.1) & (e < e0)  # xraylib attenuation starts at 0.1 keV
     cont = np.zeros_like(e)
-    cont[ok] = a * (e0 - e[ok]) / e[ok] * np.exp(-np.array([xrl.CS_Total(6, float(v)) for v in e[ok]]) * m_c)
+    if header_window:
+        win_t = np.array([_si3n4_window(float(v), float(template.header["ApThickness"]),
+                                        float(template.header["AlThickness"])) for v in e[ok]])
+    else:
+        win_t = np.exp(-np.array([xrl.CS_Total(6, float(v)) for v in e[ok]]) * m_c)
+    cont[ok] = a * (e0 - e[ok]) / e[ok] * win_t
     cont += floor
     y = cont.copy()
     for z, line, area in ((O, xrl.KA_LINE, 4e6), (NA, xrl.KA_LINE, 2e6), (SI, xrl.KA_LINE, 3e6),
@@ -42,10 +62,13 @@ def _synthetic(template, e0_frac=0.8, m_c=3e-5, a=4000.0, floor=1.0, seed=1):
     counts = rng.poisson(y).astype(np.int64)
     header = {k: v for k, v in template.header.items()
               if k not in ("NumberofZElements", "ZAtoms", "WeightFraction", "NumberOfBackgroundPoints",
-                           "BackgroundChannels")}
+                           "BackgroundChannels") + (() if header_window else ("ApThickness", "AlThickness"))}
     sp = dataclasses.replace(template, counts=counts, header=header, z_identified=[O, NA, SI, CA],
-                             source=f"t::bg{e0_frac}{seed}", label="synthetic continuum")
+                             source=f"t::bg{e0_frac}{seed}{header_window}", label="synthetic continuum")
     return sp, cont, e0
+
+
+AREAS = {O: 4e6, NA: 2e6, SI: 3e6, CA: 1e6 + 1.3e5}  # family totals of the peaks _synthetic draws
 
 
 def test_physical_continuum_finds_the_duane_hunt_limit_and_follows_the_continuum(template):
@@ -118,6 +141,49 @@ def test_decompose_carries_the_continuum_and_the_nets_do_not_depend_on_it(templa
     assert [f.net for f in a.fit.families] == [f.net for f in b.fit.families]
     assert np.allclose(b.model - sum(c.profile for c in b.components), b.background)
     assert b.record()["background (display only)"]["mode"] == "physical"
+
+
+def test_window_from_the_header_matches_a_hand_built_si3n4_window_and_is_used(template):
+    w, text = bg.window_transmission(template)
+    e = np.asarray(template.energy_kev, dtype=np.float64)
+    for ev in (0.3, 0.45, 0.6, 1.0, 1.9, 5.0):  # below and above the N K edge (0.40 keV) and the Si K edge (1.84)
+        i = int(np.argmin(np.abs(e - ev)))
+        want = _si3n4_window(float(e[i]), float(template.header["ApThickness"]),
+                             float(template.header["AlThickness"]))
+        assert w[i] == pytest.approx(want, rel=2e-3), ev
+    assert "Si3N4 40 nm" in text and "Al 30 nm" in text
+    assert w[int(np.argmin(np.abs(e - 0.39)))] > w[int(np.argmin(np.abs(e - 0.43)))]  # the N K edge is there
+    bare = dataclasses.replace(template, header={k: v for k, v in template.header.items()
+                                                 if k not in ("ApThickness", "AlThickness")})
+    w0, text0 = bg.window_transmission(bare)
+    assert np.all(w0 == 1.0) and "not recorded" in text0
+    # a spectrum built with that window: the continuum follows it with no extra layer
+    sp, truth, e0 = _synthetic(template, seed=8, header_window=True)
+    c = bg.continuum(sp, [O, NA, SI, CA], "physical")
+    free = (e > 2.2) & (e < e0 - 0.5) & (np.abs(e - xrl.LineEnergy(CA, xrl.KA_LINE)) > 0.3) \
+        & (np.abs(e - xrl.LineEnergy(CA, xrl.KB_LINE)) > 0.3)
+    assert abs(c.counts[free].sum() / truth[free].sum() - 1) < 0.02
+    assert c.params["m_C_g_cm2"] < 5e-6 and "Si3N4" in c.params["window"]
+
+
+def test_joint_fit_recovers_the_peak_areas_and_the_continuum(template):
+    sp, truth, e0 = _synthetic(template, seed=9, header_window=True)
+    zs = [O, NA, SI, CA]
+    d = fitnet.decompose(sp, zs, background="joint")
+    assert d.continuum.mode == "joint" and not d.fit.problems, d.fit.problems
+    for f in d.fit.families:
+        assert abs(f.net / AREAS[f.z] - 1) < 0.02, (f.name, f.net, AREAS[f.z])
+        assert 0 < f.sigma < 0.01 * f.net
+    e = sp.energy_kev
+    mid = (e > 0.3) & (e < e0 - 0.5)
+    assert abs(d.background[mid].sum() / truth[mid].sum() - 1) < 0.02
+    assert abs(d.continuum.params["E0_kev"] - e0) < 0.15
+    # the nets of this mode are the joint fit's: they differ from the filtered fit's, and the record says which
+    top = fitnet.decompose(sp, zs)
+    assert [f.net for f in top.fit.families] != [f.net for f in d.fit.families]
+    rec = d.record()
+    assert rec["background (fitted with the peaks)"]["mode"] == "joint" and "fitted together" in rec["fit"]["method"]
+    assert np.allclose(d.model, d.fit.model)
 
 
 # ---------------------------------------------------------------------------------------------------- GUI

@@ -1,8 +1,9 @@
-"""Command line: `info`, `export`, `methods`, `gui`."""
+"""Command line: `info`, `export`, `methods`, `standards`, `gui`."""
 
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import os
 import sys
@@ -107,7 +108,41 @@ def cmd_gui(args) -> int:
     return run(args.file)
 
 
-COMMANDS = ("info", "export", "methods", "gui")
+def cmd_standards(args) -> int:
+    from .core import standards as S
+    if args.action == "show":
+        try:
+            libs = S.load_libraries()
+        except (ValueError, KeyError, TypeError, OSError) as exc:
+            print(f"standards library not readable ({S.library_path()}): {exc}")
+            return 1
+        if not libs:
+            print(f"no standards library ({S.library_path()})")
+            return 1
+        print(f"{S.library_path()}\n")
+        print("\n\n".join(S.table(lib) for lib in libs))
+        return 0
+    if args.spec is None:
+        print("standards build: give the spec file (JSON, see docs/STANDARDS.md)")
+        return 2
+    try:
+        lib, rows = S.build(args.spec)
+    except (ValueError, OSError) as exc:  # a spec that cannot be read or used: say why, no traceback
+        print(f"standards build: {exc}")
+        return 2
+    print(S.table(lib))
+    if not lib.refs:
+        print("\nno usable spectrum: nothing written (the reasons are in the 'skipped' list above)")
+        return 1
+    libs = [x for x in S.load_libraries(args.out) if abs(x.kv - lib.kv) > 0.1] + [lib]
+    path = S.save_libraries(sorted(libs, key=lambda x: x.kv), args.out)
+    rows_path = path.with_name(path.stem + f"_{lib.kv:g}kV_spectra.json")
+    rows_path.write_text(json.dumps(rows, indent=1, default=float), encoding="utf-8")
+    print(f"\nwrote {path} ({lib.kv:g} kV replaced or added) and {rows_path} (one row per spectrum and element)")
+    return 0
+
+
+COMMANDS = ("info", "export", "methods", "gui", "standards")
 
 
 def _as_gui_args(argv: list[str]) -> list[str]:
@@ -167,6 +202,12 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("methods", help="print an acquisition-conditions paragraph from file values only")
     p.add_argument("file", type=Path)
     p.set_defaults(func=cmd_methods)
+
+    p = sub.add_parser("standards", help="build or show the standards library (pure-element references, XPP)")
+    p.add_argument("action", choices=["build", "show"])
+    p.add_argument("spec", type=Path, nargs="?", help="build: the spec file (JSON, see docs/STANDARDS.md)")
+    p.add_argument("--out", type=Path, help="library file (default: standards.json in the config folder)")
+    p.set_defaults(func=cmd_standards)
 
     p = sub.add_parser("gui", help="open the desktop GUI")
     p.add_argument("file", type=Path, nargs="?")

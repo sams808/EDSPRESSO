@@ -257,7 +257,7 @@ class SpectraView(DocumentView):
         self.tables.addTab(self.net, "Net intensities")
         self.tables.addTab(self.composition, "Composition")
         self.tables.setTabToolTip(2, "Composition of every shown spectrum side by side (wt %, at %, oxide wt %, "
-                                     "oxide mol %), calibrated on EDAX's quantifications in each file")
+                                     "oxide mol %), by the method chosen in the tab")
         split = QSplitter(Qt.Orientation.Vertical)
         split.setChildrenCollapsible(True)
         split.addWidget(self.plot)
@@ -266,6 +266,9 @@ class SpectraView(DocumentView):
         split.setStretchFactor(1, 1)
         split.setSizes([520, 150])
         self.split = split
+        self._composition_fitted = False
+        self.composition.filled.connect(self._fit_composition_pane)
+        self.tables.currentChanged.connect(self._fit_composition_pane)
         self.body.addWidget(split)
         self.add_spectra(spectra, fit=True)
 
@@ -431,6 +434,19 @@ class SpectraView(DocumentView):
             self._fill_net()
 
         submit_decompositions(self.ws, f"spectra:{id(self)}", specs, zs, done, background=bg)
+
+    def _fit_composition_pane(self, *_):
+        """Once per view: when the Composition tab shows a table, grow the lower pane (never beyond 45 % of the
+        view) until every row shows. A size the user sets afterwards is kept."""
+        if self._composition_fitted or self.tables.currentWidget() is not self.composition \
+                or self.composition.table.rowCount() == 0:
+            return
+        self._composition_fitted = True
+        top, bottom = self.split.sizes()
+        need = self.composition.wanted_height() + self.tables.tabBar().sizeHint().height() + 4
+        want = min(need, int(0.45 * (top + bottom)))
+        if want > bottom:
+            self.split.setSizes([top + bottom - want, want])
 
     def shutdown(self):
         self.ws.jobs.cancel(f"fit:spectra:{id(self)}")

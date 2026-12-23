@@ -16,11 +16,17 @@ Physical continuum (bremsstrahlung), for 0 < E < E0 (zero above):
   first-order form of Philibert's absorption factor (J. Philibert, X-ray Optics and X-ray Microanalysis, Academic
   Press, 1963, 379-392); k (g/cm2, a mean depth of generation) is fitted. Its absorption edges (O K, Na K, Si K, ...)
   are the steps the measured continuum shows at those energies.
-- Detector window: D(E) = exp(-(mu/rho)_C(E) m_C - (mu/rho)_Al(E) m_Al), a light-element window approximated by a
-  polymer (as carbon) and an aluminium layer, mass thicknesses m (g/cm2) fitted: the window layers recorded in the
-  file have thicknesses in units that are not established (docs/FORMAT.md), so they are not used.
+- Detector window: D(E) = W(E) exp(-(mu/rho)_C(E) m_C - (mu/rho)_Al(E) m_Al). W is the window recorded in the SPC
+  header (`window_transmission`): a Si3N4 film of ApThickness and an Al layer of AlThickness, read as um (docs/FORMAT.md:
+  hypothesis; 0.04 / 0.03 are the 40 nm Si3N4 + 30 nm Al of the Amptek C2 window as defined in NIST EPQ
+  XRayWindowFactory, Si3N4 3.44 g/cm3), on a Si support grid 0.15 mm thick and 78 % open (EPQ, same window). On the
+  standards of one Octane Elect this W lowered the Poisson deviance of the joint fit by 21 % against no window; the
+  header's AuThickness and SiDeadThickness made it worse and are not used. Without those header fields W = 1. The
+  extra carbon and aluminium mass thicknesses m (g/cm2, from 0) are fitted: contamination or ice on the window, or the
+  whole window when the header gives none.
 - E0 is fitted between 0.3 and 1.02 times the beam energy: an insulating sample that charges lowers the
-  Duane-Hunt limit below the beam energy, and the fitted E0 says by how much (`charging_note`). A constant floor
+  Duane-Hunt limit below the beam energy, and the fitted E0 says by how much (`charging_note`, printed beyond
+  `CHARGING_REL`, the measured scatter of the fitted limit on spectra that do not charge). A constant floor
   (counts per channel, >= 0, up to the beam energy) takes the counts seen between E0 and the beam energy (stray
   continuum from electrons that land at full energy elsewhere; pile-up). Above the beam energy it is 0.
 - The curve may not rise above the measured spectrum anywhere (a background is part of the total): channels where it
@@ -39,6 +45,12 @@ Physical continuum (bremsstrahlung), for 0 < E < E0 (zero above):
   EDAX's peak identification within +-1.2 FWHM(E) is left out; channels more than 3 sigma above the fitted curve are
   then left out and the fit repeated (at most 5 times), so escape and sum peaks and any peak nobody listed do not
   pull the curve up.
+
+Peaks + continuum fitted together (mode "joint"): the Gaussians of every fitted family (positions and widths of the
+top-hat fit's refinement, `core.fitnet.fit`) and this continuum (a, c, k, floor; the Duane-Hunt limit, the window and
+the extra layers of the automatic fit are kept) are fitted at once to the raw spectrum from 0.1 keV to the beam energy, by maximum Poisson
+likelihood (`fit_joint`). Its net counts replace the top-hat ones where this mode is chosen; the families next to an
+element's main family are held >= 0 as in the top-hat fit. Incomplete charge collection tails are not modelled.
 
 Anchor points: the level at an energy is the mean count over the channels within +-0.5 FWHM(E) of it (stated in the
 record). A curve "through" n points keeps the automatic fit and refits the first min(n, 5) of (a, c, k, m_C, m_Al) so
@@ -69,12 +81,13 @@ MODES = {
     "physical": "Physical continuum (automatic)",
     "edax": "Physical, through EDAX's points",
     "manual": "Physical, through my points",
+    "joint": "Peaks + physical continuum, fitted together",
 }
 DEFAULT_MODE = "snip"
 
 PHYSICAL_SOURCE = ("physical continuum: Kramers (1923) with Lifshin's (1974) second term, x first-order Philibert "
-                   "(1963) absorption in the sample, x window transmission (polymer as C + Al, mass thicknesses "
-                   "fitted); xraylib CS_Total; fitted to peak-free channels (display only)")
+                   "(1963) absorption in the sample, x detector window (from the file's header, else none) and fitted "
+                   "extra C + Al layers; xraylib CS_Total; fitted to peak-free channels")
 
 EXCLUDE_FWHM = 1.2  # half-width (in FWHM(E)) left out around every listed line: a fitting choice, not a constant
 LEVEL_FWHM = 0.5  # half-width (in FWHM(E)) of the channels averaged for the level at a point: a display choice
@@ -82,9 +95,23 @@ CLIP_SIGMA = 3.0  # channels this many sigma above the curve are left out of the
 CLIP_PASSES = 5
 PSEUDO_GAP_FWHM = 3.0  # no peak-free channel within this many FWHM(E): SNIP enters as a pseudo-observation
 PSEUDO_REL = 0.20  # relative uncertainty given to those SNIP pseudo-observations (a fitting choice)
+# Support grid of the Amptek C2 Si3N4 window as defined in NIST EPQ (XRayWindowFactory.createSi3N4Window): Si, 0.15 mm,
+# 78 % open; Si3N4 density 3.44 g/cm3 (EPQ XRayWindow.SILICON_NITRIDE)
+GRID_SI_CM = 0.015
+GRID_OPEN = 0.78
+SI3N4_G_CM3 = 3.44
+JOINT_SOURCE = ("peaks + physical continuum fitted together to the raw spectrum (Poisson likelihood); Gaussian "
+                "positions and widths from the top-hat refinement; Duane-Hunt limit and extra window layers from the "
+                "automatic continuum; no incomplete-charge tails")
 FIT_EMIN_KEV = 0.1  # below it the detector noise peak at 0 keV dominates (same choice as core.fitnet.EMIN_KEV)
 E0_BOUNDS = (0.3, 1.02)  # fitted Duane-Hunt limit, as fractions of the beam energy (search limits)
-CHARGING_REL = 0.10  # a Duane-Hunt limit this far (relative) below the beam energy is reported as probable charging
+# A Duane-Hunt limit this far (relative) below the beam energy is reported as probable charging. The threshold sits
+# beyond the scatter of the fitted limit on spectra that do not charge: on 226 spectra of coated mineral standards at
+# 20 kV whose counts run up to the beam energy, the fitted limit was 0.882 to 1.0 x beam (median 0.967; 3 under 0.90,
+# none under 0.88). The model has no detector-thickness term (efficiency falling above ~10 keV), which the fit can
+# make up for with a lower limit and a higher floor. TODO: need reference for the unit of the SPC header's
+# SiLiveThickness before adding that term.
+CHARGING_REL = 0.15
 # parameter vector q = (a, c, k, m_C, m_Al, E0, floor): bounds wide enough for SEM targets and windows (search limits)
 _LO = (0.0, -0.95, 0.0, 0.0, 0.0)
 _HI = (np.inf, 10.0, 1e-2, 1e-3, 1e-3)
@@ -116,7 +143,7 @@ class Continuum:
             from .fitnet import SNIP_SOURCE
             r["method"] = SNIP_SOURCE
         else:
-            r.update(method=PHYSICAL_SOURCE, attenuation=xlines.SOURCE, params=dict(self.params), matrix=self.matrix,
+            r.update(method=PHYSICAL_SOURCE if self.mode != "joint" else f"{JOINT_SOURCE}; {PHYSICAL_SOURCE}", attenuation=xlines.SOURCE, params=dict(self.params), matrix=self.matrix,
                      fit_channels=self.fit_channels,
                      anchors=[{"source": s, "energy_kev": e, "level_counts": lv, "sigma": sg}
                               for s, e, lv, sg in self.anchors],
@@ -188,6 +215,39 @@ def _matrix(spec: Spectrum, zs) -> tuple[dict[int, float], str]:
                                             + " (approximation: no EDAX composition stored with the spectrum)")
 
 
+_WINDOW_CACHE: dict = {}
+
+
+def window_transmission(spec: Spectrum) -> tuple[np.ndarray, str]:
+    """Transmission of the detector window recorded in the SPC header (Si3N4 film ApThickness + Al AlThickness, as um,
+    on the EPQ C2 support grid) at every channel, and a sentence saying what was used. Ones when not recorded."""
+    h = spec.header or {}
+    try:
+        t_sin_um, t_al_um = float(h.get("ApThickness", 0) or 0), float(h.get("AlThickness", 0) or 0)
+    except (TypeError, ValueError):
+        t_sin_um = t_al_um = 0.0
+    e = np.asarray(spec.energy_kev, dtype=np.float64)
+    if not (t_sin_um > 0 or t_al_um > 0):
+        return np.ones_like(e), "detector window not recorded: none assumed (extra C and Al layers fitted)"
+    key = (t_sin_um, t_al_um, e.size, float(e[0]), float(e[-1]))
+    if key not in _WINDOW_CACHE:
+        rho_al = xrl.ElementDensity(13)
+        rho_si = xrl.ElementDensity(14)
+        out = np.zeros_like(e)
+        for i, ev in enumerate(e):
+            if ev < FIT_EMIN_KEV:
+                continue
+            tau = (xrl.CS_Total_CP("Si3N4", float(ev)) * SI3N4_G_CM3 * t_sin_um * 1e-4
+                   + xrl.CS_Total(13, float(ev)) * rho_al * t_al_um * 1e-4)
+            grid = GRID_OPEN + (1.0 - GRID_OPEN) * math.exp(-xrl.CS_Total(14, float(ev)) * rho_si * GRID_SI_CM)
+            out[i] = math.exp(-tau) * grid
+        _WINDOW_CACHE[key] = out
+    text = (f"detector window from the file: Si3N4 {1000 * t_sin_um:g} nm + Al {1000 * t_al_um:g} nm (header "
+            f"ApThickness/AlThickness read as um), Si grid {10 * GRID_SI_CM:g} mm {100 * GRID_OPEN:g} % open (NIST EPQ, "
+            f"Amptek C2)")
+    return _WINDOW_CACHE[key], text
+
+
 def _mu(z: int, e_kev: np.ndarray) -> np.ndarray:
     out = np.zeros_like(e_kev)
     for i, ev in enumerate(e_kev):
@@ -227,6 +287,7 @@ class _Model:
         self.chi = mu_m / sin_t
         self.mu_c = _mu(6, ep)
         self.mu_al = _mu(13, ep)
+        self.window, self.window_text = window_transmission(spec)
 
     def __call__(self, q) -> np.ndarray:
         a, c, k, m_c, m_al, e0, floor = q
@@ -234,7 +295,8 @@ class _Model:
         with np.errstate(divide="ignore", invalid="ignore"):
             gen = np.where(self.pos & (e < e0), a * (e0 - e) / np.where(self.pos, e, 1.0)
                            * (1.0 + c * (e0 - e) / e0), 0.0)
-        return gen / (1.0 + k * self.chi) * np.exp(-self.mu_c * m_c - self.mu_al * m_al) + floor * self.below_beam
+        return (gen / (1.0 + k * self.chi) * self.window * np.exp(-self.mu_c * m_c - self.mu_al * m_al)
+                + floor * self.below_beam)
 
 
 def _gaps(spec: Spectrum, use: np.ndarray, span: np.ndarray, e0_kev: float) -> np.ndarray:
@@ -302,7 +364,9 @@ def _fit_auto(spec: Spectrum, zs) -> tuple[Continuum, _Model]:
     if mid.sum() < 1:
         mid = use & (e < e0_0)
     a0 = float(np.median((y[mid] - floor0) * e[mid] / np.maximum(e0_0 - e[mid], 1e-3))) if mid.any() else 1.0
-    q0 = np.array([max(a0, 1e-6), 0.0, 1e-4, 2e-5, 1e-5, e0_0, floor0])
+    known_window = bool(np.any(model.window < 1.0))
+    q0 = np.array([max(a0, 1e-6), 0.0, 1e-4, 0.0 if known_window else 2e-5, 0.0 if known_window else 1e-5, e0_0,
+                   floor0])
     lo = np.array([*_LO, E0_BOUNDS[0] * beam, 0.0])
     hi = np.array([*_HI, E0_BOUNDS[1] * beam, np.inf])
     scale = np.array([max(a0, 1e-6), 1.0, 1e-4, 2e-5, 1e-5, 0.1 * beam, max(floor0, 1.0)])
@@ -354,8 +418,108 @@ def _fit_auto(spec: Spectrum, zs) -> tuple[Continuum, _Model]:
     params["snip_pseudo_channels"] = int(gap.sum())
     if gap.any():
         params["snip_pseudo_range_kev"] = [float(e[gap].min()), float(e[gap].max())]
+    params["window"] = model.window_text
     return Continuum(m, "physical", params=params, problems=problems, matrix=mtext,
                      fit_channels=int(sel.sum())), model
+
+
+def fit_joint(spec: Spectrum, zs, families: list[tuple[int, str]], comp: dict[int, float] | None = None):
+    """Peaks of `families` + the physical continuum fitted together (module docstring). comp: mass fractions of the
+    sample for its absorption (default: as the automatic continuum). Returns (FitResult, Continuum); cached."""
+    k = ("joint", _key(spec, zs, "joint", ()), tuple((int(z), str(f)) for z, f in families),
+         tuple(sorted(comp.items())) if comp else None)
+    with _LOCK:
+        if k in _CACHE:
+            _CACHE.move_to_end(k)
+            return _CACHE[k]
+    out = _fit_joint(spec, zs, families, comp)
+    with _LOCK:
+        _CACHE[k] = out
+        while len(_CACHE) > _CACHE_SIZE:
+            _CACHE.popitem(last=False)
+    return out
+
+
+def _fit_joint(spec, zs, families, comp):
+    from scipy.optimize import least_squares
+    from . import fitnet
+    r0 = fitnet.fit(spec, families)
+    ref = r0.refined
+    beam = float(spec.hv_kv) if spec.hv_kv and spec.hv_kv > 0 else float(spec.energy_kev[-1])
+    auto, model = _fit_auto(spec, zs)
+    mtext = auto.matrix
+    if comp:
+        model = _Model(spec, comp)
+        mtext = "given composition: " + ", ".join(f"{symbol(z)} {w:.3f}" for z, w in sorted(comp.items()))
+    e, y = model.e, np.asarray(spec.counts, dtype=np.float64)
+    used = [f for f in r0.families if f.lines and np.isfinite(f.net)]
+    problems = list(r0.problems)
+    if not used or "E0_kev" not in auto.params:
+        problems.append("joint fit not possible (no fitted family or no automatic continuum): top-hat nets kept")
+        return r0, Continuum(auto.counts, "joint", params=dict(auto.params), problems=problems + list(auto.problems),
+                             matrix=mtext, fit_channels=auto.fit_channels)
+    sh = (ref.get("offset_ev", 0.0) / 1000, ref.get("gain_rel", 0.0))
+    cols = np.stack([fitnet.reference(spec, f.lines, sh, ref.get("fwhm2_add_ev2", 0.0),
+                                      fitnet.anchors_of(ref), ref.get("low_fwhm2_add_ev2")) for f in used], axis=1)
+    sel = (e >= FIT_EMIN_KEV) & (e <= beam)
+    main = {(f.z, fitnet.default_family(f.z, beam)) for f in used}
+    nonneg = np.array([(f.z, f.family) not in main and (f.z, fitnet.default_family(f.z, beam)) in main
+                       for f in used])
+    p = auto.params
+    # kept from the automatic fit: the extra window layers and the Duane-Hunt limit. The limit is set by where the
+    # spectrum ends, which the peak-free channels already give; refitted with the peaks it follows the misfit under
+    # the strong low-energy lines instead (measured on standards: limits down to 0.43 x beam on spectra whose counts
+    # run up to the beam energy).
+    fixed = (p["m_C_g_cm2"], p["m_Al_g_cm2"], p["E0_kev"])
+    nj = len(used)
+
+    def cont(q):
+        a, c, kk, floor = q
+        return model((a, c, kk, fixed[0], fixed[1], fixed[2], floor))
+
+    n0 = np.array([max(f.net, 0.0) if nn else f.net for f, nn in zip(used, nonneg)])
+    q0 = np.array([p["a"], p["c"], p["k_g_cm2"], p["floor_counts"]])
+    lo = np.concatenate([np.where(nonneg, 0.0, -np.inf), [0.0, -0.95, 0.0, 0.0]])
+    hi = np.concatenate([np.full(nj, np.inf), [np.inf, 10.0, 1e-2, np.inf]])
+    x0 = np.clip(np.concatenate([n0, q0]), lo, hi)
+    scale = np.concatenate([np.maximum(np.abs(n0), 100.0), [max(q0[0], 1e-6), 1.0, 1e-4, max(q0[3], 1.0)]])
+
+    def resid(x):
+        return _deviance(y[sel], cols[sel] @ x[:nj] + cont(x[nj:])[sel])
+
+    res = least_squares(resid, x0, bounds=(lo, hi), x_scale=scale, method="trf", max_nfev=400)
+    if not res.success:
+        problems.append("joint peaks + continuum fit did not converge: the last estimate is shown")
+    dof = max(1, int(sel.sum()) - x0.size)
+    dev_red = float(np.sum(res.fun ** 2) / dof)
+    try:
+        cov = np.linalg.inv(res.jac.T @ res.jac)
+        sig = np.sqrt(np.clip(np.diag(cov)[:nj], 0, None) * max(1.0, dev_red))
+    except np.linalg.LinAlgError:
+        sig = np.full(nj, np.nan)
+        problems.append("joint fit: references not separable (singular): net counts undetermined")
+    nets = res.x[:nj]
+    # the bounded solver stops just inside a limit: a family at its lower limit is read from the active set
+    held = [f"{f.name}" for f, nn, act in zip(used, nonneg, res.active_mask[:nj]) if nn and act == -1]
+    fams_out, it = [], iter(range(nj))
+    for f in r0.families:
+        if f.lines and np.isfinite(f.net):
+            i = next(it)
+            fams_out.append(fitnet.FamilyNet(f.z, f.family, float(nets[i]), float(sig[i]), f.lines))
+        else:
+            fams_out.append(f)
+    c_counts = cont(res.x[nj:])
+    c_counts[e < FIT_EMIN_KEV] = 0.0
+    full = cols @ nets + c_counts
+    fr = fitnet.FitResult(r0.spectrum, fams_out, dev_red, r0.kernel_channels, (FIT_EMIN_KEV, beam), e, y,
+                          np.maximum(y, 1.0), full, sel, method=f"{JOINT_SOURCE}; {fitnet.METHOD}",
+                          refined=dict(ref), problems=problems, held_at_zero=held)
+    params = dict(zip(("a", "c", "k_g_cm2", "floor_counts"), (float(v) for v in res.x[nj:])))
+    params.update(m_C_g_cm2=fixed[0], m_Al_g_cm2=fixed[1], E0_kev=fixed[2], deviance_reduced=dev_red, beam_kv=beam,
+                  window=model.window_text)
+    # the charging sentence, if any, is already among the automatic fit's problems (same Duane-Hunt limit)
+    return fr, Continuum(c_counts, "joint", params=params, problems=list(auto.problems), matrix=mtext,
+                         fit_channels=int(sel.sum()))
 
 
 def _through(spec: Spectrum, auto: Continuum, model: _Model, pts: list[tuple[float, float, float]],
@@ -424,9 +588,13 @@ _CACHE_SIZE = 256
 
 def _key(spec: Spectrum, zs, mode, points) -> tuple:
     h = hashlib.sha1(np.ascontiguousarray(spec.counts).tobytes()).hexdigest()
+    hd = spec.header or {}
+    # header fields the model reads: the window and the matrix of the sample
+    model_in = tuple(None if hd.get(k) is None else np.asarray(hd.get(k)).tobytes()
+                     for k in ("ApThickness", "AlThickness", "ZAtoms", "WeightFraction"))
     return (h, float(spec.hv_kv), float(spec.takeoff_deg), float(spec.resolution_ev), float(spec.ev_per_channel),
             float(spec.offset_ev), tuple(sorted(int(z) for z in zs)), tuple(spec.z_identified or ()), mode,
-            tuple(round(float(p), 4) for p in points), tuple(edax_points_kev(spec)))
+            tuple(round(float(p), 4) for p in points), tuple(edax_points_kev(spec)), model_in)
 
 
 def continuum(spec: Spectrum, zs, mode: str = DEFAULT_MODE, points_kev=()) -> Continuum:
@@ -436,6 +604,10 @@ def continuum(spec: Spectrum, zs, mode: str = DEFAULT_MODE, points_kev=()) -> Co
     mode = mode if mode in MODES else DEFAULT_MODE
     if mode == "snip":
         return Continuum(snip_background(spec), "snip")
+    if mode == "joint":
+        from .fitnet import display_families
+        beam = float(spec.hv_kv) if spec.hv_kv and spec.hv_kv > 0 else float(spec.energy_kev[-1])
+        return fit_joint(spec, zs, display_families(zs, beam))[1]
     k = _key(spec, zs, mode, points_kev if mode == "manual" else ())
     with _LOCK:
         if k in _CACHE:

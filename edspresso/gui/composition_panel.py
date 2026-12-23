@@ -1,5 +1,6 @@
 """Composition tab: wt %, at %, oxide wt % or oxide mol % of any spectrum (a pixel, a box, a lasso, a phase, a stored
-analysis), from `core.composition` (calibrated on EDAX's quantifications in the same file).
+analysis), from `core.composition`: calibrated on EDAX's quantifications in the same file, or on the user's standards
+library (`core.standards`, XPP matrix correction), as the Method menu says.
 
 The calibration of a file and beam energy is computed once in the background and kept for the session. The
 composition of the shown spectra is recomputed when the spectra, the marked elements or "Leave out C" change; the
@@ -30,7 +31,30 @@ BASES = [("wt", "wt % (elements)", "Weight percent of the elements, normalized t
          ("oxwt", "Oxide wt %", "Weight percent of oxides: each cation written as one oxide (valence table), O by "
                                 "stoichiometry, normalized to 100 %"),
          ("oxmol", "Oxide mol %", "Mole percent of oxide formula units (Na2O, SiO2, …), normalized to 100 %")]
+METHODS = [("file", "EDAX results in this file",
+            "Sensitivities fitted to EDAX's own quantifications stored in the same file (no ZAF of its own)"),
+           ("standards", "Standards library",
+            "Pure-element references measured on standards (edspresso standards build) with the XPP matrix "
+            "correction; normalized to 100 %")]
 Z_C = 6
+
+_LIBS: dict = {"mtime": None, "libs": [], "error": ""}
+_LIBS_LOCK = threading.Lock()
+
+
+def standards_libraries() -> list:
+    """The user's standards libraries, read again when the file changes (thread-safe)."""
+    from ..core import standards as S
+    path = S.library_path()
+    mtime = path.stat().st_mtime if path.is_file() else None
+    with _LIBS_LOCK:
+        if _LIBS["mtime"] != mtime:
+            try:
+                _LIBS["libs"], _LIBS["error"] = (S.load_libraries(path) if mtime is not None else []), ""
+            except (ValueError, KeyError, TypeError, OSError) as exc:  # a damaged file: said where it is used
+                _LIBS["libs"], _LIBS["error"] = [], f"standards library not readable ({path}): {exc}"
+            _LIBS["mtime"] = mtime
+        return list(_LIBS["libs"])
 
 _CAL: dict[tuple[str, float], C.Calibration] = {}
 _CAL_LOCK = threading.Lock()
@@ -69,6 +93,8 @@ def _pm(v: float | None, rel: float | None) -> str:
 
 
 class CompositionPanel(QWidget):
+    filled = Signal()  # the table has new content
+
     def __init__(self, ws, key: str):
         super().__init__()
         self.ws = ws
@@ -90,6 +116,17 @@ class CompositionPanel(QWidget):
         self.basis.setToolTip("How to express the composition; changing it does not recompute anything")
         self.basis.currentIndexChanged.connect(self._basis_changed)
         row.addWidget(self.basis)
+        row.addWidget(QLabel("Method"))
+        self.method = QComboBox()
+        for k, text, tip in METHODS:
+            self.method.addItem(text, k)
+            self.method.setItemData(self.method.count() - 1, tip, Qt.ItemDataRole.ToolTipRole)
+        default = "standards" if standards_libraries() else "file"
+        m = str(settings().value("composition/method", default))
+        self.method.setCurrentIndex(next((i for i, (k, _, _) in enumerate(METHODS) if k == m), 0))
+        self.method.setToolTip("Where the sensitivities come from; changing it recomputes the composition")
+        self.method.currentIndexChanged.connect(self._method_changed)
+        row.addWidget(self.method)
         self.leave_c = QCheckBox("Leave out C (coating)")
         self.leave_c.setToolTip("Carbon from the conductive coat is not part of the sample: leave it out of the "
                                 "normalization (recorded in the export)")
@@ -160,9 +197,27 @@ class CompositionPanel(QWidget):
             self._empty("Mark the elements to quantify (Elements panel, or click a peak)")
             return
 
+        use_standards = self.method.currentData() == "standards"
+
         def work(progress, cancelled):
             out = []
+            libs = standards_libraries() if use_standards else []
             for i, (lab, sp, proj) in enumerate(items):
+                if use_standards:
+                    from ..core import standards as S
+                    lib = S.library_for(sp.hv_kv, libs, C.KV_TOLERANCE) if sp.hv_kv and sp.hv_kv > 0 else None
+                    if lib is None:
+                        have = ", ".join(f"{x.kv:g} kV" for x in libs) or "none"
+                        out.append((lab, None, _LIBS["error"] or (
+                            f"no standards library at {sp.hv_kv:g} kV (libraries: {have}; "
+                            f"build one with 'edspresso standards build')")))
+                    else:
+                        try:
+                            out.append((lab, C.compose(sp, zs, S.calibration(lib)), ""))
+                        except RuntimeError as exc:  # references or matrix iteration: this spectrum only
+                            out.append((lab, None, f"no composition: {exc}"))
+                    progress((i + 1) / len(items))
+                    continue
                 if proj is None:
                     out.append((lab, None, "this spectrum's file is not open: no calibration"))
                     continue
@@ -191,6 +246,10 @@ class CompositionPanel(QWidget):
         settings().setValue("composition/basis", self.basis.currentData())
         self.render()
 
+    def _method_changed(self, *_):
+        settings().setValue("composition/method", self.method.currentData())
+        self.refresh()
+
     def _leave_c_changed(self, on: bool):
         settings().setValue("composition/leave_out_c", "true" if on else "false")
         self.refresh()
@@ -215,7 +274,12 @@ class CompositionPanel(QWidget):
                 s = e.sens
                 tip = (f"{e.symbol} {e.family or ''}: net {e.net:.0f} ± {e.sigma:.0f} counts" if np.isfinite(e.net)
                        else f"{e.symbol}: not fitted")
-                if s is not None:
+                if s is not None and comp.record.get("calibration", {}).get("matrix"):
+                    tip += (f"\nreference from {s.n} standard(s)"
+                            + (f"; spread {100 * s.log_sd:.0f} %" if np.isfinite(s.log_sd) else " (no spread known)"))
+                    if np.isfinite(s.loo_rel_err):
+                        tip += f"; median error on the standards (leave one out) {100 * s.loo_rel_err:.0f} %"
+                elif s is not None:
                     tip += (f"\ncalibrated on {s.n} EDAX analysis(es); spread {100 * s.log_sd:.0f} %"
                             if np.isfinite(s.log_sd) else f"\ncalibrated on {s.n} EDAX analysis (no spread known)")
                     if np.isfinite(s.loo_rel_err):
@@ -294,10 +358,21 @@ class CompositionPanel(QWidget):
                 t.setItem(r, 1 + 2 * i, it)
         t.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
         self.notes.setText(self.notes_html(comps, errors))
+        self.filled.emit()
+
+    def wanted_height(self) -> int:
+        """Height of the panel at which every row of the table shows (notes at their capped height)."""
+        t, lay = self.table, self.layout()
+        table = (t.horizontalHeader().sizeHint().height() + t.rowCount() * t.verticalHeader().defaultSectionSize()
+                 + 2 * t.frameWidth() + t.horizontalScrollBar().sizeHint().height())
+        m = lay.contentsMargins()
+        return (m.top() + self.basis.sizeHint().height() + lay.spacing() + table + lay.spacing()
+                + self.notes_area.maximumHeight() + m.bottom())
 
     def notes_html(self, comps, errors) -> str:
         parts = []
         cals = {}
+        same: dict[tuple[str, str, str], list[str]] = {}  # (level, message, link) -> spectra: one line per message
         for lab, comp in comps:
             cal = comp.record.get("calibration", {})
             cals[(cal.get("beam_kv"), len(cal.get("analyses_used", [])))] = cal
@@ -306,18 +381,35 @@ class CompositionPanel(QWidget):
                 link = ""
                 for p in comp.unexplained:
                     if p.text() in text and p.candidates:
-                        sym = p.candidates[0].split()[0]
-                        try:
-                            z = atomic_number(sym)
-                        except ValueError:
-                            continue
-                        link = f" <a href='mark:{z}'>Mark {sym}</a>"
-                parts.append(f"<span style='color:{theme.tone_color(f.level)}'>{theme.TONE_GLYPH.get(f.level, '')} "
-                             f"{lab}: {text}</span>{link}")
+                        links = []  # one link per candidate named in the message: the order is not a probability
+                        for cand in p.candidates[:3]:
+                            sym = cand.split()[0]
+                            try:
+                                links.append(f"<a href='mark:{atomic_number(sym)}'>Mark {sym}</a>")
+                            except ValueError:
+                                continue
+                        link = (" " + " · ".join(dict.fromkeys(links))) if links else ""
+                same.setdefault((f.level, text, link), []).append(lab)
+        for (level, text, link), labs in same.items():
+            who = f"All {len(labs)} spectra" if len(labs) == len(comps) > 1 else ", ".join(labs)
+            parts.append(f"<span style='color:{theme.tone_color(level)}'>{theme.TONE_GLYPH.get(level, '')} "
+                         f"{who}: {text}</span>{link}")
         for lab, err in errors:
             parts.append(f"<span style='color:{theme.tone_color('warning')}'>! {lab}: {err}</span>")
         for (kv, n), cal in cals.items():
             loo = cal.get("sensitivities", {})
+            if cal.get("matrix"):
+                errs = ", ".join(f"{k.split()[0]} {100 * v['leave_one_out_median_rel_err']:.0f} %"
+                                 for k, v in loo.items() if k.split()[0] in {e.symbol for _, c in comps
+                                                                            for e in c.elements}
+                                 and np.isfinite(v["leave_one_out_median_rel_err"]))
+                parts.append(f"<i>Standards library at {kv:g} kV ({n} standards): pure-element references, XPP "
+                             f"matrix correction, normalized to 100 % (no beam current on the sample). "
+                             f"{'Median error on the standards, each predicted from the others: ' + errs + '. ' if errs else ''}"
+                             f"Elements not marked (B, Li, H) are not in the total."
+                             f"{' C left out (coating).' if self.leave_c.isChecked() and Z_C in self.zs else ''}"
+                             f"{' Oxides: O by stoichiometry from the valence table.' if self.basis.currentData() in ('oxwt', 'oxmol') else ''}</i>")
+                continue
             errs = ", ".join(f"{k.split()[0]} {100 * v['leave_one_out_median_rel_err']:.0f} %"
                              for k, v in loo.items() if np.isfinite(v["leave_one_out_median_rel_err"]))
             why: dict = {}

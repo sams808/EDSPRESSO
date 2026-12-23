@@ -40,7 +40,8 @@ The repository is PUBLIC: no measured values, sample or person names, local path
 
 Venv in `.venv` (Python 3.11, editable install `pip install -e ".[test]"`):
 
-- CLI: `.venv\Scripts\edspresso info PATH.edaxh5`, `... export PATH.edaxh5 --all --out figures`, `... methods PATH`
+- CLI: `.venv\Scripts\edspresso info PATH.edaxh5`, `... export PATH.edaxh5 --all --out figures`, `... methods PATH`,
+  `... standards build SPEC.json` / `standards show`
   (`export` parts: `--metadata --spectra --quant --images`, `--roi "Se:L,Si" --ratio Se/Si`; `--all` = the first four)
 - GUI: `.venv\Scripts\edspresso gui [PATH.edaxh5]`
 - Tests: `.venv\Scripts\python -m pytest -q` (reference-file tests skip when the file is absent;
@@ -105,11 +106,13 @@ Venv in `.venv` (Python 3.11, editable install `pip install -e ".[test]"`):
 - Display continuum (`core/background.py`): MODES snip / physical (Kramers-Lifshin x first-order Philibert absorption x
   C+Al window, E0 and a floor below the beam fitted by Poisson likelihood on peak-free channels, never above the
   spectrum, SNIP pseudo-observations where lines leave no free channel) / edax (through `SPC.BackgroundChannels`) /
-  manual (through the user's points, Ctrl+click, settings `background_points/<sha1>`). Display only: nets come from the
-  top-hat fit. `fitnet.decompose(..., background, points_kev)`, `Decomposition.continuum`; plot state
+  manual (through the user's points, Ctrl+click, settings `background_points/<sha1>`) / joint (peaks + physical
+  continuum fitted together on the raw spectrum, `background.fit_joint`: the nets of that mode are this fit's). The
+  window is the one in the SPC header (`window_transmission`: Si3N4 + Al on the EPQ C2 grid), extra C + Al fitted.
+  Display only except joint: nets come from the top-hat fit. `fitnet.decompose(..., background, points_kev)`, `Decomposition.continuum`; plot state
   `SpectrumPlot.background_state()`, menu `plotkit.add_background_menu`, settings `spectrum/background`,
   `spectrum/show_background`, `spectrum/edax_points`; export option `background_curve`. A fitted Duane-Hunt limit
-  < 0.9 x beam is reported as charging. `Jobs.cancel` drops the job's callbacks; views cancel their fit jobs in
+  < 0.85 x beam (`CHARGING_REL`, beyond the fit's measured scatter) is reported as charging; the joint mode keeps the automatic limit. `Jobs.cancel` drops the job's callbacks; views cancel their fit jobs in
   `shutdown`. Tests: `tests/test_background.py` (real-file check from `local_paths.json: background_check`).
 - Spectrum plots: wheel over the y axis or Shift + wheel zooms y (`_SpectrumBox.wheelEvent`); log scale and legend are
   remembered for all plots (settings `spectrum/log_y`, `spectrum/legend`). Tests: `tests/test_spectrum_display.py`.
@@ -118,6 +121,18 @@ Venv in `.venv` (Python 3.11, editable install `pip install -e ".[test]"`):
 - Annotations on maps and fields (`plot/annotations.py` model + matplotlib drawing, `gui/annotate.Annotations` menus
   and storage per dataset in settings `annotations/<sha1(source)>`, `TileCanvas.set_annotations`; export option
   `annotations`). Tests: `tests/test_annotations.py`.
+- Peak fit (`core/fitnet.py`): two-stage refinement (offset, gain, width from lines >= `LOW_LINE_KEV` = 1 keV; then one
+  shift per fitted light-element K line and one width for the lines below it); L/M families next to an element's main
+  family are held >= 0 and not fitted when the main family is not detected (`FitResult.held_at_zero`).
+- Standards quantification: `core/matrix.py` (XPP + Reed fluorescence, port of NIST EPQ, xraylib data) +
+  `core/standards.py` (library of pure-element intensities built from a spec file, `edspresso standards build|show`,
+  stored as `standards.json` in the config folder, never in the repository; `calibration(lib)` feeds
+  `composition.compose`, which then applies the matrix correction) + Method menu of the composition panel (settings
+  `composition/method`). A reference needs a peak >= 3 sigma (`MIN_REF_SIGNIFICANCE`); `Library.notes` says what the
+  build did to its input; unmeasured elements (B) are absent from the matrix (limit in docs/STANDARDS.md).
+  Unexplained-peak candidates: an element with a second family seen goes first (`COMPANION_SIGMA`); the panel
+  gives one Mark link per candidate. Spec format: `docs/STANDARDS.md`. Tests: `tests/test_matrix_standards.py` (PAP k-ratio
+  database and the real standards from `local_paths.json: pap_database, standards_check`).
 - Composition of any spectrum (pixel, box, lasso, Compare tab): `core/fitnet.py` (filtered least-squares net counts,
   per-spectrum energy/width refinement) + `core/composition.py` (per-element sensitivities fitted to the file's own
   EDAX net/wt pairs at one kV, leave-one-out errors; EDAX-list checks `edax_list_flags`, cached per spectrum source)

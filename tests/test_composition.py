@@ -35,8 +35,10 @@ def _fwhm_ev(res_ev, e_kev):
     return np.sqrt(res_ev ** 2 + 2.5 * (1000 * e_kev - 1000 * xrl.LineEnergy(25, xrl.KA_LINE)))
 
 
-def make_spectrum(tpl, areas: dict[int, float], shift_ev=0.0, background=3000.0, noise=True, label="synthetic"):
-    """K-family peaks of known total areas (counts) on a curved background."""
+def make_spectrum(tpl, areas: dict[int, float], shift_ev=0.0, background=3000.0, noise=True, label="synthetic",
+                  shifts_ev: dict[int, float] | None = None, rng=None, fwhm2_add_ev2: dict[int, float] | None = None):
+    """K-family peaks of known total areas (counts) on a curved background; shifts_ev: extra shift per element;
+    fwhm2_add_ev2: eV^2 added to the squared FWHM of an element's peaks (broader than the resolution model)."""
     e = tpl.energy_kev
     de = tpl.ev_per_channel / 1000
     y = background * np.exp(-e / 4.0) + 0.1 * background * np.exp(-((e - 0.8) / 0.4) ** 2)
@@ -49,9 +51,9 @@ def make_spectrum(tpl, areas: dict[int, float], shift_ev=0.0, background=3000.0,
                 pass
         tot = sum(r for _, r in rates)
         for e0, r in rates:
-            s = _fwhm_ev(tpl.resolution_ev, e0) / 1000 / 2.3548200450309493
-            y = y + area * r / tot * de / (s * np.sqrt(2 * np.pi)) * np.exp(-0.5 * ((e - e0 - shift_ev / 1000) / s) ** 2)
-    counts = RNG.poisson(y) if noise else np.round(y)
+            s = np.sqrt(_fwhm_ev(tpl.resolution_ev, e0) ** 2 + (fwhm2_add_ev2 or {}).get(z, 0.0)) / 1000 / 2.3548200450309493
+            y = y + area * r / tot * de / (s * np.sqrt(2 * np.pi)) * np.exp(-0.5 * ((e - e0 - (shift_ev + (shifts_ev or {}).get(z, 0.0)) / 1000) / s) ** 2)
+    counts = (rng or RNG).poisson(y) if noise else np.round(y)
     return dataclasses.replace(tpl, counts=counts.astype(np.int64), label=label, source=f"test::{label}")
 
 
@@ -75,6 +77,66 @@ def test_refinement_follows_a_calibration_shift(template):
     assert 4.0 < r.refined["offset_ev"] + 1000 * r.refined["gain_rel"] * 2.0 < 12.0
     for z, a in areas.items():
         assert abs(r.net_of(z).net / a - 1) < 0.03
+
+
+def test_a_low_energy_line_shift_is_refined_apart_from_the_axis(template):
+    # O K 9 eV below its tabulated energy, Na..Ca K in place: the low-line shift takes it, the gain stays near 0
+    areas = {8: 6.0e5, NA: 2.0e5, SI: 4.0e5, CA: 1.0e5}
+    sp = make_spectrum(template, areas, shifts_ev={8: -9.0}, label="low-shift", rng=np.random.default_rng(1))
+    r = fitnet.fit(sp, [(z, "K") for z in areas], refine=True)
+    (anchor,) = r.refined["low_line_shifts"]
+    assert anchor["line"] == "O K" and -12.0 < anchor["shift_ev"] + r.refined["offset_ev"] < -6.0, r.refined
+    assert abs(r.refined["gain_rel"]) < 0.003 and not r.problems, (r.refined, r.problems)
+    for z, a in areas.items():
+        assert abs(r.net_of(z).net / a - 1) < 0.03, (z, r.net_of(z).net, a)
+
+
+def test_broadened_peaks_get_their_own_widths_and_keep_their_areas(template):
+    # every peak broader than the resolution model by 1000 eV^2, O K by 3000 eV^2 (what incomplete charge collection
+    # does to a light-element line): the two refined widths must be the ones the spectrum was written with, and the
+    # areas the ones it was written with
+    areas = {8: 6.0e5, NA: 2.0e5, SI: 4.0e5, CA: 1.0e5}
+    added = {8: 3000.0, NA: 1000.0, SI: 1000.0, CA: 1000.0}
+    sp = make_spectrum(template, areas, fwhm2_add_ev2=added, label="broadened", rng=np.random.default_rng(3))
+    r = fitnet.fit(sp, [(z, "K") for z in areas], refine=True)
+    assert abs(r.refined["fwhm2_add_ev2"] - 1000.0) < 150.0, r.refined
+    assert abs(r.refined["low_fwhm2_add_ev2"] - 3000.0) < 300.0, r.refined
+    assert not r.problems, r.problems
+    for z, a in areas.items():
+        assert abs(r.net_of(z).net / a - 1) < 0.02, (z, r.net_of(z).net, a)
+
+
+def test_secondary_families_are_held_non_negative_and_main_ones_are_not(template):
+    # holes in the background at Ca Ll (fitted with Ca K) and at Mg Ka (main family, absent): the free fit makes
+    # both negative; Ca L is held at 0, Mg K keeps its negative value
+    sp = make_spectrum(template, {NA: 2.0e5, SI: 4.0e5, CA: 1.0e5}, label="secondary", rng=np.random.default_rng(2))
+    counts = sp.counts.copy()
+    for z, line in ((CA, xrl.L3M1_LINE), (MG, xrl.KA_LINE)):
+        dip = np.abs(sp.energy_kev - xrl.LineEnergy(z, line)) < 0.04
+        counts[dip] = (counts[dip] * 0.5).astype(np.int64)
+    sp = dataclasses.replace(sp, counts=counts)
+    fams = [(NA, "K"), (MG, "K"), (SI, "K"), (CA, "K"), (CA, "L")]
+    r = fitnet.fit(sp, fams, refine=False)
+    by = {(f.z, f.family): f for f in r.families}
+    assert r.held_at_zero == ["Ca L"] and by[(CA, "L")].net == 0.0
+    assert by[(MG, "K")].net < 0
+    for z, a in {NA: 2.0e5, SI: 4.0e5, CA: 1.0e5}.items():
+        assert abs(by[(z, "K")].net / a - 1) < 0.03
+
+
+def test_l_lines_of_an_absent_element_are_not_fitted(template):
+    # Ti is absent (no Ti K peak at 4.51 keV): its L family (0.45 keV, between C K and O K) is not fitted, reported
+    # with net 0 and the reason; Ca is present, so Ca L stays in the fit (held >= 0)
+    TI, C_ = 22, 6
+    areas = {C_: 1.0e5, 8: 6.0e5, SI: 4.0e5, CA: 1.0e5}
+    sp = make_spectrum(template, areas, label="ti-l-absent", rng=np.random.default_rng(5))
+    r = fitnet.fit(sp, [(C_, "K"), (8, "K"), (SI, "K"), (TI, "K"), (TI, "L"), (CA, "K"), (CA, "L")])
+    by = {(f.z, f.family): f for f in r.families}
+    assert by[(TI, "L")].net == 0.0 and "Ti L (main K family not detected)" in r.held_at_zero
+    assert not any(h.startswith("Ca L (main") for h in r.held_at_zero) and by[(CA, "L")].net >= 0
+    for z in (C_, 8, SI, CA):
+        assert abs(by[(z, "K")].net / areas[z] - 1) < 0.03, (z, by[(z, "K")].net)
+    assert [a["line"] for a in r.refined["low_line_shifts"]] == ["C K", "O K"] and not r.problems
 
 
 def test_a_missing_element_is_reported_and_a_listed_absent_one_too(template):
@@ -260,3 +322,30 @@ def test_map_composition_tab_shows_every_basis_and_exports(tmp_path, monkeypatch
         w.deleteLater()
         app.processEvents()
     assert not errors, [f"{e[0].__name__}: {e[1]}" for e in errors]
+
+
+def test_a_candidate_whose_other_family_is_also_a_peak_is_listed_first(template):
+    # a peak put exactly at Pt Mα (Zr Lα is 8 eV away): Pt is listed first by distance; with a peak at Zr Kα too,
+    # Zr goes first. The flank of a strong neighbour is not a second family: Mg Kα beside nothing of Tb stays Mg
+    # although Fe Kα stands 130 eV from Tb Lα.
+    tpl = dataclasses.replace(template, hv_kv=20.0)
+    e = tpl.energy_kev
+
+    def peak(y, e0, area):
+        s = _fwhm_ev(tpl.resolution_ev, e0) / 1000 / 2.3548200450309493
+        return y + area * (tpl.ev_per_channel / 1000) / (s * np.sqrt(2 * np.pi)) * np.exp(-0.5 * ((e - e0) / s) ** 2)
+
+    base = make_spectrum(tpl, {SI: 4.0e5}, label="companions", rng=np.random.default_rng(4))
+    pt_ma = xrl.LineEnergy(78, xrl.MA1_LINE)
+    y = peak(base.counts.astype(float), pt_ma, 2.0e5)
+    alone = dataclasses.replace(base, counts=np.round(y).astype(np.int64), source="test::l-alone")
+    with_k = dataclasses.replace(base, source="test::l-and-k", counts=np.round(
+        peak(y, xrl.LineEnergy(40, xrl.KA1_LINE), 3.0e3)).astype(np.int64))
+
+    def first(sp, zs, e0):
+        (p,) = [p for p in C.unexplained_peaks(sp, zs) if abs(p.energy_kev - e0) < 0.05]
+        return p.candidates[0].split()[0]
+
+    assert first(alone, [SI], pt_ma) == "Pt" and first(with_k, [SI], pt_ma) == "Zr"
+    fe = make_spectrum(tpl, {MG: 2.0e5, 26: 4.0e5}, label="flank", rng=np.random.default_rng(5))
+    assert first(fe, [SI], xrl.LineEnergy(MG, xrl.KA_LINE)) == "Mg"
