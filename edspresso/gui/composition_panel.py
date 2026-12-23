@@ -126,6 +126,10 @@ class CompositionPanel(QWidget):
         self.notes_area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.notes_area.setWidget(self.notes)
         self.notes_area.setMaximumHeight(int(4.6 * self.fontMetrics().lineSpacing()) + 6)
+        # small minimums: the tab must fit the views' default table height (the spectra view gives it 150 px) without
+        # taking height from the plot; the splitter makes it larger
+        self.notes_area.setMinimumHeight(int(1.5 * self.fontMetrics().lineSpacing()))
+        self.table.setMinimumHeight(int(2.5 * (self.fontMetrics().lineSpacing() + 8)))
         lay.addWidget(self.notes_area)
         self._empty("Select a region (Pick, Box, Lasso) or keep the whole map, and mark the elements to quantify")
 
