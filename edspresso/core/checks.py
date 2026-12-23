@@ -13,6 +13,8 @@ from ..io.model import Analysis, Field
 WT_SUM_TOLERANCE = 0.01
 # Reporting threshold (not a physical constant): above this fraction of pixels at the dtype limit, warn.
 SATURATION_WARN_FRACTION = 0.001
+# Reporting threshold: live time above the preset by more than this is flagged (stored values carry ~µs rounding).
+LIVE_TIME_TOLERANCE_S = 1e-3
 
 
 @dataclass
@@ -84,7 +86,9 @@ def check_analysis(an: Analysis) -> list[Flag]:
         if sp.dead_time_recorded is None:
             out.append(Flag("info", w, "dead time not recorded (SPC.DeadTime = 0)"))
         # maps and lines store PresetValue 10 with a nominal live time (FORMAT.md 8-9): not comparable
-        if sp.live_time_s > sp.preset_value_s > 0 and not (an.is_map or an.is_line):
+        # APEX stores live times such as 25.000002 s for a 25 s preset: ignore excesses below 1 ms
+        if sp.live_time_s > sp.preset_value_s + LIVE_TIME_TOLERANCE_S and sp.preset_value_s > 0 \
+                and not (an.is_map or an.is_line):
             out.append(Flag("warning", w, f"live time {sp.live_time_s:.3f} s exceeds preset {sp.preset_value_s} s"))
     q = an.quant
     if q is not None and q.z.size:

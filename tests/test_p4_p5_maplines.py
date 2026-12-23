@@ -110,6 +110,23 @@ def test_checks_are_calm(synth):
             assert not any("exceeds preset" in f.message for f in flags)
 
 
+def test_live_time_rounding_is_not_flagged():
+    """APEX stores 25.000002 s for a 25 s preset (seen in real files): no flag; a real excess still is."""
+    from types import SimpleNamespace
+
+    from tests.test_p2_core import make_spec
+
+    def flags(live_s):
+        sp = make_spec(np.full(2048, 5), lt=live_s)
+        sp.preset_value_s = 25.0
+        an = SimpleNamespace(h5path="/x", is_map=False, is_line=False, attrs={}, spectrum=sp, quant=None)
+        return [f.message for f in check_analysis(an) if "exceeds preset" in f.message]
+
+    assert flags(float(np.float32(25.000002))) == []
+    assert flags(25.0) == []
+    assert len(flags(25.5)) == 1
+
+
 def test_exports(synth, tmp_path):
     m_an = _one(synth, lambda a: a.is_map)
     files = export_map(m_an.map_data, tmp_path, "map", cube_npy=True)

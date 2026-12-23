@@ -30,6 +30,17 @@ Sections 7-9 below. Not verified yet: BSE images, multi-detector data (read by n
 | 1 | specimen | `/<project>/<specimen>` | `Density`, `Id`, `ND`, `Name`, `Provenance`, `ProvenanceLine`, `QuantMethod`, `RD`, `TD`, `Thickness`, `TimeStamp`, `UserId`, `XTilt`, `YTilt` | V |
 | 2 | field of view | `/<project>/<specimen>/<field>` … (8) | `Id`, `Name`, `NoOfSlices`, `SliceThickness`, `TimeStamp`, `UserId` | V |
 | 3 | analysis | `…/<field>/Full Area 1` | see §5 | V |
+| 15 | standards set (under `/<project>/EDSStandards`) | `EDSStandards/<set>` | same as a specimen (`QuantMethod` 10, `Thickness` 50) | V (seen in 1 file) |
+| 16 | stored standard | `EDSStandards/<set>/<standard name>` | same as a field; one compound dataset `STANDARDPARAMS` | V (seen in 1 file) |
+
+- `EDSStandards` is not read by the app yet (the reader lists it as unrecognised and shows it in the raw view).
+- `STANDARDPARAMS` (compound, 43 fields, by name): `ZList` (int16 ×30, the first `NumOfZlist` used), `StandardFractions`
+  and `StandardUncertainties` (float32 ×30, wt % as typed in by the user, not normalised), `StdKv`, `StdCurrent`
+  (1.0 in both standards seen), `StdRef` (a reference intensity, **?** unit), `LiveTime`, `WinType` (8), `DetType` (5),
+  `ElevationAngleActual`, `workingDistance`, `AlphaCounts_K/L/M` and their `Error_` and `Efficiency_` arrays (per
+  element, **?** meaning: H = pure-element intensity equivalents used by the standards quant), WDS counterparts (0).
+- A field named `ReferenceSpectra` holds analyses (GroupType 3, `SPC`/`SPCXML` like any spectrum) named like
+  `Cu_1nA_20kV_<yyyymmddhhmmssfff>`: the reference spectra taken on a Cu standard to rescale for beam current (H).
 
 - The group `Name` attribute equals the HDF5 group key in all 18 named groups (V). Display names come from `Name`.
 - `Thickness` = 50.0 on the specimen: unit **?** (nothing in the file says).
