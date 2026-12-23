@@ -126,6 +126,12 @@ def _versions() -> dict:
 def run(out: Path | None = None, platform: str = "offscreen", gui: bool = True) -> int:
     """Run every check. Returns 0 when all passed, 1 otherwise; writes the JSON report to `out` when given."""
     from . import APP_NAME, __version__
+    try:  # a hard crash (segmentation fault in a native library) then prints the Python stack of every thread
+        import faulthandler
+        if sys.stderr is not None:
+            faulthandler.enable(all_threads=True)
+    except (RuntimeError, OSError, ValueError, AttributeError):  # no usable stderr (windowed build): nothing to print to
+        pass
     cwd = os.getcwd()  # '/' when macOS LaunchServices (Finder, `open`) started the app
     base = Path(tempfile.mkdtemp(prefix="edspresso selftest é ")).resolve()
     borrowed = {k: os.environ.get(k) for k in ("EDSPRESSO_CONFIG_DIR", "QT_QPA_PLATFORM", "QT_QPA_FONTDIR")}
