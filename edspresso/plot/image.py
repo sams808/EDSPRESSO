@@ -122,8 +122,10 @@ def new_micrograph_figure(fld: Field, opts: MicrographOptions) -> Figure:
     return fig
 
 
-def draw_micrograph(fig: Figure, fld: Field, opts: MicrographOptions, style: Style = DEFAULT, analyses=None) -> dict:
-    """Draw the field image with scale bar, info bar and analysis outlines. Returns the record."""
+def draw_micrograph(fig: Figure, fld: Field, opts: MicrographOptions, style: Style = DEFAULT, analyses=None,
+                    annotations=None) -> dict:
+    """Draw the field image with scale bar, info bar and analysis outlines. Returns the record. annotations
+    (plot.annotations.Annotation, micrometres of the stored image) follow the crop and rotation."""
     img = fld.image_for(opts.detector)
     if img is None:
         raise ValueError(f"{fld.name}: no FOVIMAGE")
@@ -155,6 +157,15 @@ def draw_micrograph(fig: Figure, fld: Field, opts: MicrographOptions, style: Sty
             _draw_regions(ax, fld, view, opts, record, analyses)
         if opts.scale_bar:
             _draw_scale_bar(ax, view, opts, record)
+        if annotations:
+            from .annotations import draw_annotations
+
+            def to_axes(x_um, y_um):
+                xv, yv = raw_to_view_xy(x_um / img.pixel_um_x, y_um / img.pixel_um_y, img.data.shape, opts.geometry)
+                return float(xv) * view.pixel_um_x, float(yv) * view.pixel_um_y
+
+            draw_annotations(ax, annotations, opts.scale_font_pt, record, to_axes=to_axes,
+                             bounds=(0.0, view.width_um, 0.0, view.height_um))
         div = make_axes_locatable(ax)
         if opts.info_bar:
             text, src = _info_text(fld, view, opts.info_items, img)

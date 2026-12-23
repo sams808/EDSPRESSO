@@ -1,9 +1,9 @@
 """Spectra view: overlay and compare any number of spectra (analyses, map regions, line points).
 
 Top: the interactive plot (plotkit.SpectrumPlot). Bottom: three tabs, Series (show/hide, rename, remove,
-counts, live time), Net intensities (net counts per second of the marked elements' main lines in every spectrum,
-core.spectrum.integrate_roi with automatic background windows, Poisson 1 sigma) and Composition
-(gui.composition_panel). Nothing modifies a spectrum: the
+counts, live time), Net intensities (fitted net counts per second of each marked element's default line family in
+every spectrum, core.fitnet: top-hat filtered least squares, the counts the peak areas shade and the Composition tab
+uses) and Composition (gui.composition_panel). Nothing modifies a spectrum: the
 normalization is a display choice, recorded in every export.
 """
 
@@ -20,7 +20,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QColorDialog, QHeaderView, QMe
                                QTableWidgetItem, QTabWidget)
 
 from ...core import lines as xlines
-from ...core.spectrum import NORMALIZATIONS, channel_mask, default_roi, fwhm_ev, integrate_roi, normalize
+from ...core.spectrum import NORMALIZATIONS, channel_mask, fwhm_ev, normalize
 from ...io.elements import symbol
 from ...io.model import Spectrum
 from .. import theme
@@ -175,8 +175,8 @@ def spectrum_request(ws, project, spectra: list[Spectrum], labels: list[str], co
                          "Leader: a line from the peak up to its label. Full height: from the axis up"),
             ExportOption("label_orientation", "Orientation", ["vertical", "horizontal"], "Direction of the labels"),
             ExportOption("peak_areas", "Peak areas", areas_on_setting(),
-                         "Shade each marked element's integration window (main line ± 1 FWHM) between the spectrum and "
-                         "its background line: the counts of the Net intensities table (listed in the JSON record)",
+                         "Shade each marked element's fitted lines (all lines of its family) as a band of its fitted "
+                         "counts: the counts of the Net intensities table (listed in the JSON record)",
                          remember=False),
             ExportOption("marker_colors", "Colours", ["element colours", "grey"],
                          "Element colours: the colour each element has on screen (right-click an element in the "
@@ -210,6 +210,8 @@ class SpectraView(DocumentView):
         self._key = key
         self._title = title
         self.entries: list[Entry] = []
+        self._fits: dict = {}  # entry key -> Decomposition | error text, for _fit_zs and _fit_specs (see _refit)
+        self._fit_zs, self._fit_specs, self._fit_pending = None, None, None
         self.norm = "none"
         self.offset = 0.0  # stack offset per series, display only (fraction of the highest visible value)
         self.plot = SpectrumPlot()
@@ -236,8 +238,8 @@ class SpectraView(DocumentView):
         self.net = QTableWidget(0, 0)
         self.net.verticalHeader().setVisible(False)
         self.net.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.net.setToolTip("Net counts per second (± 1 sigma, Poisson) of each marked element's main line: ROI = line "
-                            "± 1 FWHM, background from line-free side windows (integrate_roi). Right-click to copy")
+        self.net.setToolTip("Fitted net counts per second (± 1 sigma) of each marked element's line family (all its "
+                            "lines), by filtered least squares: the shaded peak areas. Right-click to copy")
         enable_copy_menu(self.net)
         from ..composition_panel import CompositionPanel
         self.composition = CompositionPanel(workspace, f"spectra:{key}")
@@ -262,7 +264,7 @@ class SpectraView(DocumentView):
     def _build_toolbar(self):
         self.scale_group = self.tb_choice([("lin", "Linear", "Linear counts axis"),
                                            ("log", "Log", "Logarithmic counts axis (channels with 0 counts not drawn)")],
-                                          "lin", self._set_scale)
+                                          "log" if self.plot.log_y else "lin", self._set_scale)
         self.toolbar.addSeparator()
         self.tb_label("Y")
         menu = QMenu(self)
@@ -390,16 +392,43 @@ class SpectraView(DocumentView):
             return
         self.plot.set_markers(element_markers(self.ws.elements, beam, 0.0, beam))
 
-    def _update_areas(self):
+    def _fits_current(self) -> bool:
+        """The fits held are those of the spectra shown, for the marked elements."""
+        return (getattr(self, "_fit_zs", None) == tuple(self.ws.elements.zs)
+                and getattr(self, "_fit_specs", None) == {str(id(e)): id(e.spectrum) for e in self.entries})
+
+    def _refit(self):
+        """Fit every spectrum for the marked elements on a worker thread (cached per spectrum); the areas and the Net
+        intensities table are filled when the fits are back."""
+        from ..plotkit import submit_decompositions
+        zs, specs = tuple(self.ws.elements.zs), {str(id(e)): e.spectrum for e in self.entries}
+        if self._fits_current() or getattr(self, "_fit_pending", None) == (zs, {k: id(v) for k, v in specs.items()}):
+            return
+        self._fit_pending = (zs, {k: id(v) for k, v in specs.items()})
+
+        def done(res):
+            self._fit_pending = None
+            self._fits, self._fit_zs, self._fit_specs = res, zs, {k: id(v) for k, v in specs.items()}
+            self._draw_fit_areas()
+            self._fill_net()
+
+        submit_decompositions(self.ws, f"spectra:{id(self)}", specs, zs, done)
+
+    def _draw_fit_areas(self):
         from ..plotkit import peak_area_items
-        zs = self.ws.elements.zs
         areas = []
-        for e in self.entries:
-            key = str(id(e))
-            if zs and key in getattr(self, "_scales", {}):
-                k, off = self._scales[key]
-                areas += peak_area_items(key, e.spectrum, zs, self.ws.elements, k, off)
+        if self._fits_current():
+            for e in self.entries:
+                key = str(id(e))
+                dec = self._fits.get(key)
+                if key in getattr(self, "_scales", {}) and dec is not None and not isinstance(dec, str):
+                    k, off = self._scales[key]
+                    areas += peak_area_items(key, dec, self.ws.elements, k, off)
         self.plot.set_areas(areas)
+
+    def _update_areas(self):
+        self._draw_fit_areas()
+        self._refit()
 
     def on_elements_changed(self):
         self._update_markers()
@@ -492,23 +521,34 @@ class SpectraView(DocumentView):
         self._fill_series()
         self.redraw()
 
-    def net_rows(self):
-        """[(entry, [(line, ROIResult | None, error text)])] for the marked elements' main lines."""
+    def net_rows(self, compute: bool = False):
+        """[(entry, [(Z, FamilyNet | None, Decomposition | None, note)])] of the marked elements in every spectrum.
+        Fits not back yet are pending (note "fitting…") unless compute=True, which fits them here (exports)."""
+        from ...core.fitnet import decompose
         zs = self.ws.elements.zs
+        fits = self._fits if self._fits_current() else {}
         out = []
         for e in self.entries:
-            sp = e.spectrum
+            dec = fits.get(str(id(e)))
+            if dec is None and compute and zs:
+                try:
+                    dec = decompose(e.spectrum, zs)
+                except Exception as exc:  # noqa: BLE001  reported in the cell
+                    dec = f"{type(exc).__name__}: {exc}"
             cells = []
             for z in zs:
-                ln = xlines.main_line(z, sp.hv_kv)
-                if ln is None:
-                    cells.append((None, None, f"no line excited at {sp.hv_kv:g} kV"))
-                    continue
-                try:
-                    roi = default_roi(sp, ln, avoid_z=zs)
-                    cells.append((ln, integrate_roi(sp, roi, check_z=zs, own_z=z), ""))
-                except ValueError as exc:
-                    cells.append((ln, None, str(exc)))
+                if dec is None:
+                    cells.append((z, None, None, "fitting…"))
+                elif isinstance(dec, str):
+                    cells.append((z, None, None, f"fit failed: {dec}"))
+                else:
+                    f = dec.fit.net_of(z)
+                    if f is None:
+                        cells.append((z, None, dec, f"no line excited at {e.spectrum.hv_kv:g} kV"))
+                    elif not np.isfinite(f.net):
+                        cells.append((z, None, dec, f"{f.name}: no line in the fitted range"))
+                    else:
+                        cells.append((z, f, dec, ""))
             out.append((e, cells))
         return out
 
@@ -534,27 +574,40 @@ class SpectraView(DocumentView):
         t.setColumnCount(1 + len(zs))
         t.setRowCount(len(rows))
         t.setHorizontalHeaderLabels(["Spectrum"] + [f"{symbol(z)} (cps)" for z in zs])
+        self._refit()
         for r, (e, cells) in enumerate(rows):
             it = QTableWidgetItem(e.label)
             it.setForeground(QColor(e.shown_color()))
             t.setItem(r, 0, it)
-            for c, (ln, res, err) in enumerate(cells, 1):
-                if res is None:
-                    cell = QTableWidgetItem("—")
-                    cell.setToolTip(err)
+            live = e.spectrum.live_time_s
+            for c, (z, f, dec, note) in enumerate(cells, 1):
+                if f is None:
+                    cell = QTableWidgetItem("…" if note == "fitting…" else "—")
+                    cell.setToolTip(note)
                 else:
-                    bad = [f for f in res.flags if f.level == "error"]
-                    warn = [f for f in res.flags if f.level == "warning"]
-                    glyph = "✗ " if bad else "! " if warn else ""
-                    cell = QTableWidgetItem(f"{glyph}{res.net_cps:.4g} ± {res.net_cps_sigma:.2g}")
-                    if bad or warn:
-                        cell.setForeground(QColor(theme.tone_color("error" if bad else "warning")))
-                    bg = "; ".join(f"{s} {w[0]:.3f}–{w[1]:.3f}" for s, w in (("left", res.roi.bg_left_kev),
-                                                                             ("right", res.roi.bg_right_kev)) if w)
-                    cell.setToolTip(f"{ln.name}: ROI {res.roi.lo_kev:.3f}–{res.roi.hi_kev:.3f} keV, background "
-                                    f"{res.background_model}{' (' + bg + ')' if bg else ''}\nnet {res.net:.1f} ± "
-                                    f"{res.net_sigma:.1f} counts in {res.live_time_s:g} s"
-                                    + ("".join(f"\n{f.level}: {f.message}" for f in res.flags)))
+                    neg = np.isfinite(f.sigma) and f.sigma > 0 and f.net < -3 * f.sigma
+                    unknown = not (np.isfinite(f.sigma) and f.sigma > 0)
+                    check = bool(dec.fit.problems) or neg or unknown
+                    glyph = "! " if check else ""
+                    if live > 0:
+                        sig = f"{f.sigma / live:.2g}" if not unknown else "?"
+                        cell = QTableWidgetItem(f"{glyph}{f.net / live:.4g} ± {sig}")
+                    else:
+                        cell = QTableWidgetItem(f"{glyph}{f.net:.4g} counts")
+                    if check:
+                        cell.setForeground(QColor(theme.tone_color("warning")))
+                    r_ = dec.fit.refined
+                    tip = [f"{f.name} fitted ({', '.join(lab for lab, _, _ in f.lines)}): net {f.net:,.0f} ± "
+                           f"{f.sigma:,.0f} counts in {live:g} s",
+                           f"reduced chi-square {dec.fit.chi2_reduced:.3g}; energy offset {r_.get('offset_ev', 0):+.1f} eV,"
+                           f" gain {100 * r_.get('gain_rel', 0):+.2f} %, width² {r_.get('fwhm2_add_ev2', 0):+.0f} eV²"]
+                    if neg:
+                        tip.append("check: negative net counts: the fit does not describe the spectrum here (an overlap "
+                                   "or an unmarked element?)")
+                    if unknown:
+                        tip.append("check: net counts undetermined (references not separable)")
+                    tip += [f"check: {pr}" for pr in dec.fit.problems]
+                    cell.setToolTip("\n".join(tip))
                 cell.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
                 t.setItem(r, c, cell)
         t.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
@@ -718,7 +771,7 @@ class SpectraView(DocumentView):
     def export_data(self, folder: Path) -> list[Path]:
         from ...export.paths import safe_name
         from ...export.spectrum import write_msa, write_spectrum_csv
-        from ...export.tables import write_roi_csv
+        from ...export.tables import write_fit_csv
         folder.mkdir(parents=True, exist_ok=True)
         files = []
         for e in self.entries:
@@ -726,9 +779,10 @@ class SpectraView(DocumentView):
             proc = [e.spectrum.header["derived"]] if "derived" in e.spectrum.header else None
             files.append(write_spectrum_csv(e.spectrum, folder / f"{stem}.csv", processing=proc))
             files.append(write_msa(e.spectrum, folder / f"{stem}.msa"))
-        res = [r for _, cells in self.net_rows() for _, r, _ in cells if r is not None]
-        if res:
-            files.append(write_roi_csv(res, folder / "net_intensities.csv"))
+        rows = [(e.label, e.spectrum, f, dec) for e, cells in self.net_rows(compute=True)
+                for _, f, dec, _ in cells if f is not None]
+        if rows:
+            files.append(write_fit_csv(rows, folder / "net_intensities.csv"))
         return files
 
     def export_data_dialog(self):

@@ -75,9 +75,10 @@ def draw_scale_bar(ax, width_um: float, height_um: float, fontsize: float, recor
 
 def draw_panels(fig: Figure, panels: list[Panel], width_um: float, height_um: float, columns: int = 0,
                 scale_bar: bool = True, colorbar: bool = False, title: str = "", style: Style = DEFAULT,
-                source: str = "", titles: bool = True, scale_color: str = "white") -> dict:
+                source: str = "", titles: bool = True, scale_color: str = "white", annotations=None) -> dict:
     """Draw panels in a grid (row-major). colorbar=True only for a single 2-D panel. titles=False: no panel titles
-    and no room kept for them (the bare image)."""
+    and no room kept for them (the bare image). annotations (plot.annotations.Annotation, micrometres of the map) are
+    drawn on every panel and recorded once."""
     n = len(panels)
     cols = max(1, min(columns or int(np.ceil(np.sqrt(n * 1.3))), n))
     rows = int(np.ceil(n / cols))
@@ -134,6 +135,10 @@ def draw_panels(fig: Figure, panels: list[Panel], width_um: float, height_um: fl
                 ax.set_title(p.title, fontsize=fs, color=p.title_color, pad=2)
             if scale_bar and i == 0:
                 draw_scale_bar(ax, width_um, height_um, fs - 1, record, scale_color)
+            if annotations:
+                from .annotations import draw_annotations
+                draw_annotations(ax, annotations, fs - 1, record if i == 0 else {}, bounds=(0.0, width_um, 0.0,
+                                                                                            height_um))
             if cb:
                 cax = fig.add_axes(((left + panel_w + 2.0) / w_mm, 1 - (top + panel_h) / h_mm, 3.0 / w_mm,
                                     panel_h / h_mm))

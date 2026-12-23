@@ -17,9 +17,9 @@ import logging
 import numpy as np
 from matplotlib.path import Path as MplPath
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QActionGroup
-from PySide6.QtWidgets import (QHBoxLayout, QLabel, QMenu, QSizePolicy, QSplitter, QTabWidget, QToolButton,
-                               QVBoxLayout, QWidget)
+from PySide6.QtGui import QActionGroup, QColor
+from PySide6.QtWidgets import (QAbstractItemView, QHBoxLayout, QHeaderView, QLabel, QMenu, QSizePolicy, QSplitter,
+                               QTableWidget, QTableWidgetItem, QTabWidget, QToolButton, QVBoxLayout, QWidget)
 
 from ..profiles import ProfileLine, ProfilePanel
 
@@ -47,6 +47,23 @@ TOOLS = [("pick", "Pick", "Click a pixel for its spectrum; drag to pan"),
          ("box", "Box", "Drag a rectangle: the summed spectrum of its pixels"),
          ("lasso", "Lasso", "Draw around a region: the summed spectrum of the pixels inside"),
          ("line", "Line", "Draw a line: the profile of the shown maps along it (Profile tab)")]
+
+
+@dataclasses.dataclass(eq=False)
+class KeptRegion:
+    """One of several selections kept side by side (Keep regions, or Shift while selecting)."""
+    rid: int  # its number: default name R<rid>
+    kind: str  # "box" | "poly" (lasso) | "mask" (brightest pixels, phase: no outline)
+    geom: object  # box (x0, y0, x1, y1) um; poly (n, 2) um vertices; mask None
+    slot: int  # colour slot (theme.series_color); 0 is the temporary selection's
+    n_px: int
+    spec: object = None  # summed Spectrum, None while summing
+    what: str = ""
+    name: str = ""  # the user's name
+
+    @property
+    def label(self) -> str:
+        return self.name or f"R{self.rid}"
 
 
 def _z_of(sym: str) -> int | None:
@@ -85,6 +102,10 @@ class MapView(DocumentView):
         self.sel_spec = analysis.spectrum
         self.sel_what = "whole map (stored sum spectrum)"
         self.profile: tuple | None = None  # (x0, y0, x1, y1) um
+        from ..widgets import settings
+        self.kept: list[KeptRegion] = []
+        self.keep_regions = str(settings().value("map/keep_regions", "false")).lower() == "true"
+        self._sel_shape: tuple | None = None  # (kind, geometry, pixels) of the temporary selection
         self.profile_width = 1
         self._hidden_stored: list[str] = []
         # opening the view marks the elements of its stored maps (added to the marked set, nothing unmarked);
@@ -102,6 +123,8 @@ class MapView(DocumentView):
         self.canvas.line_drawn.connect(self._line)
         self.canvas.context_requested.connect(self._tile_menu)
         self.canvas.levels_changed.connect(self._levels_dragged)
+        from ..annotate import Annotations
+        self.annotations = Annotations(self, self.canvas, self.m.source)
 
         # bottom: spectrum of the selection | profile
         self.spec = SpectrumPlot()
@@ -136,11 +159,33 @@ class MapView(DocumentView):
         self.profile_panel.context_requested.connect(self._profile_menu)
         from ..composition_panel import CompositionPanel
         self.composition = CompositionPanel(workspace, f"map:{analysis.h5path}")
+        self.regions_table = QTableWidget(0, 4)
+        self.regions_table.setHorizontalHeaderLabels(["Region", "Pixels", "Counts", "What"])
+        self.regions_table.verticalHeader().setVisible(False)
+        self.regions_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.regions_table.setEditTriggers(QAbstractItemView.EditTrigger.DoubleClicked
+                                           | QAbstractItemView.EditTrigger.EditKeyPressed)
+        hh = self.regions_table.horizontalHeader()
+        for c in range(3):
+            hh.setSectionResizeMode(c, QHeaderView.ResizeMode.ResizeToContents)
+        hh.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+        self.regions_table.setToolTip("Kept regions, each in its colour on the maps and in the spectrum: double-click "
+                                      "a name to rename it, Delete or right-click to remove")
+        self.regions_table.itemChanged.connect(self._region_edited)
+        self.regions_table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.regions_table.customContextMenuRequested.connect(self._regions_menu)
+        from PySide6.QtGui import QKeySequence, QShortcut
+        dele = QShortcut(QKeySequence(QKeySequence.StandardKey.Delete), self.regions_table)
+        dele.setContext(Qt.ShortcutContext.WidgetShortcut)
+        dele.activated.connect(lambda: self.remove_regions(self._selected_regions()))
         self.bottom = QTabWidget()
         self.bottom.addTab(spec_box, "Spectrum")
+        self.bottom.addTab(self.regions_table, "Regions")
+        self.bottom.setTabToolTip(1, "Several regions kept side by side (Keep regions in the toolbar, or Shift while "
+                                     "selecting): rename, remove, compare")
         self.bottom.addTab(self.profile_panel, "Profile")
         self.bottom.addTab(self.composition, "Composition")
-        self.bottom.setTabToolTip(2, "Composition of the selection (wt %, at %, oxide wt %, oxide mol %), calibrated on "
+        self.bottom.setTabToolTip(3, "Composition of the selection (wt %, at %, oxide wt %, oxide mol %), calibrated on "
                                      "EDAX's quantifications in this file")
         split = QSplitter(Qt.Orientation.Vertical)
         split.addWidget(self.canvas)
@@ -156,6 +201,7 @@ class MapView(DocumentView):
         esc.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
         esc.activated.connect(self.whole_map)
 
+        self._fill_regions()
         self.rebuild()
         self._show_spectrum()
         self._note()
@@ -180,6 +226,10 @@ class MapView(DocumentView):
         self.display_menu.aboutToShow.connect(self._fill_display_menu)
         self.toolbar.addSeparator()
         self.tool_group = self.tb_choice(TOOLS, "pick", self._set_tool)
+        self.keep_action = self.tb_action(
+            "Keep regions", "Each new box, lasso or pixel is kept next to the others, in its own colour, to compare "
+            "their spectra and compositions (or hold Shift while selecting). Regions tab: rename, remove",
+            self._set_keep, checkable=True, checked=self.keep_regions)
         self.tb_spacer()
         self.tb_action("Export…", "Figure of what is shown, with a live preview (Ctrl+E)", self._export)
         self._mode_controls()
@@ -573,39 +623,60 @@ class MapView(DocumentView):
         if not mask.any():
             self.message.emit("The lasso holds no pixel centre")
             return
-        self.canvas.set_selection(("poly", pts))
-        self.select_mask(mask, "lasso")
+        self.select_mask(mask, "lasso", outline=("poly", pts))
 
     def _line(self, key, x0, y0, x1, y1):
         self.profile = (x0, y0, x1, y1)
         self.canvas.set_selection(("line", x0, y0, x1, y1))
-        self.bottom.setCurrentIndex(1)
+        self.bottom.setCurrentIndex(self.bottom.indexOf(self.profile_panel))
         self._show_profile()
         self.touched.emit()
 
     # ================================================================== selections -> spectrum
-    def select_box(self, r0: int, r1: int, c0: int, c1: int, wait: bool = False):
-        self.canvas.set_selection(("box", c0 * self.px, r0 * self.py, c1 * self.px, r1 * self.py))
-        if self.bottom.currentWidget() is not self.composition:
+    def keeping(self) -> bool:
+        """A new selection is kept next to the others: the Keep regions toggle is on, or Shift is held."""
+        from PySide6.QtWidgets import QApplication
+        return self.keep_regions or bool(QApplication.keyboardModifiers() & Qt.KeyboardModifier.ShiftModifier)
+
+    def _show_spectrum_tab(self):
+        if self.bottom.currentWidget() not in (self.composition, self.regions_table):
             self.bottom.setCurrentIndex(0)
+
+    def select_box(self, r0: int, r1: int, c0: int, c1: int, wait: bool = False, keep: bool | None = None):
+        keep = self.keeping() if keep is None else keep
+        geom = (c0 * self.px, r0 * self.py, c1 * self.px, r1 * self.py)
+        self._show_spectrum_tab()
         an = self.an
 
         def work(progress, cancelled):
             return map_region_spectrum(an, r0, r1, c0, c1)
 
-        self._run_selection(work, wait)
+        if keep:
+            self._new_region("box", geom, (r1 - r0) * (c1 - c0), work, wait)
+        else:
+            self.canvas.set_selection(("box", *geom))
+            self._sel_shape = ("box", geom, (r1 - r0) * (c1 - c0))
+            self._run_selection(work, wait)
         self.touched.emit()
 
-    def select_mask(self, mask: np.ndarray, what: str, wait: bool = False):
-        if self.bottom.currentWidget() is not self.composition:
-            self.bottom.setCurrentIndex(0)
+    def select_mask(self, mask: np.ndarray, what: str, wait: bool = False, keep: bool | None = None,
+                    outline: tuple | None = None):
+        """Sum the pixels of a mask. outline = ("poly", (n, 2) um vertices) of a lasso, drawn on the maps."""
+        keep = self.keeping() if keep is None else keep
+        self._show_spectrum_tab()
         an, m = self.an, self.m
 
         def work(progress, cancelled):
             counts = maptools.mask_sum(m, mask, progress, cancelled)
             return maptools.mask_spectrum(an, mask, what, counts)
 
-        self._run_selection(work, wait)
+        kind, geom = (outline[0], outline[1]) if outline is not None else ("mask", None)
+        if keep:
+            self._new_region(kind, geom, int(mask.sum()), work, wait)
+        else:
+            self.canvas.set_selection(outline)
+            self._sel_shape = (kind, geom, int(mask.sum()))
+            self._run_selection(work, wait)
         self.touched.emit()
 
     def _run_selection(self, work, wait: bool):
@@ -620,12 +691,170 @@ class MapView(DocumentView):
         self.sel_what = sp.label.split(", ", 1)[-1]
         self._show_spectrum(keep_view=True)
 
+    # ---- kept regions (several selections side by side)
+    def _new_region(self, kind: str, geom, n_px: int, work, wait: bool = False, spec=None) -> KeptRegion:
+        used = {k.slot for k in self.kept}
+        slot = next(i for i in range(1, len(used) + 2) if i not in used)  # slot 0: the temporary selection
+        rid = max((k.rid for k in self.kept), default=0) + 1
+        reg = KeptRegion(rid, kind, geom, slot, n_px)
+        self.kept.append(reg)
+        if self.bottom.currentWidget() is not self.regions_table:
+            self.canvas.set_selection(None if self.profile is None else ("line", *self.profile))
+        self._draw_kept()
+        self._fill_regions()
+
+        def done(sp, reg=reg):
+            if reg not in self.kept:
+                return
+            reg.spec = sp
+            reg.what = sp.label.split(", ", 1)[-1]
+            self.sel_spec, self.sel_what = sp, f"{reg.label}: {reg.what}"
+            self._fill_regions()
+            self._show_spectrum(keep_view=True)
+
+        if spec is not None:
+            done(spec)
+        elif wait:
+            done(self.ws.jobs.run_now(work))
+        else:
+            self.ws.jobs.submit(f"kept:{self.key()}:{rid}", f"Summing {reg.label}", work, done, self._job_error)
+        return reg
+
+    def keep_selection(self):
+        """Keep the current (temporary) selection as a region, without summing it again."""
+        sp = self.sel_spec
+        if sp is None or sp is self.an.spectrum or any(k.spec is sp for k in self.kept) or self._sel_shape is None:
+            return
+        kind, geom, n_px = self._sel_shape
+        self._new_region(kind, geom, n_px, None, spec=sp)
+        self.touched.emit()
+
+    def remove_regions(self, regions):
+        gone = {id(r) for r in regions}
+        if not gone:
+            return
+        active_gone = any(r.spec is self.sel_spec for r in self.kept if id(r) in gone)
+        self.kept = [k for k in self.kept if id(k) not in gone]
+        for r in regions:
+            self.ws.jobs.cancel(f"kept:{self.key()}:{r.rid}")
+        if active_gone:
+            self.sel_spec = self.an.spectrum
+            self.sel_what = "whole map (stored sum spectrum)"
+        self._draw_kept()
+        self._fill_regions()
+        self._show_spectrum(keep_view=True)
+        self.touched.emit()
+
+    def region_at(self, x_um: float, y_um: float) -> KeptRegion | None:
+        for k in reversed(self.kept):
+            if k.kind == "box":
+                x0, y0, x1, y1 = k.geom
+                if min(x0, x1) <= x_um <= max(x0, x1) and min(y0, y1) <= y_um <= max(y0, y1):
+                    return k
+            elif k.kind == "poly" and MplPath(np.asarray(k.geom)).contains_point((x_um, y_um)):
+                return k
+        return None
+
+    def region_color(self, k: KeptRegion, scheme: str | None = None) -> str:
+        return theme.series_color(k.slot, scheme) if scheme else theme.series_color(k.slot)
+
+    def _draw_kept(self):
+        self.canvas.set_regions([(k.kind, k.geom, self.region_color(k), k.label) for k in self.kept
+                                 if k.kind in ("box", "poly")])
+
+    def _fill_regions(self):
+        t = self.regions_table
+        t.blockSignals(True)
+        if not self.kept:
+            t.setRowCount(1)
+            it = QTableWidgetItem("No kept region. Turn on Keep regions (toolbar), or hold Shift while drawing a box "
+                                  "or a lasso, to keep several regions side by side")
+            it.setFlags(Qt.ItemFlag.ItemIsEnabled)
+            t.setItem(0, 0, it)
+            for c in range(1, t.columnCount()):
+                t.setItem(0, c, QTableWidgetItem(""))
+            t.setSpan(0, 0, 1, t.columnCount())
+        else:
+            t.clearSpans()
+            t.setRowCount(len(self.kept))
+            for r, k in enumerate(self.kept):
+                it = QTableWidgetItem(k.label)
+                it.setForeground(QColor(self.region_color(k)))
+                it.setFlags(it.flags() | Qt.ItemFlag.ItemIsEditable)
+                it.setToolTip("Double-click to rename; right-click to remove or compare")
+                t.setItem(r, 0, it)
+                counts = f"{int(k.spec.counts.sum()):,}" if k.spec is not None else "summing…"
+                for c, text in enumerate([f"{k.n_px:,}", counts, k.what or k.kind], 1):
+                    cell = QTableWidgetItem(text)
+                    cell.setFlags(cell.flags() & ~Qt.ItemFlag.ItemIsEditable)
+                    t.setItem(r, c, cell)
+        t.blockSignals(False)
+        self.bottom.setTabText(self.bottom.indexOf(t), f"Regions ({len(self.kept)})" if self.kept else "Regions")
+
+    def _region_edited(self, it: QTableWidgetItem):
+        r = it.row()
+        if it.column() != 0 or not 0 <= r < len(self.kept):
+            return
+        k = self.kept[r]
+        k.name = it.text().strip() if it.text().strip() != f"R{k.rid}" else ""
+        if self.sel_spec is k.spec and k.spec is not None:
+            self.sel_what = f"{k.label}: {k.what}"
+        self._draw_kept()
+        self._fill_regions()
+        self._show_spectrum(keep_view=True)
+
+    def _selected_regions(self) -> list[KeptRegion]:
+        rows = sorted({i.row() for i in self.regions_table.selectedIndexes()})
+        return [self.kept[r] for r in rows if 0 <= r < len(self.kept)]
+
+    def _regions_menu(self, pos):
+        menu = QMenu(self)
+        sel = self._selected_regions()
+        it = self.regions_table.itemAt(pos)
+        if not sel and it is not None and 0 <= it.row() < len(self.kept):
+            sel = [self.kept[it.row()]]
+        if sel:
+            menu.addAction(f"Remove {', '.join(k.label for k in sel)}", lambda: self.remove_regions(sel))
+            menu.addAction("Rename…", lambda: self.regions_table.editItem(self.regions_table.item(
+                self.kept.index(sel[0]), 0)))
+            ready = [k.spec for k in sel if k.spec is not None]
+            menu.addAction("→ Compare", lambda: self.ws.compare(ready)).setEnabled(bool(ready))
+            menu.addSeparator()
+        menu.addAction("Keep the current selection", self.keep_selection).setEnabled(self._can_keep())
+        menu.addAction(f"Remove all ({len(self.kept)})", lambda: self.remove_regions(list(self.kept))).setEnabled(
+            bool(self.kept))
+        menu.exec(self.regions_table.viewport().mapToGlobal(pos))
+
+    def _can_keep(self) -> bool:
+        sp = self.sel_spec
+        return sp is not None and sp is not self.an.spectrum and not any(k.spec is sp for k in self.kept)
+
+    def _set_keep(self, on: bool):
+        from ..widgets import settings
+        self.keep_regions = bool(on)
+        settings().setValue("map/keep_regions", "true" if on else "false")
+        self.message.emit("Keep regions: every new box, lasso or pixel is kept next to the others (Regions tab)"
+                          if on else "Keep regions off: a new selection replaces the last one (hold Shift to keep it)")
+
+    def shown_spectra(self) -> list[tuple[str, str, object, str]]:
+        """(curve key, name, Spectrum, colour) of the selections shown in the spectrum panel: kept regions, then the
+        temporary selection (not the scaled whole-map reference)."""
+        out = [(f"k{k.rid}", f"{k.label}: {k.what}", k.spec, self.region_color(k)) for k in self.kept
+               if k.spec is not None]
+        sp = self.sel_spec
+        if sp is not None and not any(k.spec is sp for k in self.kept):
+            out.append(("sel", self.sel_what, sp, theme.series_color(0)))
+        return out
+
     def _update_composition(self):
-        self.composition.set_inputs([(self.sel_what, self.sel_spec, self.project)], self.ws.elements.zs)
+        self.composition.set_inputs([(name, sp, self.project) for _, name, sp, _ in self.shown_spectra()],
+                                    self.ws.elements.zs)
 
     def whole_map(self):
+        """Back to the stored sum spectrum (the temporary selection goes; kept regions stay)."""
         self.sel_spec = self.an.spectrum
         self.sel_what = "whole map (stored sum spectrum)"
+        self._sel_shape = None
         self.canvas.set_selection(None if self.profile is None else ("line", *self.profile))
         self._show_spectrum(keep_view=True)
 
@@ -635,7 +864,6 @@ class MapView(DocumentView):
             return
         thr = float(np.quantile(ly.values, 1 - fraction))
         mask = ly.values >= thr
-        self.canvas.set_selection(None)
         self.select_mask(mask, f"pixels of {ly.title} ≥ {thr:g} (brightest {100 * fraction:g} %)")
 
     def mask_phase(self, i: int):
@@ -644,12 +872,12 @@ class MapView(DocumentView):
         if not mask.any():
             self.message.emit("No pixel of that phase")
             return
-        self.canvas.set_selection(None)
         self.select_mask(mask, f"phase {self.m.phases[i].label}")
 
     def send_to_compare(self):
-        if self.sel_spec is not None:
-            self.ws.compare([self.sel_spec])
+        spectra = [sp for _, _, sp, _ in self.shown_spectra()]
+        if spectra:
+            self.ws.compare(spectra)
 
     def _show_spectrum(self, keep_view: bool = False):
         sp = self.sel_spec
@@ -662,18 +890,39 @@ class MapView(DocumentView):
             k = sp.live_time_s / whole.live_time_s
             curves.append(Curve("whole", f"whole map × {k:.3g} (live-time scaled)", edges_of(whole.energy_kev),
                                 whole.counts * k, theme.tokens().muted, "solid", True, 1.0))
-        curves.append(Curve("sel", self.sel_what, edges_of(sp.energy_kev), sp.counts, theme.series_color(0)))
+        shown = self.shown_spectra()
+        for key, name, one, col in shown:
+            curves.append(Curve(key, name, edges_of(one.energy_kev), one.counts, col))
         beam = self.beam_kev() or float(sp.energy_kev[-1])
         self.spec.set_curves(curves, x_max=min(beam, float(sp.energy_kev[-1])), keep_view=keep_view)
         self.spec.set_markers(element_markers(self.ws.elements, beam, 0.0, beam))
-        from ..plotkit import peak_area_items
-        self.spec.set_areas(peak_area_items("sel", sp, self.ws.elements.zs, self.ws.elements))
+        self._fit_areas({key: one for key, _, one, _ in shown})
         lt = f"live time {sp.live_time_s:.4g} s{' (nominal)' if sp is not whole else ' (nominal, whole map)'}"
-        self.sel_label.setText(f"Spectrum: {self.sel_what}  ·  {int(sp.counts.sum()):,} counts  ·  {lt}")
+        more = f"  ·  {len(self.kept)} kept region{'s' if len(self.kept) != 1 else ''}" if self.kept else ""
+        self.sel_label.setText(f"Spectrum: {self.sel_what}  ·  {int(sp.counts.sum()):,} counts  ·  {lt}{more}")
         self.sel_label.setToolTip(sp.header.get("derived", "stored sum spectrum of the map (SPC)"))
         self.whole_button.setEnabled(sp is not whole)
         self._update_composition()
         self.context_changed.emit()
+
+    def _fit_areas(self, spectra: dict):
+        """Peak areas of the shown spectra: fitted on a worker thread, drawn when the fits are back (if those
+        spectra are still the ones shown)."""
+        from ..plotkit import peak_area_items, submit_decompositions
+        self.spec.set_areas([])
+        token = {k: id(v) for k, v in spectra.items()}
+        self._areas_for = token
+
+        def done(res):
+            if getattr(self, "_areas_for", None) != token:
+                return
+            areas = []
+            for key, dec in res.items():
+                if not isinstance(dec, str):
+                    areas += peak_area_items(key, dec, self.ws.elements)
+            self.spec.set_areas(areas)
+
+        submit_decompositions(self.ws, f"areas:{id(self)}", spectra, self.ws.elements.zs, done)
 
     def _spec_hover(self, e: float):
         sp = self.sel_spec
@@ -911,6 +1160,15 @@ class MapView(DocumentView):
         if self.hidden and self.mode == "grid":
             menu.addAction("Show all maps", lambda: (self.hidden.clear(), self.redraw()))
         menu.addSeparator()
+        reg = self.region_at(x, y)
+        if reg is not None:
+            menu.addAction(f"Remove region {reg.label}", lambda: self.remove_regions([reg]))
+        menu.addAction("Keep the current selection", self.keep_selection).setEnabled(self._can_keep())
+        if self.kept:
+            menu.addAction(f"Remove all kept regions ({len(self.kept)})", lambda: self.remove_regions(list(self.kept)))
+        menu.addSeparator()
+        self.annotations.fill_menu(menu, key, x, y)
+        menu.addSeparator()
         menu.addAction("Whole-map spectrum", self.whole_map).setEnabled(self.sel_spec is not self.an.spectrum)
         menu.addAction("Spectrum → Compare", self.send_to_compare)
         menu.addAction("View all", self.canvas.view_all)
@@ -1044,7 +1302,8 @@ class MapView(DocumentView):
                               scale_bar=bool(s.get("scale_bar", True)),
                               colorbar=single and bool(s.get("colorbar", True)), title=s.get("title", ""),
                               style=s["style"], source=self.m.source, titles=bool(s.get("titles", True)),
-                              scale_color=s.get("scale_color", "white"))
+                              scale_color=s.get("scale_color", "white"),
+                              annotations=self.annotations.for_export(s))
             rec["map"] = self.an.label
             return rec
 
@@ -1053,7 +1312,8 @@ class MapView(DocumentView):
                              "image"),
                 ExportOption("scale_bar", "Scale bar", True, "On the first map; every map has the same scale"),
                 ExportOption("scale_color", "Scale bar colour", "white", "Colour of the scale bar and its label",
-                             kind="color")]
+                             kind="color"),
+                self.annotations.export_option()]
         if single and self.mode != "rgb":
             opts.append(ExportOption("colorbar", "Colour bar", True, "Values of the colours (the display levels)"))
         elif not single:
@@ -1075,12 +1335,15 @@ class MapView(DocumentView):
                 files += write_array_tiff(arr, folder / f"{stem}_{safe_name(ly.title)}.tif", self.px, self.py,
                                           {"source": self.m.source, "quantity": ly.unit, "definition": ly.note,
                                            "origin": "recomputed from the spectrum cube"})
-        if self.sel_spec is not None and self.sel_spec is not self.an.spectrum:
-            from ...export.spectrum import write_msa, write_spectrum_csv
-            sp = self.sel_spec
-            files.append(write_spectrum_csv(sp, folder / f"{stem}_selection.csv",
+        from ...export.spectrum import write_msa, write_spectrum_csv
+        for key, name, sp, _ in self.shown_spectra():
+            if sp is self.an.spectrum:
+                continue
+            reg = next((k for k in self.kept if f"k{k.rid}" == key), None)
+            tag = "selection" if reg is None else safe_name(reg.label)
+            files.append(write_spectrum_csv(sp, folder / f"{stem}_{tag}.csv",
                                             processing=[sp.header.get("derived", "")]))
-            files.append(write_msa(sp, folder / f"{stem}_selection.msa"))
+            files.append(write_msa(sp, folder / f"{stem}_{tag}.msa"))
         return files
 
     def export_data_dialog(self):
@@ -1097,10 +1360,16 @@ class MapView(DocumentView):
 
     def spectrum_request(self) -> FigureRequest:
         from .spectra import spectrum_request
-        name = self.spec.shown_name("sel", self.sel_what)
-        return spectrum_request(self.ws, self.project, [self.sel_spec],
-                                [name if name != self.sel_what else f"{self.an.label}: {self.sel_what}"],
-                                [self.spec.shown_color("sel", theme.series_color(0, "light"))], ["solid"],
+        shown = self.shown_spectra()
+        names, cols = [], []
+        for key, name, _, _ in shown:
+            own = self.spec.shown_name(key, name)
+            names.append(own if own != name else (f"{self.an.label}: {name}" if len(shown) == 1 else name))
+            reg = next((k for k in self.kept if f"k{k.rid}" == key), None)
+            default = theme.series_color(0 if reg is None else reg.slot, "light")
+            cols.append(self.spec.shown_color(key, default) if key in self.spec.user_colors else default)
+        return spectrum_request(self.ws, self.project, [sp for _, _, sp, _ in shown], names, cols,
+                                ["solid"] * len(shown),
                                 log_y=self.spec.log_y,
                                 x_range=self.spec.x_range(), what=f"Spectrum: {self.an.label}, {self.sel_what}",
                                 stem=f"{self.an.label.replace(' / ', '__')}_spectrum")

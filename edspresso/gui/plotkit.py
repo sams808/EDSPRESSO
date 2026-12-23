@@ -3,15 +3,19 @@
 SpectrumPlot: stepped spectra with element markers, a crosshair and an energy window. Mouse:
     drag             zoom to the dragged energy range (y follows the visible data)
     wheel            zoom the energy axis around the cursor
+    wheel on y axis  zoom the y axis around the cursor (also Shift + wheel in the plot); double-click to refit y
     Shift + drag     select an energy window (map it, integrate it, normalize to it)
     Ctrl/middle drag pan
     click            identify the peak under the cursor (Elements panel)
     double-click     show everything
     right-click      the view's menu
+Log scale and legend are remembered for every spectrum plot (settings keys spectrum/log_y, spectrum/legend), so a
+new dataset opens the way the last one was shown; axis ranges are not kept (they differ between spectra).
 Markers are drawn in view coordinates (their heights follow the visible range), never added to the data bounds.
-Peak areas (set_areas): each marked element's integration window shaded between the spectrum and its background
-line, the counts the Net intensities table reports (core.spectrum.peak_areas); display only, toggled by
-add_areas_toggle (settings key spectrum/peak_areas).
+Peak areas (set_areas): each marked element's fitted line family (core.fitnet.decompose: every line of the family,
+e.g. Ba Lα, Lβ1, Lβ2, Lγ1) shaded as a band of its fitted counts on top of the display continuum and of the
+overlapping families; the counts of the Net intensities table and of the Composition tab. Display only, toggled by
+add_areas_toggle (settings key spectrum/peak_areas); fits run in the background (submit_decompositions).
 """
 
 from __future__ import annotations
@@ -95,6 +99,19 @@ def areas_on_setting() -> bool:
     return str(settings().value("spectrum/peak_areas", "true")).lower() == "true"
 
 
+def _flag_setting(key: str, default: bool) -> bool:
+    from .widgets import settings
+    return str(settings().value(key, "true" if default else "false")).lower() == "true"
+
+
+def _save_flag(key: str, on: bool):
+    from .widgets import settings
+    settings().setValue(key, "true" if on else "false")
+
+
+Y_WHEEL_STEP = 1.02  # zoom factor per wheel unit (pyqtgraph's own step): display only
+
+
 class _SpectrumBox(pg.ViewBox):
     def __init__(self, owner: "SpectrumPlot"):
         super().__init__(enableMenu=False)
@@ -115,6 +132,25 @@ class _SpectrumBox(pg.ViewBox):
             self._owner.context_requested.emit(ev.screenPos().toPoint(), float(x))
         else:
             super().mouseClickEvent(ev)
+
+    def wheelEvent(self, ev, axis=None):
+        """Wheel over the y axis, or Shift + wheel in the plot: zoom y around the cursor (y autorange off until a
+        double-click or View all). Otherwise pyqtgraph's own wheel: zoom the energy axis."""
+        shift = bool(ev.modifiers() & Qt.KeyboardModifier.ShiftModifier)
+        if axis == 1 or (axis is None and shift):
+            ev.accept()
+            d = ev.delta() if hasattr(ev, "delta") else ev.angleDelta().y()
+            if not d and hasattr(ev, "angleDelta"):  # Shift turns a vertical wheel into a horizontal one on some systems
+                d = ev.angleDelta().x()
+            if not d:
+                return
+            f = Y_WHEEL_STEP ** (-d / 8.0)
+            y = self.mapSceneToView(ev.scenePos()).y()
+            (y0, y1) = self.viewRange()[1]
+            self.enableAutoRange(axis="y", enable=False)
+            self.setYRange(y + (y0 - y) * f, y + (y1 - y) * f, padding=0)
+            return
+        super().wheelEvent(ev, axis)
 
     def mouseDragEvent(self, ev, axis=None):
         mods = ev.modifiers()
@@ -195,6 +231,10 @@ class SpectrumPlot(QWidget):
         self._area_items: list = []
         self.areas_on = areas_on_setting()
         self.restyle()
+        # the last display choices of any spectrum plot (not the axis ranges)
+        if _flag_setting("spectrum/log_y", False):
+            self.set_log(True, remember=False)
+        self.legend.setVisible(_flag_setting("spectrum/legend", True))
 
     # ------------------------------------------------------------------ data
     def set_curves(self, curves: list[Curve], x_max: float | None = None, keep_view: bool = True):
@@ -306,8 +346,10 @@ class SpectrumPlot(QWidget):
             self._legend_offset = want
             self.legend.anchor(itemPos=(1, 0), parentPos=(1, 0), offset=want)
 
-    def set_legend_visible(self, on: bool):
+    def set_legend_visible(self, on: bool, remember: bool = True):
         self.legend.setVisible(bool(on))
+        if remember:
+            _save_flag("spectrum/legend", bool(on))
 
     def _update_headroom(self):
         """Room above the data for the line labels: an invisible copy of the highest curve, raised (counts in the
@@ -341,8 +383,10 @@ class SpectrumPlot(QWidget):
                 return np.where(y > 0, np.log10(np.where(y > 0, y, 1.0)), np.nan)
         return y
 
-    def set_log(self, on: bool):
+    def set_log(self, on: bool, remember: bool = True):
         self.log_y = bool(on)
+        if remember:
+            _save_flag("spectrum/log_y", self.log_y)
         self.plot.getAxis("left").setLogMode(self.log_y)
         for c in self._curves:
             self._items[c.key].setData(c.x_edges, self._display_y(c.y))
@@ -413,6 +457,7 @@ class SpectrumPlot(QWidget):
             for k in range(len(base) - 1, -1, -1):
                 pts += [QPointF(x[k + 1], base[k]), QPointF(x[k], base[k])]
             path = QPainterPath()
+            path.setFillRule(Qt.FillRule.WindingFill)  # odd-even (the default) leaves holes at the steps
             path.addPolygon(QPolygonF(pts))
             path.closeSubpath()
             fill = QGraphicsPathItem(path)
@@ -638,28 +683,59 @@ def add_curve_actions(menu: QMenu, plot: SpectrumPlot, global_pos, parent, renam
     return c
 
 
-def peak_area_items(key: str, spec, zs, elements, scale: float = 1.0, offset: float = 0.0) -> list[Area]:
-    """Areas of the main-line integration windows of the elements zs in one spectrum (core.spectrum.peak_areas: the
-    windows of the Net intensities table), in the units of a curve drawn as counts * scale + offset."""
-    from ..core.spectrum import peak_areas
-    edges = edges_of(spec.energy_kev)
+def peak_area_items(key: str, dec, elements, scale: float = 1.0, offset: float = 0.0) -> list[Area]:
+    """Areas of the fitted families of one spectrum (core.fitnet.decompose / drawn_segments), in the units of a curve
+    drawn as counts * scale + offset: band from model - profile to model, one Area per run of drawn channels."""
+    from ..core.fitnet import drawn_segments
+    if dec is None:
+        return []
+    edges = edges_of(dec.fit.energy_kev)
+    model = dec.model
     out = []
-    for pa in peak_areas(spec, zs):
-        i0, i1 = int(pa.channels[0]), int(pa.channels[-1])
-        r = pa.result
-        out.append(Area(key, edges[i0:i1 + 2], pa.counts * scale + offset, pa.background * scale + offset,
-                        elements.color(pa.z),
-                        f"{pa.line} window {r.roi.lo_kev:.3f}–{r.roi.hi_kev:.3f} keV: net {r.net:,.0f} ± "
-                        f"{r.net_sigma:,.0f} counts"))
+    for c, i0, i1 in drawn_segments(dec):
+        f = c.family
+        top = model[i0:i1 + 1]
+        base = top - c.profile[i0:i1 + 1]
+        lines = ", ".join(lab for lab, _, _ in f.lines)
+        check = "; fit: check (see the Net intensities tab)" if dec.fit.problems else ""
+        out.append(Area(key, edges[i0:i1 + 2], top * scale + offset, base * scale + offset, elements.color(f.z),
+                        f"{f.name} fitted ({lines}): net {f.net:,.0f} ± {f.sigma:,.0f} counts{check}"))
     return out
+
+
+def submit_decompositions(ws, key: str, spectra: dict, zs, done):
+    """Fit every spectrum of {name: Spectrum} for the elements zs on a worker thread (core.fitnet.decompose, cached),
+    then call done({name: Decomposition | error text}) on the GUI thread. A newer request with the same key wins."""
+    from ..core.fitnet import decompose
+    from ..core.maptools import Cancelled
+    zs = list(zs)
+    items = dict(spectra)
+    if not zs or not items:
+        ws.jobs.cancel(f"fit:{key}")
+        done({})
+        return
+
+    def work(progress, cancelled):
+        out = {}
+        for n, (k, sp) in enumerate(items.items()):
+            if cancelled():
+                raise Cancelled()
+            try:
+                out[k] = decompose(sp, zs)
+            except Exception as exc:  # noqa: BLE001  one spectrum that cannot be fitted is shown as such, not a crash
+                out[k] = f"{type(exc).__name__}: {exc}"
+            progress((n + 1) / len(items))
+        return out
+
+    ws.jobs.submit(f"fit:{key}", "Peak fit", work, done)
 
 
 def add_areas_toggle(menu: QMenu, plot: SpectrumPlot):
     a = menu.addAction("Peak areas", lambda: plot.set_areas_visible(not plot.areas_on))
     a.setCheckable(True)
     a.setChecked(plot.areas_on)
-    a.setToolTip("Shade each marked element's integration window (main line ± 1 FWHM) between the spectrum and its "
-                 "background line: the counts of the Net intensities table")
+    a.setToolTip("Shade each marked element's fitted lines (all lines of its family) as a band of its fitted counts: "
+                 "the counts of the Net intensities table and of the Composition tab")
 
 
 def add_legend_toggle(menu: QMenu, plot: SpectrumPlot):

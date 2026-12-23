@@ -98,6 +98,8 @@ class FieldView(DocumentView):
         self.canvas.clicked.connect(self._clicked)
         self.canvas.context_requested.connect(self._menu)
         self.canvas.levels_changed.connect(self._bar_moved)
+        from ..annotate import Annotations
+        self.annotations = Annotations(self, self.canvas, self.images[0].source)
         self.body.addWidget(self.canvas)
         self._draw()
         self._update_note()
@@ -288,6 +290,8 @@ class FieldView(DocumentView):
             a = im_menu.addAction("Side by side", self._image_setter(None))
             a.setCheckable(True)
             a.setChecked(self.side_by_side)
+        self.annotations.fill_menu(menu, key, x, y)
+        menu.addSeparator()
         a = menu.addAction("Outline whole-field analyses", self._toggle_full)
         a.setCheckable(True)
         a.setChecked(self.full_field)
@@ -393,7 +397,8 @@ class FieldView(DocumentView):
                 detector=s.get("detector", img.detector))
 
         def draw(fig, s):
-            return draw_micrograph(fig, fld, opts_for(s["width_mm"], s), s["style"])
+            return draw_micrograph(fig, fld, opts_for(s["width_mm"], s), s["style"],
+                                   annotations=self.annotations.for_export(s))
 
         options = []
         if crop is not None:
@@ -408,6 +413,7 @@ class FieldView(DocumentView):
         options += [
             ExportOption("rotate", "Rotate", list(self.ROTATIONS),
                          "Exact 90° turns of the stored pixels (numpy.rot90, no interpolation; recorded)"),
+            self.annotations.export_option(),
             ExportOption("regions", "Outlines", True, "Where each analysis was acquired", group="Analyses"),
             ExportOption("which", "Which", [(n, True) for n in names],
                          "Tick the analyses to outline", kind="multi"),

@@ -20,7 +20,6 @@ from PySide6.QtWidgets import QApplication  # noqa: E402
 
 from edspresso.core import lines as xlines  # noqa: E402
 from edspresso.core.mapline import line_point_spectrum  # noqa: E402
-from edspresso.core.spectrum import default_roi, integrate_roi  # noqa: E402
 
 DATA = Path(__file__).parent / "data"
 SPECTRA = DATA / "synthetic.edaxh5"
@@ -132,14 +131,15 @@ def test_spectra_drawn_normalised_and_net_table(app, win):
     settle(app)
     for c, a in zip(v.plot.curves(), ans):
         assert np.allclose(c.y, a.spectrum.counts / a.spectrum.live_time_s)
-    # marking an element fills the net-intensity table from the same ROI model as the exports
+    # marking an element fills the net-intensity table with the fitted family nets (the peak areas, the exports)
     win.elements.set([14])
+    win.jobs.wait()
     settle(app)
     assert v.net.rowCount() == len(ans) and v.net.columnCount() == 2
     sp = ans[0].spectrum
-    ln = xlines.main_line(14, sp.hv_kv)
-    res = integrate_roi(sp, default_roi(sp, ln, avoid_z=[14]), check_z=[14], own_z=14)
-    assert v.net.item(0, 1).text().lstrip("✗! ").startswith(f"{res.net_cps:.4g}")
+    from edspresso.core import fitnet
+    f = fitnet.fit(sp, [(14, fitnet.default_family(14, sp.hv_kv))]).net_of(14)
+    assert v.net.item(0, 1).text().lstrip("✗! ").startswith(f"{f.net / sp.live_time_s:.4g}")
     # the markers follow the marked elements
     assert any("Si" in m[2] for m in v.plot._markers)
 
@@ -247,7 +247,7 @@ def test_line_profile_on_the_map(app, win):
     y = 3.5 * mv.py
     mv._line("x", 0.5 * mv.px, y, (an.map_data.n_points - 0.5) * mv.px, y)
     settle(app)
-    assert mv.profile is not None and mv.bottom.currentIndex() == 1
+    assert mv.profile is not None and mv.bottom.currentWidget() is mv.profile_panel
     items = [it for pl in mv.profile_panel.plots for it in pl.listDataItems()]
     assert items  # one curve per shown layer
     first = mv.element_layers()[0]

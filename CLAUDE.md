@@ -96,8 +96,19 @@ Venv in `.venv` (Python 3.11, editable install `pip install -e ".[test]"`):
   exports are matplotlib through `export_dialog.py` (live preview = the file). Long cube passes run in
   `jobs.py` (plain threads + a GUI-thread queue; no Qt object crosses threads). Map tools in `core/maptools.py`,
   peak identification in `core/identify.py`, map figures in `plot/layers.py`.
-- Peak areas on spectra (`core/spectrum.peak_areas` = the Net intensities windows; `plotkit.Area`, `set_areas`,
-  `add_areas_toggle`, settings key `spectrum/peak_areas`; export option `peak_areas`). Tests: `tests/test_peak_areas.py`.
+- Peak areas on spectra = the fitted line families (`core/fitnet.decompose` + `drawn_segments`: each family's band
+  from model - profile to model, display continuum by SNIP; fits cached in `fitnet.fit`, run on a worker by
+  `plotkit.submit_decompositions`); the Net intensities table shows the same fitted nets (`spectra.net_rows`, CSV
+  `export/tables.write_fit_csv`). `plotkit.Area`, `set_areas`, `add_areas_toggle`, settings key `spectrum/peak_areas`;
+  export option `peak_areas`. `core/spectrum.peak_areas` / `roi_background_channels` (ROI windows) are no longer used
+  by the GUI. Tests: `tests/test_peak_areas.py`.
+- Spectrum plots: wheel over the y axis or Shift + wheel zooms y (`_SpectrumBox.wheelEvent`); log scale and legend are
+  remembered for all plots (settings `spectrum/log_y`, `spectrum/legend`). Tests: `tests/test_spectrum_display.py`.
+- Kept map regions (`views/map.KeptRegion`, toolbar Keep regions = settings `map/keep_regions`, or Shift while
+  selecting; Regions tab; `TileCanvas.set_regions`). Tests: `tests/test_map_regions.py`.
+- Annotations on maps and fields (`plot/annotations.py` model + matplotlib drawing, `gui/annotate.Annotations` menus
+  and storage per dataset in settings `annotations/<sha1(source)>`, `TileCanvas.set_annotations`; export option
+  `annotations`). Tests: `tests/test_annotations.py`.
 - Composition of any spectrum (pixel, box, lasso, Compare tab): `core/fitnet.py` (filtered least-squares net counts,
   per-spectrum energy/width refinement) + `core/composition.py` (per-element sensitivities fitted to the file's own
   EDAX net/wt pairs at one kV, leave-one-out errors; EDAX-list checks `edax_list_flags`, cached per spectrum source)

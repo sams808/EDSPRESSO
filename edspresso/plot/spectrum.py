@@ -18,7 +18,7 @@ import numpy as np
 from matplotlib.figure import Figure
 
 from ..core import lines as xlines
-from ..core.spectrum import ROI, normalize, peak_areas
+from ..core.spectrum import ROI, normalize
 from ..io.elements import symbol
 from ..io.model import Spectrum
 from .style import DEFAULT, MM_PER_INCH, Style
@@ -42,7 +42,7 @@ class SpectrumPlotOptions:
     emax_kev: float | None = None  # None: highest beam energy among the spectra
     elements: list[int] = field(default_factory=list)  # line markers
     show_markers: bool = True
-    peak_areas: bool = False  # shade each element's main-line integration window above its background line
+    peak_areas: bool = False  # shade each element's fitted line family (core.fitnet.decompose)
     marker_lines: str = "alpha"  # "alpha": Kα/Lα/Mα only; "main": alpha + beta lines; "all": every tabulated line
     legend_loc: str = "auto"  # "auto": outside right when > 3 series; or a LEGEND_LOCS value / matplotlib loc
     show_legend: bool = True
@@ -141,26 +141,33 @@ def _channel_edges(e: np.ndarray) -> np.ndarray:
 
 
 def _draw_peak_areas(ax, sp: Spectrum, y: np.ndarray, off: float, opts: SpectrumPlotOptions, record: dict):
-    """The integration windows of the Net intensities table (core.spectrum.peak_areas), shaded between the spectrum
-    and the background line, in the series' displayed units (every normalization is a linear scale of the counts)."""
+    """The fitted line families (core.fitnet.decompose / drawn_segments: the counts of the Net intensities table),
+    each a band of its fitted counts on the display continuum and the overlapping families, in the series' displayed
+    units (every normalization is a linear scale of the counts)."""
+    from ..core.fitnet import decompose, drawn_segments
     tot = float(sp.counts.sum())
     if tot <= 0 or not np.isfinite(y).all() or sp.n_channels < 2:
         return
     k = float(np.sum(y)) / tot
     edges = _channel_edges(np.asarray(sp.energy_kev, dtype=np.float64))
-    for pa in peak_areas(sp, opts.elements):
-        i0, i1 = int(pa.channels[0]), int(pa.channels[-1])
+    dec = decompose(sp, opts.elements)
+    model = dec.model
+    for c, i0, i1 in drawn_segments(dec):
+        f = c.family
         xs = edges[i0:i1 + 2]
-        top = np.append(pa.counts, pa.counts[-1]) * k + off
-        base = np.append(pa.background, pa.background[-1]) * k + off
-        col = (opts.element_colors or {}).get(pa.z, "0.5")
+        top_c = model[i0:i1 + 1]
+        base_c = top_c - c.profile[i0:i1 + 1]
+        top = np.append(top_c, top_c[-1]) * k + off
+        base = np.append(base_c, base_c[-1]) * k + off
+        col = (opts.element_colors or {}).get(f.z, "0.5")
         ax.fill_between(xs, base, top, step="post", color=col, alpha=0.3, lw=0, zorder=1.5)
         ax.plot(xs[:-1] + 0.5 * np.diff(xs), base[:-1], color=col, lw=0.6, ls=(0, (3, 2)), zorder=1.6)
-        r = pa.result
-        record.setdefault("peak_areas", []).append(
-            {"spectrum": sp.label, "line": pa.line, "lo_kev": r.roi.lo_kev, "hi_kev": r.roi.hi_kev,
-             "bg_left_kev": r.roi.bg_left_kev, "bg_right_kev": r.roi.bg_right_kev,
-             "background_model": r.background_model, "net_counts": r.net, "net_sigma": r.net_sigma})
+    rec = record.setdefault("peak_areas", [])
+    for comp in dec.components:
+        f = comp.family
+        rec.append({"spectrum": sp.label, "family": f.name, "lines": [lab for lab, _, _ in f.lines],
+                    "net_counts": f.net, "net_sigma": f.sigma, "drawn": bool(f.net > 0)})
+    record.setdefault("peak_area_fits", []).append({"spectrum": sp.label, **dec.record()})
 
 
 def _legend(ax, opts: SpectrumPlotOptions, n: int) -> str:

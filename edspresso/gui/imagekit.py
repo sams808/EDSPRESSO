@@ -224,6 +224,8 @@ class TileCanvas(QWidget):
         self.colorbar: pg.ColorBarItem | None = None
         self._selection: tuple | None = None  # ("box", x0, y0, x1, y1) | ("poly", pts) | ("line", x0, y0, x1, y1)
         self._extra: list[tuple] = []  # overlay shapes of the field view: (kind, coords, color, label)
+        self._regions: list[tuple] = []  # kept map regions: (kind "box"|"poly", geometry, colour, label)
+        self._annotations: list = []  # plot.annotations.Annotation, drawn on every tile
         self.gw.scene().sigMouseMoved.connect(self._moved)
         self.restyle()
 
@@ -333,6 +335,8 @@ class TileCanvas(QWidget):
             self.view_all()
         self._draw_selection()
         self._draw_extra()
+        self._draw_regions()
+        self._draw_annotations()
 
     def _fill(self, tile: _Tile):
         s = tile.spec
@@ -449,6 +453,111 @@ class TileCanvas(QWidget):
             it.setZValue(40)
             tile.box.addItem(it, ignoreBounds=True)
             tile.overlays.append(it)
+
+    # ------------------------------------------------------------------ kept regions and annotations
+    @staticmethod
+    def _remove_tagged(tile, tag: str):
+        for it in tile.overlays:
+            if getattr(it, tag, False):
+                tile.box.removeItem(it)
+        tile.overlays = [it for it in tile.overlays if not getattr(it, tag, False)]
+
+    def set_regions(self, regions: list[tuple]):
+        """Kept map regions, each in its own colour with its name: (kind "box"|"poly", geometry, colour, label);
+        box geometry (x0, y0, x1, y1) um, poly geometry an (n, 2) array of um vertices."""
+        self._regions = list(regions)
+        self._draw_regions()
+
+    def _draw_regions(self):
+        for tile in self.tiles.values():
+            self._remove_tagged(tile, "_region")
+            for kind, geom, color, label in self._regions:
+                if kind == "box":
+                    x0, y0, x1, y1 = geom
+                    it = QGraphicsRectItem(QRectF(QPointF(x0, y0), QPointF(x1, y1)).normalized())
+                    lx, ly = min(x0, x1), min(y0, y1)
+                else:
+                    pts = np.asarray(geom, dtype=np.float64)
+                    path = QPainterPath(QPointF(*pts[0]))
+                    for x, y in pts[1:]:
+                        path.lineTo(QPointF(x, y))
+                    path.closeSubpath()
+                    it = QGraphicsPathItem(path)
+                    lx, ly = float(pts[:, 0].min()), float(pts[:, 1].min())
+                it.setPen(pen(color, 1.8))
+                items = [it]
+                if label:
+                    bg = QColor(theme.tokens().card)
+                    bg.setAlpha(190)
+                    # inside the top-left corner: a region drawn at the edge of the map keeps its name in view
+                    txt = pg.TextItem(label, color=QColor(color), anchor=(0, 0), fill=bg)
+                    f = QFont()
+                    f.setPointSizeF(8)
+                    f.setBold(True)
+                    txt.setFont(f)
+                    txt.setPos(lx, ly)
+                    items.append(txt)
+                for one in items:
+                    one._region = True
+                    one.setZValue(41)
+                    tile.box.addItem(one, ignoreBounds=True)
+                    tile.overlays.append(one)
+
+    def set_annotations(self, annotations: list):
+        """User notes and markers (plot.annotations.Annotation), the same on every tile. Empty list: none shown."""
+        self._annotations = list(annotations)
+        self._draw_annotations()
+
+    def _draw_annotations(self):
+        from ..plot.annotations import halo_color
+        for tile in self.tiles.values():
+            self._remove_tagged(tile, "_annot")
+            for n, a in enumerate(self._annotations):
+                col = QColor(a.color)
+                halo = QColor(halo_color(a.color))
+                halo.setAlpha(110)  # a light backing: the image stays visible around the text
+                items = []
+                f = QFont()
+                f.setPointSizeF(8.5)
+                if a.kind == "marker":
+                    sc = pg.ScatterPlotItem([a.x_um], [a.y_um], symbol="o", size=11, pen=pen(a.color, 1.6),
+                                            brush=None)
+                    items.append(sc)
+                    if a.text:
+                        txt = pg.TextItem(a.text, color=col, anchor=(-0.25, 0.5), fill=halo)
+                        txt.setFont(f)
+                        txt.setPos(a.x_um, a.y_um)
+                        items.append(txt)
+                else:
+                    txt = pg.TextItem(a.text or " ", color=col, anchor=(0, 0.5), fill=halo)
+                    txt.setFont(f)
+                    txt.setPos(a.x_um, a.y_um)
+                    items.append(txt)
+                for one in items:
+                    one._annot = True
+                    one._annot_index = n
+                    one.setZValue(45)
+                    tile.box.addItem(one, ignoreBounds=True)
+                    tile.overlays.append(one)
+
+    def annotation_at(self, key: str, x_um: float, y_um: float, tol_px: float = 12.0) -> int | None:
+        """Index of the annotation under a point of tile `key`: the point inside its text, or its anchor within
+        tol_px screen pixels (the nearest wins), else None."""
+        tile = self.tiles.get(key)
+        if tile is None or not self._annotations:
+            return None
+        p = tile.box.mapViewToScene(QPointF(x_um, y_um))
+        hits: dict[int, float] = {}
+        for it in tile.overlays:
+            i = getattr(it, "_annot_index", None)
+            if i is not None and isinstance(it, pg.TextItem) and it.sceneBoundingRect().contains(p):
+                hits[i] = 0.0
+        for i, a in enumerate(self._annotations):
+            q = tile.box.mapViewToScene(QPointF(a.x_um, a.y_um))
+            d = float(np.hypot(q.x() - p.x(), q.y() - p.y()))
+            if d <= tol_px:
+                hits[i] = min(hits.get(i, d), d)
+        return min(hits, key=hits.get) if hits else None
 
     def set_shapes(self, shapes: list[tuple]):
         """Field-view outlines: (kind 'area'|'spot'|'line', (x, y, w, h) um, colour, label, highlighted)."""

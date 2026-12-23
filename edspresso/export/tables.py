@@ -160,3 +160,27 @@ def write_composition(results, path: Path) -> list[Path]:
         indent=1, default=lambda o: o.tolist() if hasattr(o, "tolist") else str(o)), encoding="utf-8")
     log.info("wrote %s (%d rows) and %s", path, len(rows), side.name)
     return [path, side]
+
+
+def write_fit_csv(rows, path: Path) -> Path:
+    """Fitted net counts (core.fitnet), one row per (spectrum, element family): rows of (name, Spectrum, FamilyNet,
+    Decomposition)."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    out = []
+    for name, sp, f, dec in rows:
+        live = sp.live_time_s
+        r = dec.fit.refined
+        out.append({"spectrum": name, "family": f.name, "lines": " ".join(lab for lab, _, _ in f.lines),
+                    "net_counts": f.net, "net_sigma": f.sigma, "live_time_s": live,
+                    "net_cps": f.net / live if live > 0 else "", "net_cps_sigma": f.sigma / live if live > 0 else "",
+                    "chi2_reduced": dec.fit.chi2_reduced, "offset_ev": r.get("offset_ev"), "gain_rel": r.get("gain_rel"),
+                    "fwhm2_add_ev2": r.get("fwhm2_add_ev2"), "problems": "; ".join(dec.fit.problems),
+                    "source": sp.source})
+    with path.open("w", newline="", encoding="utf-8") as fh:
+        fh.write(f"# {provenance()}\n# net counts by {out and rows[0][3].fit.method}\n")
+        w = csv.DictWriter(fh, fieldnames=list(out[0].keys()))
+        w.writeheader()
+        w.writerows(out)
+    log.info("wrote %s (%d rows)", path, len(out))
+    return path

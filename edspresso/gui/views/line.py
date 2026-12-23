@@ -294,13 +294,26 @@ class LineView(DocumentView):
         beam = self.beam_kev() or float(sp.energy_kev[-1])
         self.spec.set_curves(curves, x_max=min(beam, float(sp.energy_kev[-1])), keep_view=keep_view)
         self.spec.set_markers(element_markers(self.ws.elements, beam, 0.0, beam))
-        from ..plotkit import peak_area_items
-        self.spec.set_areas(peak_area_items("sel", sp, self.ws.elements.zs, self.ws.elements))
+        self._fit_areas(sp)
         self.sel_label.setText(f"Spectrum: {what}  ·  {int(sp.counts.sum()):,} counts  ·  live time "
                                f"{sp.live_time_s:.4g} s")
         self.sum_button.setEnabled(sp is not whole)
         self.sum_button.setToolTip("Back to the stored sum spectrum of the whole line (Esc)" if sp is not whole
                                    else "The line sum is shown: click a point of a profile for its spectrum")
+
+    def _fit_areas(self, sp):
+        """Peak areas of the shown spectrum: fitted on a worker thread, drawn when the fit is back (if that spectrum
+        is still the one shown)."""
+        from ..plotkit import peak_area_items, submit_decompositions
+        self.spec.set_areas([])
+        self._areas_for = sp
+
+        def done(res):
+            dec = res.get("sel")
+            if getattr(self, "_areas_for", None) is sp and not isinstance(dec, str):
+                self.spec.set_areas(peak_area_items("sel", dec, self.ws.elements))
+
+        submit_decompositions(self.ws, f"areas:{id(self)}", {"sel": sp}, self.ws.elements.zs, done)
 
     def spectrum_what(self) -> str:
         sp = self.spec_point

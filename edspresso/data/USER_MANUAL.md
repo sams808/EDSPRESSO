@@ -72,6 +72,12 @@ crosses, line scans as lines with a dot at the start.
 
 Mouse: wheel = zoom, drag = pan, double-click = the whole image.
 
+**Annotations**: right-click the image > **Annotate** > **Text here…** (a note at that point) or **Marker here** (a
+numbered ring: 1, 2, 3…). Right-click an annotation to edit its text, change its colour or delete it. Annotate >
+**Show annotations** hides or shows them (they are kept), **Remove all** deletes them. Annotations are kept with the
+file: they come back when it is opened again. The figure export draws them when its **Annotations** option is ticked
+(they follow the crop and the rotation), and lists each one in the JSON record.
+
 ## 5. Spectra
 
 Clicking an area or a spot opens its spectrum. **Ctrl/Shift + click** several analyses in the Project panel, then
@@ -84,6 +90,7 @@ right-click > Overlay, to overlay them. **→ Compare** (in map and line-scan vi
 |---|---|
 | drag | zoom to the dragged energy range (the y axis follows the visible data) |
 | wheel | zoom the energy axis around the cursor |
+| wheel over the y axis, Shift + wheel | zoom the y axis around the cursor (the y axis then stays where it is put; double-click refits it) |
 | Shift + drag | set an energy window (integrate it, normalize to it, or map it in a map view) |
 | Ctrl + drag, middle drag | pan |
 | click | identify the peak under the cursor (Elements panel) |
@@ -98,15 +105,21 @@ right-click > Overlay, to overlay them. **→ Compare** (in map and line-scan vi
   These are display only, and the choice is recorded in every export.
 - **View all**: the whole energy range.
 
+Linear / Log and the legend (shown or hidden) are remembered for every spectrum plot: the next spectrum, map or line
+scan opens the way the last one was shown. Axis ranges are not kept, since they differ between spectra.
+
 Line labels stand in a row along the top, each centred on its line; when labels would touch, they move sideways
 and a slanted leader joins each one to its line. The legend sits under the labels (right-click > **Legend** hides it).
 
 **Peak areas** (right-click > Peak areas, on by default; in map and line-scan spectra too): each marked element's
-integration window is shaded in the element's colour, between the spectrum and its background line (dashed). These
-are exactly the counts of the **Net intensities** tab: the window is the main line ± 1 FWHM and the background a
-straight line through two line-free side windows. Hover a shaded window to read its net counts. An area drawn
-below its background line is a negative net: the side windows are not line-free there. The figure export has the
-same option, and its JSON record lists every window and its net counts.
+fitted lines are shaded in the element's colour. Every line of the element's family is included (Ba L: Lα, Lβ1, Lβ2,
+Lγ1, Ll; Ca K: Kα and Kβ), and the shaded thickness is the counts the fit gives that element. The fit is filtered
+least squares (Schamber 1977), the same as the Composition tab: overlapping peaks are separated by their shapes, so a
+small peak on the tail of a big one (F Kα next to O Kα, Co L) gets its own counts. Each band sits on the continuum and
+on the overlapping peaks, so it hugs the peak you see. The continuum is a SNIP estimate (Ryan et al. 1988, drawn only:
+the fit does not use it). An element with a negative or zero fitted net is not shaded; its number is in the Net
+intensities tab. Hover a band to read its net counts. The figure export has the same option, and its JSON record
+lists every family, its lines and its net counts.
 
 Right-click > **Stack spectra** offsets each spectrum by 10, 25 or 50 % of the highest value (display only; the offset
 is written in the legend and in the export record).
@@ -119,9 +132,12 @@ right-click on a curve of the plot offers the same Rename and Colour for that cu
 A name or colour given to a stored spectrum is kept: it comes back when the file is opened again (an empty name
 restores the stored one; **Default colour** the automatic one). The name is used in the legend, in figure exports and
 in data exports. The **Net intensities**
-tab gives, for every marked element, the net counts per second of its main line in every spectrum. The window is the
-line ± 1 FWHM, the background is taken from line-free windows on both sides, and the uncertainty is the Poisson 1 σ.
-A "!" or "✗" in a cell means a check fired (hover the cell to read it). The **Composition** tab gives the
+tab gives, for every marked element, the fitted net counts per second of its line family (all its lines) in every
+spectrum, ± 1 σ: the shaded peak areas. Hover a cell for the lines, the net counts, the reduced chi-square and the
+energy and width refinement. A "!" means a check fired: a strongly negative net (the fit does not describe the
+spectrum there: an overlap, or an element that is not marked), or a fit problem such as a refinement at its search
+limit (often overlapping L or M lines). The fits run in the background ("…" until they are back). The ROI-window
+method (line ± 1 FWHM, background from line-free side windows) is still available from the command line (`--roi`). The **Composition** tab gives the
 composition of every shown spectrum side by side (next section).
 
 ### Composition of a region
@@ -215,14 +231,26 @@ of dragged levels, background subtraction, and in Single mode the map over the e
 - **Box**: drag a rectangle for the summed spectrum of its pixels.
 - **Lasso**: draw around a region for the summed spectrum of the pixels inside.
 - **Line**: draw a line for the profile of the shown maps along it (Profile tab).
+- **Keep regions**: each new box, lasso or pixel is kept next to the others instead of replacing the last one.
+  Holding **Shift** while drawing keeps one region with the toggle off.
 
 The spectrum of the selection appears under the maps, with the whole-map spectrum scaled to the same live time in
-grey. **Whole map** (Esc) returns to the stored sum spectrum. **→ Compare** sends the selection's spectrum to the
-Compare tab. Live times of summed pixels are nominal (from the dwell time), as APEX stores them. Right-click the spectrum's curve
+grey. **Whole map** (Esc) returns to the stored sum spectrum (kept regions stay). **→ Compare** sends the shown
+spectra to the Compare tab.
+
+Kept regions are named R1, R2… and each has its own colour: its outline and name on every map, its curve in the
+spectrum, its column in the Composition tab. The **Regions** tab lists them (pixels, counts, what was selected):
+double-click a name to rename it, select rows and press Delete (or right-click) to remove them, right-click >
+→ Compare. On a map, right-click inside a region > Remove region, or > Keep the current selection to keep the last
+temporary selection without summing it again. The spectrum export draws every shown region, and the data export
+writes each region's spectrum. Live times of summed pixels are nominal (from the dwell time), as APEX stores them. Right-click the spectrum's curve
 to rename it or change its colour for this view.
 
 The **Composition** tab under the maps gives the composition of the current selection (a pixel, a box, a lasso
-region, the brightest pixels of a map, or the whole map). See section 5, Composition of a region.
+region, the brightest pixels of a map, or the whole map), and of every kept region side by side.
+
+Right-click a map > **Annotate** puts text notes and numbered markers on the maps, the single map and the RGB
+composite (section 4, Annotations; they are kept with the file and drawn in the map export when ticked). See section 5, Composition of a region.
 
 ### Profile tab
 
@@ -313,7 +341,7 @@ element symbols (one label per element) give the lightest figure.
 ### Map figures
 
 Map names (or RGB channel names) on or off; untick them for the bare image. Also the scale bar and its colour, the
-colour bar (single map), and the columns of a grid. Maps are drawn at their true pixel aspect in micrometres and are
+colour bar (single map), the columns of a grid, and the annotations (on every map). Maps are drawn at their true pixel aspect in micrometres and are
 never resampled.
 
 ### Line-scan and profile figures
@@ -329,7 +357,7 @@ The map profile figure has the same choices, plus which map is drawn beside the 
 
 | Group | Options |
 |---|---|
-| Image | only the area on screen (when zoomed), rotation by exact 90° turns |
+| Image | only the area on screen (when zoomed), rotation by exact 90° turns, annotations (they follow the crop and rotation; outside the crop: listed in the record, not drawn) |
 | Analyses | outlines on/off; which analyses (tick list); labels (full names, short codes, numbers, none); preferred label place (inside, above, below, right; every place around the outline is tried, and the label goes where it overlaps no other label, stays on the image and crosses no outline; "inside" is used only when the label fits inside its area); text size; dark box behind labels; colours (one colour, by kind, each its own); outline colour; line style and width |
 | Scale bar | on/off; length (0 = automatic); corner; colour; box behind it |
 | Info bar | on/off; what it lists (detector, kV, working distance, field width, magnification, date) |
@@ -394,8 +422,8 @@ On macOS, Ctrl is ⌘.
 
 | Where | Mouse |
 |---|---|
-| images and maps | wheel = zoom (when the grid scrolls: wheel = scroll, Ctrl + wheel = zoom), drag = pan (Pick tool), double-click = everything |
-| spectra | drag = zoom, wheel = zoom, Shift + drag = energy window, Ctrl + drag = pan, click = identify, double-click = everything |
+| images and maps | wheel = zoom (when the grid scrolls: wheel = scroll, Ctrl + wheel = zoom), drag = pan (Pick tool), Shift + box/lasso/click = keep that region, right-click > Annotate = text or marker, double-click = everything |
+| spectra | drag = zoom, wheel = zoom energy, wheel over the y axis or Shift + wheel = zoom y, Shift + drag = energy window, Ctrl + drag = pan, click = identify, double-click = everything |
 | profiles | click = the spectrum of that point, wheel = zoom along the line |
 | everywhere | right-click = the menu of what is under the mouse |
 
