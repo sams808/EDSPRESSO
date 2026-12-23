@@ -61,5 +61,14 @@
       "symbols EDAX lists with no peak"
     ],
     "loo_max": 0.15
+  },
+  "background_check": {
+    "file": "C:/path/to/a file with area spectra.edaxh5",
+    "analyses": [
+      "Area 1 / Selected Area 1"
+    ],
+    "tolerance_kev": 0.6,
+    "_note": "spectra with a clear Duane-Hunt cut-off: fitted limit vs a straight-line extrapolation of the falling continuum",
+    "smeared": []
   }
 }

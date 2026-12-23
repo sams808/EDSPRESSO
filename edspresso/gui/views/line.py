@@ -102,6 +102,8 @@ class LineView(DocumentView):
         self.spec.hovered.connect(self._spec_hover)
         self.spec.clicked.connect(self.peak_clicked.emit)
         self.spec.context_requested.connect(self._spec_menu)
+        self.spec.set_points_key(self.ln.source)
+        self.spec.background_changed.connect(self._on_background_changed)
         spec_box = QWidget()
         sl = QVBoxLayout(spec_box)
         sl.setContentsMargins(0, 0, 0, 0)
@@ -302,18 +304,32 @@ class LineView(DocumentView):
                                    else "The line sum is shown: click a point of a profile for its spectrum")
 
     def _fit_areas(self, sp):
-        """Peak areas of the shown spectrum: fitted on a worker thread, drawn when the fit is back (if that spectrum
-        is still the one shown)."""
-        from ..plotkit import peak_area_items, submit_decompositions
+        """Peak areas and continuum of the shown spectrum: fitted on a worker thread, drawn when the fit is back (if
+        that spectrum is still the one shown, with the same background choice)."""
+        from ..plotkit import background_item, peak_area_items, submit_decompositions
         self.spec.set_areas([])
-        self._areas_for = sp
+        self.spec.set_backgrounds([])
+        bg = self.spec.background_state()
+        self._areas_for = (sp, bg)
 
         def done(res):
             dec = res.get("sel")
-            if getattr(self, "_areas_for", None) is sp and not isinstance(dec, str):
+            cur = getattr(self, "_areas_for", None)
+            if cur is not None and cur[0] is sp and cur[1] == bg and dec is not None and not isinstance(dec, str):
+                col = next((c.color for c in self.spec.curves() if c.key == "sel"), "")
+                b = background_item("sel", dec, sp, col)
+                self.spec.set_backgrounds([b] if b is not None else [])
                 self.spec.set_areas(peak_area_items("sel", dec, self.ws.elements))
 
-        submit_decompositions(self.ws, f"areas:{id(self)}", {"sel": sp}, self.ws.elements.zs, done)
+        submit_decompositions(self.ws, f"areas:{id(self)}", {"sel": sp}, self.ws.elements.zs, done, background=bg)
+
+    def shutdown(self):
+        self.ws.jobs.cancel(f"fit:areas:{id(self)}")
+
+    def _on_background_changed(self):
+        cur = getattr(self, "_areas_for", None)
+        if cur is not None:
+            self._fit_areas(cur[0])
 
     def spectrum_what(self) -> str:
         sp = self.spec_point
@@ -387,6 +403,8 @@ class LineView(DocumentView):
         from ..plotkit import add_areas_toggle, add_legend_toggle
         add_legend_toggle(menu, self.spec)
         add_areas_toggle(menu, self.spec)
+        from ..plotkit import add_background_menu
+        add_background_menu(menu, self.spec, e)
         self._common(menu)
         a = menu.addAction("Log scale", lambda: self.spec.set_log(not self.spec.log_y))
         a.setCheckable(True)
@@ -501,7 +519,8 @@ class LineView(DocumentView):
         name = self.spec.shown_name("sel", what)
         return spectrum_request(self.ws, self.project, [sp], [name if name != what else f"{self.an.label}: {what}"],
                                 [self.spec.shown_color("sel", theme.series_color(0, "light"))], ["solid"],
-                                log_y=self.spec.log_y,
+                                log_y=self.spec.log_y, background=self.spec.background_state(),
+                                show_background=self.spec.show_background,
                                 x_range=self.spec.x_range(), what=f"Spectrum: {self.an.label}, {what}",
                                 stem=f"{self.an.label.replace(' / ', '__')}_{what.replace(' ', '_')}_spectrum")
 

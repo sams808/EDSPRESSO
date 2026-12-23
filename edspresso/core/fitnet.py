@@ -18,9 +18,10 @@ square root of the reduced chi-square when it exceeds 1. Filtered channels are c
 approximate (Schamber 1977); it is stated as such. Escape and sum peaks are not modelled.
 
 Drawing a fit (`decompose`): each family's fitted profile (net counts x its unit-area reference, with the refined
-energy axis and width) is stacked on a continuum estimated by SNIP clipping (Ryan, Clayton, Griffin, Sie & Cousens,
-Nucl. Instrum. Methods Phys. Res. B 34 (1988) 396-402; LLS transform, clipping half-window 2 FWHM(E)). The continuum is for
-display only: the top-hat filter removes the background from the fit itself, so no net count depends on it.
+energy axis and width) is stacked on a display continuum: by default SNIP clipping (Ryan, Clayton, Griffin, Sie &
+Cousens, Nucl. Instrum. Methods Phys. Res. B 34 (1988) 396-402; LLS transform, clipping half-window 2 FWHM(E)), or one
+of the physical continua of `core.background`. The continuum is for display only: the top-hat filter removes the
+background from the fit itself, so no net count depends on it.
 """
 
 from __future__ import annotations
@@ -326,8 +327,9 @@ class Component:
 class Decomposition:
     """A fitted spectrum split into its families, for drawing: model = background + sum of the profiles."""
     fit: FitResult
-    background: np.ndarray  # SNIP continuum (display only)
+    background: np.ndarray  # display continuum (core.background; SNIP by default)
     components: list[Component]
+    continuum: object = None  # core.background.Continuum that gave `background` (mode, parameters, anchors, problems)
 
     @property
     def model(self) -> np.ndarray:
@@ -337,7 +339,8 @@ class Decomposition:
         return out
 
     def record(self) -> dict:
-        return {"fit": self.fit.record(), "background (display only)": SNIP_SOURCE}
+        bg = self.continuum.record() if self.continuum is not None else {"method": SNIP_SOURCE}
+        return {"fit": self.fit.record(), "background (display only)": bg}
 
 
 def display_families(zs, beam_kev: float) -> list[tuple[int, str]]:
@@ -350,16 +353,20 @@ def display_families(zs, beam_kev: float) -> list[tuple[int, str]]:
     return out
 
 
-def decompose(spec: Spectrum, zs, families: list[tuple[int, str]] | None = None) -> Decomposition:
+def decompose(spec: Spectrum, zs, families: list[tuple[int, str]] | None = None, background: str = "snip",
+              points_kev=()) -> Decomposition:
     """Fit the elements zs (their default families, or the given ones) and split the result into one profile per
-    family. Families with no line in the fitted range have no component."""
+    family, on the display continuum `background` (a `core.background.MODES` key; points_kev for "manual").
+    Families with no line in the fitted range have no component."""
+    from .background import continuum
     beam = spec.hv_kv if spec.hv_kv and spec.hv_kv > 0 else float(spec.energy_kev[-1])
     fams = display_families(zs, beam) if families is None else list(families)
     r = fit(spec, fams)
     sh = (r.refined.get("offset_ev", 0.0) / 1000, r.refined.get("gain_rel", 0.0))
     comps = [Component(f, f.net * reference(spec, f.lines, sh, r.refined.get("fwhm2_add_ev2", 0.0)))
              for f in r.families if f.lines and np.isfinite(f.net)]
-    return Decomposition(r, snip_background(spec), comps)
+    cont = continuum(spec, zs, background, points_kev)
+    return Decomposition(r, cont.counts, comps, cont)
 
 
 DRAW_REL = 0.01  # a family is drawn where its profile is >= this fraction of its own maximum: display only

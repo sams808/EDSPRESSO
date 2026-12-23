@@ -104,9 +104,11 @@ LOG_FLOOR = {"automatic": None, "10⁻² × the highest": 1e-2, "10⁻³ × the 
 def spectrum_request(ws, project, spectra: list[Spectrum], labels: list[str], colors: list[str] | None,
                      dashes: list[str] | None, *, norm: str = "none", window=None, log_y: bool = False,
                      x_range: tuple[float, float] | None = None, offset: float = 0.0, what: str = "Spectra",
-                     stem: str = "spectra", data_export=None) -> FigureRequest:
+                     stem: str = "spectra", data_export=None, background: tuple = ("snip", ()),
+                     show_background: bool = False) -> FigureRequest:
     """The figure request of one or more spectra, shared by the spectra, map and line views (the same options and
-    look everywhere). colors/dashes: the on-screen look of each series (light-scheme colours)."""
+    look everywhere). colors/dashes: the on-screen look of each series (light-scheme colours). background: the
+    plot's (mode, points keV) of the continuum (SpectrumPlot.background_state)."""
     elements = ws.elements
     lo, hi = x_range if x_range is not None else (0.0, None)
     lo = max(lo, 0.0)
@@ -152,6 +154,8 @@ def spectrum_request(ws, project, spectra: list[Spectrum], labels: list[str], co
             stack_offset=offset * top, emin_kev=lo, emax_kev=hi, elements=list(elements.zs),
             show_markers=bool(s.get("markers", True)), marker_lines=WHICH_LINES.get(s.get("which_lines"), "main"),
             peak_areas=bool(s.get("peak_areas", False)),
+            background=background[0], background_points_kev=tuple(background[1]),
+            background_curve=bool(s.get("background_curve", False)),
             show_legend=s.get("legend", "auto") != "none", legend_loc=s.get("legend", "auto"), labels=names,
             title=s.get("title", ""), width_mm=s["width_mm"], height_mm=s["height_mm"], colors=cols, linestyles=dsh,
             line_width_pt=float(s.get("line_width", 0.8)),
@@ -178,6 +182,10 @@ def spectrum_request(ws, project, spectra: list[Spectrum], labels: list[str], co
                          "Shade each marked element's fitted lines (all lines of its family) as a band of its fitted "
                          "counts: the counts of the Net intensities table (listed in the JSON record)",
                          remember=False),
+            ExportOption("background_curve", "Background curve", bool(show_background) and background[0] != "snip",
+                         "The display continuum under each spectrum as a dashed curve (the plot's Background choice; "
+                         "its method and parameters are in the JSON record). On at the start when a background other "
+                         "than SNIP is chosen on screen and shown there", remember=False),
             ExportOption("marker_colors", "Colours", ["element colours", "grey"],
                          "Element colours: the colour each element has on screen (right-click an element in the "
                          "periodic table to change it)"),
@@ -220,6 +228,7 @@ class SpectraView(DocumentView):
         self.plot.window_selected.connect(self._window_selected)
         self.plot.window_changed.connect(self._window_selected)
         self.plot.context_requested.connect(self._context_menu)
+        self.plot.background_changed.connect(self._on_background_changed)
 
         self._build_toolbar()
         self.series = QTableWidget(0, 5)
@@ -369,6 +378,10 @@ class SpectraView(DocumentView):
             if tot > 0 and np.isfinite(y).all():
                 self._scales[str(id(e))] = (float(np.sum(y)) / tot, off)
         beam = self.beam_kev() or float(max(e.spectrum.energy_kev[-1] for e in self.entries))
+        pkey = "spectra:" + "|".join(sorted({e.spectrum.source for e in self.entries}))
+        if pkey != getattr(self, "_points_for", None):
+            self._points_for = pkey
+            self.plot.set_points_key(pkey)
         self.plot.set_curves(curves, x_max=beam, keep_view=keep_view)
         self.plot.set_y_label(Y_LABEL[self.norm])
         self._update_markers()
@@ -381,7 +394,8 @@ class SpectraView(DocumentView):
         derived = [e.label for e in self.entries if "derived" in e.spectrum.header]
         if derived:
             notes.append(f"{len(derived)} summed from pixels or points (nominal live time)")
-        self.note.setText(". ".join(notes) + ". Data are never modified.")
+        self._note_base = ". ".join(notes) + ". Data are never modified."
+        self.note.setText(self._note_base)
         self._fill_net()
 
     def _update_markers(self):
@@ -395,36 +409,64 @@ class SpectraView(DocumentView):
     def _fits_current(self) -> bool:
         """The fits held are those of the spectra shown, for the marked elements."""
         return (getattr(self, "_fit_zs", None) == tuple(self.ws.elements.zs)
-                and getattr(self, "_fit_specs", None) == {str(id(e)): id(e.spectrum) for e in self.entries})
+                and getattr(self, "_fit_specs", None) == {str(id(e)): id(e.spectrum) for e in self.entries}
+                and getattr(self, "_fit_bg", None) == self.plot.background_state())
 
     def _refit(self):
         """Fit every spectrum for the marked elements on a worker thread (cached per spectrum); the areas and the Net
         intensities table are filled when the fits are back."""
         from ..plotkit import submit_decompositions
         zs, specs = tuple(self.ws.elements.zs), {str(id(e)): e.spectrum for e in self.entries}
-        if self._fits_current() or getattr(self, "_fit_pending", None) == (zs, {k: id(v) for k, v in specs.items()}):
+        bg = self.plot.background_state()
+        want = (zs, {k: id(v) for k, v in specs.items()}, bg)
+        if self._fits_current() or getattr(self, "_fit_pending", None) == want:
             return
-        self._fit_pending = (zs, {k: id(v) for k, v in specs.items()})
+        self._fit_pending = want
 
         def done(res):
             self._fit_pending = None
             self._fits, self._fit_zs, self._fit_specs = res, zs, {k: id(v) for k, v in specs.items()}
+            self._fit_bg = bg
             self._draw_fit_areas()
             self._fill_net()
 
-        submit_decompositions(self.ws, f"spectra:{id(self)}", specs, zs, done)
+        submit_decompositions(self.ws, f"spectra:{id(self)}", specs, zs, done, background=bg)
+
+    def shutdown(self):
+        self.ws.jobs.cancel(f"fit:spectra:{id(self)}")
+
+    def _on_background_changed(self):
+        self._fit_pending = None
+        self._update_areas()
 
     def _draw_fit_areas(self):
-        from ..plotkit import peak_area_items
-        areas = []
+        from ..plotkit import background_item, peak_area_items
+        areas, bgs = [], []
         if self._fits_current():
+            cols = {c.key: c.color for c in self.plot.curves()}
             for e in self.entries:
                 key = str(id(e))
                 dec = self._fits.get(key)
                 if key in getattr(self, "_scales", {}) and dec is not None and not isinstance(dec, str):
                     k, off = self._scales[key]
                     areas += peak_area_items(key, dec, self.ws.elements, k, off)
+                    b = background_item(key, dec, e.spectrum, cols.get(key, e.shown_color()), k, off)
+                    if b is not None:
+                        bgs.append(b)
+        self.plot.set_backgrounds(bgs)
         self.plot.set_areas(areas)
+        # a continuum that ends well below the beam energy is worth a line under the plot (glyph + word, calm)
+        charging = []
+        if self._fits_current():
+            for e in self.entries:
+                dec = self._fits.get(str(id(e)))
+                cont = getattr(dec, "continuum", None)
+                for q in (cont.problems if cont is not None else []):
+                    if "charges" in q:
+                        charging.append(f"{e.label}: {q}")
+        base = getattr(self, "_note_base", self.note.text())
+        self.note.setText(base + "".join(f"  ! check: {t}." for t in charging[:3])
+                          + (f"  ! check: {len(charging) - 3} more spectra charge." if len(charging) > 3 else ""))
 
     def _update_areas(self):
         self._draw_fit_areas()
@@ -532,7 +574,8 @@ class SpectraView(DocumentView):
             dec = fits.get(str(id(e)))
             if dec is None and compute and zs:
                 try:
-                    dec = decompose(e.spectrum, zs)
+                    mode, pts = self.plot.background_state()
+                    dec = decompose(e.spectrum, zs, background=mode, points_kev=pts)
                 except Exception as exc:  # noqa: BLE001  reported in the cell
                     dec = f"{type(exc).__name__}: {exc}"
             cells = []
@@ -682,6 +725,8 @@ class SpectraView(DocumentView):
         from ..plotkit import add_areas_toggle, add_legend_toggle
         add_legend_toggle(menu, self.plot)
         add_areas_toggle(menu, self.plot)
+        from ..plotkit import add_background_menu
+        add_background_menu(menu, self.plot, e)
         win = self.plot.window()
         if win is not None:
             wm = menu.addMenu(f"Window {win[0]:.3f}–{win[1]:.3f} keV")
@@ -766,7 +811,8 @@ class SpectraView(DocumentView):
             self.ws, self.project, [e.spectrum for e in vis], [e.label for e in vis],
             [e.color or theme.series_color(e.slot, "light") for e in vis], [e.dash() for e in vis], norm=self.norm,
             window=self.plot.window(), log_y=self.plot.log_y, x_range=self.plot.x_range(), offset=self.offset,
-            what=f"Spectra ({len(vis)})", stem=stem, data_export=self.export_data)
+            what=f"Spectra ({len(vis)})", stem=stem, data_export=self.export_data,
+            background=self.plot.background_state(), show_background=self.plot.show_background)
 
     def export_data(self, folder: Path) -> list[Path]:
         from ...export.paths import safe_name

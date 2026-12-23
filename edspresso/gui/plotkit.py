@@ -7,6 +7,7 @@ SpectrumPlot: stepped spectra with element markers, a crosshair and an energy wi
     Shift + drag     select an energy window (map it, integrate it, normalize to it)
     Ctrl/middle drag pan
     click            identify the peak under the cursor (Elements panel)
+    Ctrl + click     add a background point there (mode "through my points")
     double-click     show everything
     right-click      the view's menu
 Log scale and legend are remembered for every spectrum plot (settings keys spectrum/log_y, spectrum/legend), so a
@@ -16,12 +17,18 @@ Peak areas (set_areas): each marked element's fitted line family (core.fitnet.de
 e.g. Ba Lα, Lβ1, Lβ2, Lγ1) shaded as a band of its fitted counts on top of the display continuum and of the
 overlapping families; the counts of the Net intensities table and of the Composition tab. Display only, toggled by
 add_areas_toggle (settings key spectrum/peak_areas); fits run in the background (submit_decompositions).
+Background (add_background_menu): the display continuum under the bands, one of core.background.MODES (settings key
+spectrum/background, remembered for every plot), drawn as a dashed curve (spectrum/show_background); EDAX's stored
+background points and the user's own points (energies, kept per dataset in background_points/<sha1 of the key>) are
+drawn as markers on each spectrum.
 """
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 
 os.environ.setdefault("PYQTGRAPH_QT_LIB", "PySide6")
 
@@ -94,6 +101,21 @@ class Area:
 AREA_ALPHA = 80  # fill opacity of a peak area (0-255): display only
 
 
+@dataclass
+class BackgroundCurve:
+    """The display continuum of one curve: y per channel (curve units), and its points (energy keV, level)."""
+    key: str
+    x_edges: np.ndarray
+    y: np.ndarray
+    color: str
+    text: str = ""  # for the cursor readout
+    user_points: list = field(default_factory=list)
+    edax_points: list = field(default_factory=list)
+
+
+POINT_PICK_KEV = 0.08  # a right-click this close to one of the user's points offers to remove it: display only
+
+
 def areas_on_setting() -> bool:
     from .widgets import settings
     return str(settings().value("spectrum/peak_areas", "true")).lower() == "true"
@@ -123,7 +145,9 @@ class _SpectrumBox(pg.ViewBox):
         x = self.mapSceneToView(ev.scenePos()).x()
         if ev.button() == Qt.MouseButton.LeftButton:
             ev.accept()
-            if ev.double():
+            if ev.modifiers() & Qt.KeyboardModifier.ControlModifier:
+                self._owner.add_background_point(float(x))
+            elif ev.double():
                 self._owner.view_all()
             else:
                 self._owner.clicked.emit(float(x))
@@ -189,6 +213,7 @@ class SpectrumPlot(QWidget):
     window_selected = Signal(float, float)
     window_changed = Signal(float, float)  # the kept window was dragged
     context_requested = Signal(object, float)  # global QPoint, energy keV
+    background_changed = Signal()  # mode or points changed: the views refit their areas
 
     def __init__(self, parent=None, x_label: str = "Energy (keV)"):
         super().__init__(parent)
@@ -230,6 +255,16 @@ class SpectrumPlot(QWidget):
         self._areas: list[Area] = []
         self._area_items: list = []
         self.areas_on = areas_on_setting()
+        from ..core.background import DEFAULT_MODE, MODES
+        from .widgets import settings
+        mode = str(settings().value("spectrum/background", DEFAULT_MODE))
+        self.background_mode = mode if mode in MODES else DEFAULT_MODE
+        self.show_background = _flag_setting("spectrum/show_background", True)
+        self.show_edax_points = _flag_setting("spectrum/edax_points", False)
+        self.points_kev: list[float] = []
+        self._points_key: str | None = None
+        self._backgrounds: list[BackgroundCurve] = []
+        self._bg_items: list = []
         self.restyle()
         # the last display choices of any spectrum plot (not the axis ranges)
         if _flag_setting("spectrum/log_y", False):
@@ -257,6 +292,7 @@ class SpectrumPlot(QWidget):
         self._x_max = x_max if x_max is not None else (max(float(c.x_edges[-1]) for c in curves) if curves else 1.0)
         self.empty_text.setText("")
         self._areas = []
+        self._backgrounds = []
         self._draw_areas()
         self._update_headroom()
         if old_range is not None:
@@ -410,6 +446,7 @@ class SpectrumPlot(QWidget):
             self.plot.removeItem(it)
         self._items, self._curves, self._given = {}, [], []
         self._areas = []
+        self._backgrounds = []
         self._draw_areas()
         self.legend.clear()
         self.box.setRange(xRange=(0, 1), yRange=(0, 1), padding=0)
@@ -431,10 +468,114 @@ class SpectrumPlot(QWidget):
     def areas(self) -> list[Area]:
         return list(self._areas)
 
+    # ------------------------------------------------------------------ background
+    def background_state(self) -> tuple[str, tuple[float, ...]]:
+        """(mode, the user's points in keV) of this plot, as core.fitnet.decompose takes them."""
+        return self.background_mode, tuple(self.points_kev)
+
+    def set_background_mode(self, mode: str, remember: bool = True):
+        from ..core.background import MODES
+        from .widgets import settings
+        if mode not in MODES or mode == self.background_mode:
+            return
+        self.background_mode = mode
+        if remember:
+            settings().setValue("spectrum/background", mode)
+        self.background_changed.emit()
+
+    def set_background_visible(self, on: bool):
+        self.show_background = bool(on)
+        _save_flag("spectrum/show_background", self.show_background)
+        self._draw_areas()
+
+    def set_edax_points_visible(self, on: bool):
+        self.show_edax_points = bool(on)
+        _save_flag("spectrum/edax_points", self.show_edax_points)
+        self._draw_areas()
+
+    def set_points_key(self, key: str | None):
+        """The dataset whose background points this plot edits (points are kept per dataset, as energies)."""
+        from .widgets import settings
+        self._points_key = None if key is None else "background_points/" + hashlib.sha1(key.encode("utf-8")).hexdigest()
+        pts: list[float] = []
+        if self._points_key is not None:
+            try:
+                pts = [float(v) for v in json.loads(str(settings().value(self._points_key, "[]")))]
+            except (TypeError, ValueError):
+                pts = []
+        self.points_kev = sorted(pts)
+
+    def _save_points(self):
+        from .widgets import settings
+        if self._points_key is not None:
+            if self.points_kev:
+                settings().setValue(self._points_key, json.dumps([round(p, 4) for p in self.points_kev]))
+            else:
+                settings().remove(self._points_key)
+        self.background_changed.emit()
+
+    def add_background_point(self, energy_kev: float):
+        """Add a point (and draw the continuum through the user's points)."""
+        if not np.isfinite(energy_kev) or energy_kev <= 0:
+            return
+        self.points_kev = sorted(self.points_kev + [round(float(energy_kev), 4)])
+        if self.background_mode != "manual":
+            self.set_background_mode("manual")  # emits; the save below emits again (a newer fit replaces the older)
+        self._save_points()
+
+    def point_near(self, energy_kev: float, tol_kev: float = POINT_PICK_KEV) -> float | None:
+        if not self.points_kev or not np.isfinite(energy_kev):
+            return None
+        p = min(self.points_kev, key=lambda v: abs(v - energy_kev))
+        return p if abs(p - energy_kev) <= tol_kev else None
+
+    def remove_background_point(self, energy_kev: float):
+        if energy_kev in self.points_kev:
+            self.points_kev = [p for p in self.points_kev if p != energy_kev]
+            self._save_points()
+
+    def clear_background_points(self):
+        if self.points_kev:
+            self.points_kev = []
+            self._save_points()
+
+    def set_backgrounds(self, curves: list[BackgroundCurve]):
+        self._backgrounds = list(curves)
+        self._draw_areas()
+
+    def backgrounds(self) -> list[BackgroundCurve]:
+        return list(self._backgrounds)
+
+    def _draw_backgrounds(self, shown: set):
+        t = theme.tokens()
+        for b in self._backgrounds:
+            if b.key not in shown or len(b.y) == 0:
+                continue
+            if self.show_background:
+                x = np.asarray(b.x_edges, dtype=np.float64)
+                y = self._display_y(np.where(np.asarray(b.y) > 0, b.y, np.nan))
+                line = pg.PlotDataItem(x, y, stepMode="center", pen=pen(b.color, 1.0, "dash", 230), connect="finite")
+                line.setZValue(-3)
+                self.box.addItem(line, ignoreBounds=True)
+                self._bg_items.append(line)
+            for pts, symbol, on in ((b.user_points, "o", True),
+                                    (b.edax_points, "d", self.show_edax_points or self.background_mode == "edax")):
+                pts = [(e, lv) for e, lv in pts if lv > 0] if self.log_y else list(pts)
+                if not on or not pts:
+                    continue
+                xs = [e for e, _ in pts]
+                ys = list(self._display_y(np.array([lv for _, lv in pts])))
+                sc = pg.ScatterPlotItem(xs, ys, symbol=symbol, size=9, pen=pen(t.ink, 1.2), brush=QBrush(QColor(b.color)))
+                sc.setZValue(30)
+                self.box.addItem(sc, ignoreBounds=True)
+                self._bg_items.append(sc)
+
     def _draw_areas(self):
-        for it in self._area_items:
+        for it in self._area_items + self._bg_items:
             self.box.removeItem(it)
         self._area_items = []
+        self._bg_items = []
+        self._draw_backgrounds({c.key for c in self._curves if c.visible})
         if not self.areas_on:
             return
         shown = {c.key for c in self._curves if c.visible}
@@ -474,12 +615,19 @@ class SpectrumPlot(QWidget):
                 self._area_items.append(it)
 
     def areas_at(self, energy_kev: float) -> list[str]:
-        """Readout texts of the shown peak areas containing an energy."""
-        if not self.areas_on or not np.isfinite(energy_kev):
+        """Readout texts of the shown peak areas containing an energy; where there is none, the texts of the drawn
+        continua (mode, Duane-Hunt limit, problems)."""
+        if not np.isfinite(energy_kev):
             return []
         shown = {c.key for c in self._curves if c.visible}
-        return [a.text for a in self._areas
-                if a.key in shown and len(a.x_edges) and a.x_edges[0] <= energy_kev <= a.x_edges[-1]]
+        out = [a.text for a in self._areas
+               if self.areas_on and a.key in shown and len(a.x_edges) and a.x_edges[0] <= energy_kev <= a.x_edges[-1]]
+        return out or (self.background_texts() if self.show_background else [])
+
+    def background_texts(self) -> list[str]:
+        """Readout texts of the drawn continua (mode, Duane-Hunt limit, problems)."""
+        shown = {c.key for c in self._curves if c.visible}
+        return [b.text for b in self._backgrounds if b.key in shown and b.text]
 
     def view_all(self):
         self.box.setXRange(0.0, self._x_max, padding=0.0)
@@ -703,13 +851,43 @@ def peak_area_items(key: str, dec, elements, scale: float = 1.0, offset: float =
     return out
 
 
-def submit_decompositions(ws, key: str, spectra: dict, zs, done):
+def background_text(dec) -> str:
+    """One line on the continuum of a decomposition: its mode, the Duane-Hunt limit, its problems."""
+    from ..core.background import MODES
+    cont = getattr(dec, "continuum", None)
+    if cont is None or (cont.mode == "snip" and not cont.problems):
+        return ""  # the default says nothing worth a readout line
+    parts = [f"background: {MODES.get(cont.mode, cont.mode)}"]
+    e0, beam = cont.params.get("E0_kev"), cont.params.get("beam_kv")
+    if e0 is not None and beam:
+        parts.append(f"Duane-Hunt limit {e0:.2f} keV (beam {beam:g} kV)")
+    if cont.problems:
+        parts.append("! " + "; ".join(cont.problems))
+    return ", ".join(parts)
+
+
+def background_item(key: str, dec, spec, color: str, scale: float = 1.0, offset: float = 0.0) -> BackgroundCurve | None:
+    """The continuum of a decomposition (core.fitnet.decompose) drawn on a curve shown as counts * scale + offset,
+    with the user's points it went through and EDAX's stored points of that spectrum."""
+    from ..core.background import edax_points_kev, levels_at
+    if dec is None:
+        return None
+    cont = getattr(dec, "continuum", None)
+    user = [(e, lv * scale + offset) for src, e, lv, _ in (cont.anchors if cont is not None else []) if src == "user"]
+    edax = [(e, lv * scale + offset) for e, lv, _ in levels_at(spec, edax_points_kev(spec))]
+    return BackgroundCurve(key, edges_of(dec.fit.energy_kev), np.asarray(dec.background) * scale + offset, color,
+                           background_text(dec), user, edax)
+
+
+def submit_decompositions(ws, key: str, spectra: dict, zs, done, background: tuple = ("snip", ())):
     """Fit every spectrum of {name: Spectrum} for the elements zs on a worker thread (core.fitnet.decompose, cached),
-    then call done({name: Decomposition | error text}) on the GUI thread. A newer request with the same key wins."""
+    then call done({name: Decomposition | error text}) on the GUI thread. A newer request with the same key wins.
+    background: (mode, points keV), as SpectrumPlot.background_state() gives it."""
     from ..core.fitnet import decompose
     from ..core.maptools import Cancelled
     zs = list(zs)
     items = dict(spectra)
+    mode, points = background
     if not zs or not items:
         ws.jobs.cancel(f"fit:{key}")
         done({})
@@ -721,7 +899,7 @@ def submit_decompositions(ws, key: str, spectra: dict, zs, done):
             if cancelled():
                 raise Cancelled()
             try:
-                out[k] = decompose(sp, zs)
+                out[k] = decompose(sp, zs, background=mode, points_kev=points)
             except Exception as exc:  # noqa: BLE001  one spectrum that cannot be fitted is shown as such, not a crash
                 out[k] = f"{type(exc).__name__}: {exc}"
             progress((n + 1) / len(items))
@@ -736,6 +914,55 @@ def add_areas_toggle(menu: QMenu, plot: SpectrumPlot):
     a.setChecked(plot.areas_on)
     a.setToolTip("Shade each marked element's fitted lines (all lines of its family) as a band of its fitted counts: "
                  "the counts of the Net intensities table and of the Composition tab")
+
+
+def add_background_menu(menu: QMenu, plot: SpectrumPlot, energy_kev: float = float("nan")) -> QMenu:
+    """Background submenu: the continuum drawn under the peak areas, the curve and point markers, the user's points."""
+    from ..core.background import MODES
+    sub = menu.addMenu("Background")
+    sub.setToolTipsVisible(True)
+    tips = {
+        "snip": "Clipping filter (SNIP): follows the floor between the peaks; falls below the continuum at high "
+                "energy",
+        "physical": "Bremsstrahlung model (Kramers-Lifshin x absorption in the sample x detector window) fitted to "
+                    "the channels free of peaks; gives the Duane-Hunt limit (charging)",
+        "edax": "The physical model passed through the background points EDAX stored with the spectrum",
+        "manual": "The physical model passed through your points: Ctrl + click on the spectrum to add one",
+    }
+    for mode, label in MODES.items():
+        a = sub.addAction(label, lambda m=mode: plot.set_background_mode(m))
+        a.setCheckable(True)
+        a.setChecked(plot.background_mode == mode)
+        a.setToolTip(tips[mode])
+    sub.addSeparator()
+    a = sub.addAction("Show background curve", lambda: plot.set_background_visible(not plot.show_background))
+    a.setCheckable(True)
+    a.setChecked(plot.show_background)
+    a.setToolTip("The continuum as a dashed curve under each spectrum (display only: no net count depends on it)")
+    a = sub.addAction("Show EDAX background points", lambda: plot.set_edax_points_visible(not plot.show_edax_points))
+    a.setCheckable(True)
+    a.setChecked(plot.show_edax_points or plot.background_mode == "edax")
+    a.setEnabled(plot.background_mode != "edax")
+    a.setToolTip("Diamonds at the background points EDAX stored with each spectrum (SPC.BackgroundChannels), "
+                 "at the level of the data there")
+    sub.addSeparator()
+    if np.isfinite(energy_kev) and energy_kev > 0:
+        sub.addAction(f"Add a background point at {energy_kev:.3f} keV",
+                      lambda: plot.add_background_point(energy_kev)).setToolTip(
+            "Ctrl + click does the same. The continuum is then drawn through your points")
+        near = plot.point_near(energy_kev)
+        if near is not None:
+            sub.addAction(f"Remove the point at {near:.3f} keV", lambda: plot.remove_background_point(near))
+    clr = sub.addAction(f"Remove my points ({len(plot.points_kev)})", plot.clear_background_points)
+    clr.setEnabled(bool(plot.points_kev))
+    notes = plot.background_texts()
+    if notes:
+        sub.addSeparator()
+        for t in notes[:4]:
+            info = sub.addAction(t if len(t) <= 90 else t[:89] + "…")
+            info.setEnabled(False)
+            info.setToolTip(t)
+    return sub
 
 
 def add_legend_toggle(menu: QMenu, plot: SpectrumPlot):

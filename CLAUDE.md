@@ -97,11 +97,20 @@ Venv in `.venv` (Python 3.11, editable install `pip install -e ".[test]"`):
   `jobs.py` (plain threads + a GUI-thread queue; no Qt object crosses threads). Map tools in `core/maptools.py`,
   peak identification in `core/identify.py`, map figures in `plot/layers.py`.
 - Peak areas on spectra = the fitted line families (`core/fitnet.decompose` + `drawn_segments`: each family's band
-  from model - profile to model, display continuum by SNIP; fits cached in `fitnet.fit`, run on a worker by
+  from model - profile to model, on the display continuum of `core/background.py`; fits cached in `fitnet.fit`, run on a worker by
   `plotkit.submit_decompositions`); the Net intensities table shows the same fitted nets (`spectra.net_rows`, CSV
   `export/tables.write_fit_csv`). `plotkit.Area`, `set_areas`, `add_areas_toggle`, settings key `spectrum/peak_areas`;
   export option `peak_areas`. `core/spectrum.peak_areas` / `roi_background_channels` (ROI windows) are no longer used
   by the GUI. Tests: `tests/test_peak_areas.py`.
+- Display continuum (`core/background.py`): MODES snip / physical (Kramers-Lifshin x first-order Philibert absorption x
+  C+Al window, E0 and a floor below the beam fitted by Poisson likelihood on peak-free channels, never above the
+  spectrum, SNIP pseudo-observations where lines leave no free channel) / edax (through `SPC.BackgroundChannels`) /
+  manual (through the user's points, Ctrl+click, settings `background_points/<sha1>`). Display only: nets come from the
+  top-hat fit. `fitnet.decompose(..., background, points_kev)`, `Decomposition.continuum`; plot state
+  `SpectrumPlot.background_state()`, menu `plotkit.add_background_menu`, settings `spectrum/background`,
+  `spectrum/show_background`, `spectrum/edax_points`; export option `background_curve`. A fitted Duane-Hunt limit
+  < 0.9 x beam is reported as charging. `Jobs.cancel` drops the job's callbacks; views cancel their fit jobs in
+  `shutdown`. Tests: `tests/test_background.py` (real-file check from `local_paths.json: background_check`).
 - Spectrum plots: wheel over the y axis or Shift + wheel zooms y (`_SpectrumBox.wheelEvent`); log scale and legend are
   remembered for all plots (settings `spectrum/log_y`, `spectrum/legend`). Tests: `tests/test_spectrum_display.py`.
 - Kept map regions (`views/map.KeptRegion`, toolbar Keep regions = settings `map/keep_regions`, or Shift while

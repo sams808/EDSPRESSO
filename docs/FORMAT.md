@@ -121,6 +121,11 @@ Peak identification and quant inside `SPC`:
 - `NumberofZElements`, `ZAtoms`, `ZShells`: quantified elements, sorted by Z. **V**
 - `WeightFraction` (48): weight fractions in `ZAtoms` order; Σ = 1.000000 in all 8 (normalized). **V**. Equal to `SPCXML.WeightFractions` to float32 precision.
 - `BackgroundChannels` (n = `NumberOfBackgroundPoints`): channel of the centre of each EDAX background window = round((`SPCXML.StartEnergy` + `EndEnergy`)/2 / 10 eV). **V** (exact in all 8)
+  - Across three projects (93 spectra): `NumberOfBackgroundPoints` 0 to 5 per spectrum, mostly at 2.3–12 keV;
+    `BackgroundMethod` = 1 and `BackgroundType` = 4 in every one; `BackgroundWidth`, `ManualBackgroundPercantage`
+    (sic) and `TotalBkgdCount` = 0; `BackgroundPercents[:n]` ≈ 0.99999 (0 where n = 0). **V** values. Meaning of the method and type
+    codes **?** (EDAX's background dialog would name them). That EDAX drew its continuum through these points is **H**:
+    the app's "through EDAX's points" curve uses them as anchors (`core/background.py`).
 - `ROI*` arrays, `Label*`, `OxideFactors`, `SCC_*`, `GivenConcentration*`: all zero here.
 
 String fields:

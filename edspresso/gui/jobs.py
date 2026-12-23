@@ -82,7 +82,8 @@ class Jobs(QObject):
         return fn(lambda f: None, lambda: False)
 
     def cancel(self, key: str):
-        job = self._jobs.get(key)
+        """Stop a job: its worker is told to stop, and its callbacks will not run (its view may be gone)."""
+        job = self._jobs.pop(key, None)
         if job is not None:
             job.cancel_event.set()
 

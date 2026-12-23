@@ -43,6 +43,9 @@ class SpectrumPlotOptions:
     elements: list[int] = field(default_factory=list)  # line markers
     show_markers: bool = True
     peak_areas: bool = False  # shade each element's fitted line family (core.fitnet.decompose)
+    background: str = "snip"  # display continuum under the areas (core.background.MODES key)
+    background_points_kev: tuple = ()  # the user's points (mode "manual")
+    background_curve: bool = False  # draw the continuum as a dashed curve
     marker_lines: str = "alpha"  # "alpha": Kα/Lα/Mα only; "main": alpha + beta lines; "all": every tabulated line
     legend_loc: str = "auto"  # "auto": outside right when > 3 series; or a LEGEND_LOCS value / matplotlib loc
     show_legend: bool = True
@@ -102,6 +105,8 @@ def draw_spectra(fig: Figure, spectra: list[Spectrum], opts: SpectrumPlotOptions
             ax.plot(sp.energy_kev, y + off, drawstyle="steps-mid", label=label, **kw)
             if opts.peak_areas and opts.elements:
                 _draw_peak_areas(ax, sp, y, off, opts, record)
+            if opts.background_curve:
+                _draw_background(ax, sp, y, off, opts, record, kw.get("color"))
             drawn.append((np.asarray(sp.energy_kev, dtype=np.float64), np.asarray(y + off, dtype=np.float64)))
             record["series"].append({"label": label, "source": sp.source, "color": kw.get("color"),
                                      "processing": [proc] + ([{"step": "display_offset", "added": off}] if off else [])})
@@ -150,7 +155,7 @@ def _draw_peak_areas(ax, sp: Spectrum, y: np.ndarray, off: float, opts: Spectrum
         return
     k = float(np.sum(y)) / tot
     edges = _channel_edges(np.asarray(sp.energy_kev, dtype=np.float64))
-    dec = decompose(sp, opts.elements)
+    dec = decompose(sp, opts.elements, background=opts.background, points_kev=opts.background_points_kev)
     model = dec.model
     for c, i0, i1 in drawn_segments(dec):
         f = c.family
@@ -168,6 +173,20 @@ def _draw_peak_areas(ax, sp: Spectrum, y: np.ndarray, off: float, opts: Spectrum
         rec.append({"spectrum": sp.label, "family": f.name, "lines": [lab for lab, _, _ in f.lines],
                     "net_counts": f.net, "net_sigma": f.sigma, "drawn": bool(f.net > 0)})
     record.setdefault("peak_area_fits", []).append({"spectrum": sp.label, **dec.record()})
+
+
+def _draw_background(ax, sp: Spectrum, y: np.ndarray, off: float, opts: SpectrumPlotOptions, record: dict, color):
+    """The display continuum (core.background.continuum, the plot's mode) as a dashed curve in the series' units."""
+    from ..core.background import continuum
+    tot = float(sp.counts.sum())
+    if tot <= 0 or not np.isfinite(y).all():
+        return
+    k = float(np.sum(y)) / tot
+    cont = continuum(sp, opts.elements, opts.background, opts.background_points_kev)
+    yb = np.where(cont.counts > 0, cont.counts * k + off, np.nan)
+    ax.plot(sp.energy_kev, yb, drawstyle="steps-mid", color=color if color else "0.4", lw=0.6, ls=(0, (4, 2)),
+            alpha=0.85, zorder=1.7)
+    record.setdefault("backgrounds", []).append({"spectrum": sp.label, **cont.record()})
 
 
 def _legend(ax, opts: SpectrumPlotOptions, n: int) -> str:

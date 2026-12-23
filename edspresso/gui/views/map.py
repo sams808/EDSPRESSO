@@ -132,6 +132,8 @@ class MapView(DocumentView):
         self.spec.clicked.connect(self.peak_clicked.emit)
         self.spec.window_selected.connect(self._band_from_window)
         self.spec.context_requested.connect(self._spec_menu)
+        self.spec.set_points_key(self.m.source)
+        self.spec.background_changed.connect(self._on_background_changed)
         spec_box = QWidget()
         sl = QVBoxLayout(spec_box)
         sl.setContentsMargins(0, 0, 0, 0)
@@ -896,7 +898,7 @@ class MapView(DocumentView):
         beam = self.beam_kev() or float(sp.energy_kev[-1])
         self.spec.set_curves(curves, x_max=min(beam, float(sp.energy_kev[-1])), keep_view=keep_view)
         self.spec.set_markers(element_markers(self.ws.elements, beam, 0.0, beam))
-        self._fit_areas({key: one for key, _, one, _ in shown})
+        self._fit_areas({key: one for key, _, one, _ in shown}, {key: col for key, _, _, col in shown})
         lt = f"live time {sp.live_time_s:.4g} s{' (nominal)' if sp is not whole else ' (nominal, whole map)'}"
         more = f"  ·  {len(self.kept)} kept region{'s' if len(self.kept) != 1 else ''}" if self.kept else ""
         self.sel_label.setText(f"Spectrum: {self.sel_what}  ·  {int(sp.counts.sum()):,} counts  ·  {lt}{more}")
@@ -905,24 +907,37 @@ class MapView(DocumentView):
         self._update_composition()
         self.context_changed.emit()
 
-    def _fit_areas(self, spectra: dict):
-        """Peak areas of the shown spectra: fitted on a worker thread, drawn when the fits are back (if those
-        spectra are still the ones shown)."""
-        from ..plotkit import peak_area_items, submit_decompositions
+    def _fit_areas(self, spectra: dict, colors: dict | None = None):
+        """Peak areas and continua of the shown spectra: fitted on a worker thread, drawn when the fits are back (if
+        those spectra are still the ones shown, with the same background choice)."""
+        from ..plotkit import background_item, peak_area_items, submit_decompositions
         self.spec.set_areas([])
-        token = {k: id(v) for k, v in spectra.items()}
+        self.spec.set_backgrounds([])
+        bg = self.spec.background_state()
+        token = ({k: id(v) for k, v in spectra.items()}, bg)
         self._areas_for = token
+        self._areas_input = (spectra, colors or {})
 
         def done(res):
             if getattr(self, "_areas_for", None) != token:
                 return
-            areas = []
+            areas, bgs = [], []
+            cols = {c.key: c.color for c in self.spec.curves()}
             for key, dec in res.items():
                 if not isinstance(dec, str):
                     areas += peak_area_items(key, dec, self.ws.elements)
+                    b = background_item(key, dec, spectra[key], cols.get(key, (colors or {}).get(key, "")))
+                    if b is not None:
+                        bgs.append(b)
+            self.spec.set_backgrounds(bgs)
             self.spec.set_areas(areas)
 
-        submit_decompositions(self.ws, f"areas:{id(self)}", spectra, self.ws.elements.zs, done)
+        submit_decompositions(self.ws, f"areas:{id(self)}", spectra, self.ws.elements.zs, done, background=bg)
+
+    def _on_background_changed(self):
+        spectra, colors = getattr(self, "_areas_input", ({}, {}))
+        if spectra:
+            self._fit_areas(spectra, colors)
 
     def _spec_hover(self, e: float):
         sp = self.sel_spec
@@ -1192,6 +1207,8 @@ class MapView(DocumentView):
         from ..plotkit import add_areas_toggle, add_legend_toggle
         add_legend_toggle(menu, self.spec)
         add_areas_toggle(menu, self.spec)
+        from ..plotkit import add_background_menu
+        add_background_menu(menu, self.spec, e)
         menu.addAction("Whole-map spectrum", self.whole_map).setEnabled(self.sel_spec is not self.an.spectrum)
         menu.addAction("Spectrum → Compare", self.send_to_compare)
         a = menu.addAction("Log scale", lambda: self.spec.set_log(not self.spec.log_y))
@@ -1247,6 +1264,9 @@ class MapView(DocumentView):
     def shutdown(self):
         self.ws.jobs.cancel(f"layers:{self.key()}")
         self.ws.jobs.cancel(f"sel:{self.key()}")
+        self.ws.jobs.cancel(f"fit:areas:{id(self)}")
+        for r in self.kept:
+            self.ws.jobs.cancel(f"kept:{self.key()}:{r.rid}")
 
     # ================================================================== export
     def _export(self):
@@ -1370,7 +1390,8 @@ class MapView(DocumentView):
             cols.append(self.spec.shown_color(key, default) if key in self.spec.user_colors else default)
         return spectrum_request(self.ws, self.project, [sp for _, _, sp, _ in shown], names, cols,
                                 ["solid"] * len(shown),
-                                log_y=self.spec.log_y,
+                                log_y=self.spec.log_y, background=self.spec.background_state(),
+                                show_background=self.spec.show_background,
                                 x_range=self.spec.x_range(), what=f"Spectrum: {self.an.label}, {self.sel_what}",
                                 stem=f"{self.an.label.replace(' / ', '__')}_spectrum")
 

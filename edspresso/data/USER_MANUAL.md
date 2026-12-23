@@ -94,6 +94,7 @@ right-click > Overlay, to overlay them. **→ Compare** (in map and line-scan vi
 | Shift + drag | set an energy window (integrate it, normalize to it, or map it in a map view) |
 | Ctrl + drag, middle drag | pan |
 | click | identify the peak under the cursor (Elements panel) |
+| Ctrl + click | add a background point there (see Background below) |
 | double-click | the whole spectrum |
 | right-click | the menu: identify, window, stack spectra, legend, export; on a curve, also rename it or change its colour |
 
@@ -116,10 +117,35 @@ fitted lines are shaded in the element's colour. Every line of the element's fam
 Lγ1, Ll; Ca K: Kα and Kβ), and the shaded thickness is the counts the fit gives that element. The fit is filtered
 least squares (Schamber 1977), the same as the Composition tab: overlapping peaks are separated by their shapes, so a
 small peak on the tail of a big one (F Kα next to O Kα, Co L) gets its own counts. Each band sits on the continuum and
-on the overlapping peaks, so it hugs the peak you see. The continuum is a SNIP estimate (Ryan et al. 1988, drawn only:
-the fit does not use it). An element with a negative or zero fitted net is not shaded; its number is in the Net
-intensities tab. Hover a band to read its net counts. The figure export has the same option, and its JSON record
-lists every family, its lines and its net counts.
+on the overlapping peaks, so it hugs the peak you see. The continuum under it is the one chosen in **Background**
+(below); it is drawn only: the fit does not use it, so no net count changes with it. An element with a negative or zero
+fitted net is not shaded; its number is in the Net intensities tab. Hover a band to read its net counts. The figure
+export has the same option, and its JSON record lists every family, its lines and its net counts.
+
+**Background** (right-click > Background, remembered for every plot) chooses the continuum drawn under the spectra and
+the peak areas, as a dashed curve in each spectrum's colour:
+
+| Choice | What is drawn |
+|---|---|
+| SNIP (automatic) | a clipping filter (Ryan et al. 1988) that follows the floor between the peaks; quick, but it falls below the continuum at high energy |
+| Physical continuum (automatic) | the bremsstrahlung of the sample: Kramers' law with Lifshin's correction, times the absorption in the sample (its composition from EDAX's result stored with the spectrum) and the detector window, fitted to the channels free of peaks. It never rises above the spectrum. It gives the **Duane-Hunt limit**, the energy at which the continuum ends |
+| Physical, through EDAX's points | the same curve passed through the background points EDAX stored with the spectrum (diamonds) |
+| Physical, through my points | the same curve passed through your points (dots): **Ctrl + click** on the spectrum adds one, right-click > Background removes one or all. Points are energies, kept per dataset, and each spectrum's level at a point is the mean of its counts within ±½ FWHM |
+
+Put your own points where the spectrum shows only continuum: a point on a peak or on its tail cannot be met without the
+curve rising above the spectrum, and the hover line says so. Below about 2 keV, a glass spectrum with many marked
+elements has almost no channel free of peaks, so the automatic curve follows the SNIP level there; points between the
+peaks (for example around 0.9 and 1.3 keV) pin it down.
+
+The **Duane-Hunt limit** should equal the beam energy (within a few %). Well below it (more than 10 %), the sample
+charges: the electrons land slower, which also changes the peak ratios and therefore the composition. The hover line
+of the spectrum and the note under the spectra view say so ("! check: … the sample probably charges"). A charging
+spectrum often shows a flat plateau of a few counts per channel from the cut-off up to the beam energy (electrons
+landing at full energy elsewhere); the curve includes it.
+
+Right-click > Background > **Show background curve** and **Show EDAX background points** turn the curve and the
+diamonds on or off. The figure export has a **Background curve** option; the JSON record gives the method, the fitted
+parameters (Duane-Hunt limit included), the points and any problem.
 
 Right-click > **Stack spectra** offsets each spectrum by 10, 25 or 50 % of the highest value (display only; the offset
 is written in the legend and in the export record).
@@ -333,6 +359,7 @@ remembers its settings for each kind of figure.
 | Line width | 0.2–3 pt |
 | Legend | auto, upper right, upper left, outside right, below, none |
 | Log axis from | (log axis only) automatic, 10⁻² to 10⁻⁵ of the highest value, or all data |
+| Background curve | the continuum chosen on screen (right-click > Background) as a dashed curve under each spectrum; on at the start when a background other than SNIP is chosen and shown on screen |
 
 Labels sit on a white backing, so a line passing behind a label never crosses its text. Labels never overlap one
 another: the drawn text is checked after placement and any overlap is reported in the record. For a crowded spectrum,
@@ -423,7 +450,7 @@ On macOS, Ctrl is ⌘.
 | Where | Mouse |
 |---|---|
 | images and maps | wheel = zoom (when the grid scrolls: wheel = scroll, Ctrl + wheel = zoom), drag = pan (Pick tool), Shift + box/lasso/click = keep that region, right-click > Annotate = text or marker, double-click = everything |
-| spectra | drag = zoom, wheel = zoom energy, wheel over the y axis or Shift + wheel = zoom y, Shift + drag = energy window, Ctrl + drag = pan, click = identify, double-click = everything |
+| spectra | drag = zoom, wheel = zoom energy, wheel over the y axis or Shift + wheel = zoom y, Shift + drag = energy window, Ctrl + drag = pan, click = identify, Ctrl + click = background point, double-click = everything |
 | profiles | click = the spectrum of that point, wheel = zoom along the line |
 | everywhere | right-click = the menu of what is under the mouse |
 
