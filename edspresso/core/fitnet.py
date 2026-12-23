@@ -103,6 +103,7 @@ class FitResult:
     fitted: np.ndarray = field(repr=False)  # bool mask of the channels fitted
     method: str = METHOD
     refined: dict = field(default_factory=dict)  # per-spectrum energy offset, gain and FWHM^2 addition
+    problems: list = field(default_factory=list)  # fit problems in words (refinement not converged, at a limit, singular)
 
     def net_of(self, z: int) -> FamilyNet | None:
         return next((f for f in self.families if f.z == z), None)
@@ -110,7 +111,7 @@ class FitResult:
     def record(self) -> dict:
         return {"method": self.method, "chi2_reduced": self.chi2_reduced,
                 "kernel_channels_centre_side": list(self.kernel_channels), "fit_range_kev": list(self.fit_range_kev),
-                "refined": dict(self.refined),
+                "refined": dict(self.refined), "problems": list(self.problems),
                 "families": {f.name: {"net_counts": f.net, "sigma": f.sigma} for f in self.families},
                 "line_energies": xlines.SOURCE}
 
@@ -150,13 +151,14 @@ def _solve(cols, yf, wts, fitted):
     a = np.stack(cols, axis=1)[fitted]
     ata = a.T @ (a * wts[:, None])
     atb = a.T @ (yf[fitted] * wts)
+    singular = False
     try:
         cov = np.linalg.inv(ata)
     except np.linalg.LinAlgError:
-        cov = np.linalg.pinv(ata)
+        cov, singular = np.linalg.pinv(ata), True
     coef = cov @ atb
     r = yf[fitted] - a @ coef
-    return coef, cov, float(np.sum(r ** 2 * wts))
+    return coef, cov, float(np.sum(r ** 2 * wts)), singular
 
 
 def fit(spec: Spectrum, families: list[tuple[int, str]], emin_kev: float = EMIN_KEV,
@@ -191,6 +193,7 @@ def fit(spec: Spectrum, families: list[tuple[int, str]], emin_kev: float = EMIN_
         return [np.convolve(reference(spec, ls, (p[0], p[1]), p[2]), h, mode="same") for ls in used]
 
     params = (0.0, 0.0, 0.0)
+    problems: list[str] = []
     if used and refine:
         from scipy.optimize import minimize
         # only channels near a fitted line change with the refinement: fit those (faster, same optimum)
@@ -213,16 +216,25 @@ def fit(spec: Spectrum, families: list[tuple[int, str]], emin_kev: float = EMIN_
                        options={"xatol": 0.3, "fatol": 1e-4 * cost(np.zeros(3)), "maxiter": 150,
                                 "initial_simplex": np.array([[0, 0, 0], [5, 0, 0], [0, 4, 0], [0, 0, 5.0]])})
         params = tuple(float(v) for v in clip(res.x))
+        if not res.success:
+            problems.append(f"energy/width refinement did not converge in {res.nit} iterations")
+        names = ("energy offset", "gain", "peak width")
+        hit = [nm for nm, v, (lo, hi) in zip(names, res.x * scale, _REFINE_BOUNDS) if v <= lo or v >= hi]
+        if hit:
+            problems.append(f"refined {', '.join(hit)} at the search limit: peak positions or shapes poorly described (often overlapping L or M lines); net counts of overlapping elements uncertain")
     out: list[FamilyNet] = []
     model = np.zeros(n)
     chi2r = float("nan")
     if used:
         cols = columns(params)
-        coef, cov, chi2 = _solve(cols, yf, wts, fitted)
+        coef, cov, chi2, singular = _solve(cols, yf, wts, fitted)
         model = np.stack(cols, axis=1) @ coef
         dof = max(1, int(fitted.sum()) - len(coef) - (3 if refine else 0))
         chi2r = chi2 / dof
         sig = np.sqrt(np.clip(np.diag(cov), 0, None) * max(1.0, chi2r))
+        if singular:  # two references the data cannot tell apart: their split, and every sigma, are undetermined
+            sig = np.full(len(coef), np.nan)
+            problems.append("references not separable (singular fit): net counts undetermined")
         it = iter(range(len(coef)))
         for z, fam, ls in fams:
             if ls:
@@ -235,4 +247,5 @@ def fit(spec: Spectrum, families: list[tuple[int, str]], emin_kev: float = EMIN_
     r = FitResult(spec.label, out, chi2r, (int(np.sum(h > 0)), int(np.sum(h < 0)) // 2),
                   (float(emin_kev), float(emax_kev)), spec.energy_kev, yf, var, model, fitted)
     r.refined = {"offset_ev": 1000 * params[0], "gain_rel": params[1], "fwhm2_add_ev2": params[2]}
+    r.problems = problems
     return r

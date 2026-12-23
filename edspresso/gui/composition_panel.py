@@ -61,6 +61,13 @@ def _pct(v: float | None, digits: int = 2) -> str:
     return "" if v is None or not np.isfinite(v) else f"{100 * v:.{digits}f}"
 
 
+def _pm(v: float | None, rel: float | None) -> str:
+    """The ± cell: empty when there is no value, "?" when its uncertainty is unknown (one calibration analysis)."""
+    if v is None or not np.isfinite(v) or rel is None:
+        return ""
+    return _pct(v * rel) if np.isfinite(rel) else "?"
+
+
 class CompositionPanel(QWidget):
     def __init__(self, ws, key: str):
         super().__init__()
@@ -155,6 +162,9 @@ class CompositionPanel(QWidget):
                 if proj is None:
                     out.append((lab, None, "this spectrum's file is not open: no calibration"))
                     continue
+                if not (sp.hv_kv and sp.hv_kv > 0):
+                    out.append((lab, None, "beam energy not recorded: no calibration at a known kV"))
+                    continue
                 cal = calibration_for(proj, sp.hv_kv)
                 out.append((lab, C.compose(sp, zs, cal), ""))
                 progress((i + 1) / len(items))
@@ -217,7 +227,7 @@ class CompositionPanel(QWidget):
                         val, pm = "n.d.", ""
                     else:
                         v = e.wt_frac if basis == "wt" else (r.at_frac if r is not None else None)
-                        val, pm = _pct(v), _pct(None if v is None or e.rel_unc is None else v * e.rel_unc)
+                        val, pm = _pct(v), _pm(v, e.rel_unc)
                 else:
                     if e.z == 8:
                         continue  # O comes from the stoichiometry of the oxides
@@ -228,7 +238,7 @@ class CompositionPanel(QWidget):
                     elif r is not None:
                         name = r.oxide
                         v = r.oxide_wt_frac if basis == "oxwt" else r.oxide_mol_frac
-                        val, pm = _pct(v), _pct(None if v is None or e.rel_unc is None else v * e.rel_unc)
+                        val, pm = _pct(v), _pm(v, e.rel_unc)
                     else:
                         from ..core.quant import load_valences, oxide_formula
                         vv = load_valences()[0].get(e.symbol)
@@ -306,10 +316,18 @@ class CompositionPanel(QWidget):
             loo = cal.get("sensitivities", {})
             errs = ", ".join(f"{k.split()[0]} {100 * v['leave_one_out_median_rel_err']:.0f} %"
                              for k, v in loo.items() if np.isfinite(v["leave_one_out_median_rel_err"]))
-            left = len(cal.get("analyses_left_out", []))
+            why: dict = {}
+            for reason in cal.get("left_out_reasons", []):
+                short = ("their element list misses a peak" if reason.startswith("EDAX list") else
+                         "peak fit problem" if reason.startswith("peak fit") else
+                         "fit failed" if reason.startswith("fit failed") else
+                         "no element line shared with the others" if reason.startswith("shares no") else
+                         "fewer than two usable elements" if reason.startswith("fewer") else reason or "other")
+                why[short] = why.get(short, 0) + 1
+            left = "; ".join(f"{k}: {v}" for k, v in why.items())
             parts.append(f"<i>Calibrated on {n} EDAX quantification(s) at {kv:g} kV in this file"
-                         f"{f' ({left} left out: their element list misses a peak)' if left else ''}. "
-                         f"{'Median error against EDAX, each analysis predicted from the others: ' + errs + '. ' if errs else ''}"
+                         f"{f' (left out: {left})' if left else ''}. "
+                         f"{'Median error against EDAX, each analysis predicted from the others (elements ≥ 0.5 wt % and ≥ 10 σ; minor elements have no such estimate): ' + errs + '. ' if errs else ''}"
                          f"No ZAF of its own: a region far from the calibrated compositions may be off by more."
                          f"{' C left out (coating).' if self.leave_c.isChecked() and Z_C in self.zs else ''}"
                          f"{' Oxides: O by stoichiometry from the valence table.' if self.basis.currentData() in ('oxwt', 'oxmol') else ''}</i>")

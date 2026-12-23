@@ -15,9 +15,12 @@ EDAX's results:
 
 What this is not: a matrix (ZAF) correction of its own. The sensitivities carry EDAX's ZAF for the matrices it
 quantified; a region whose composition differs strongly from them (a crystal in a glass) inherits that error. The
-leave-one-out error tells how large it was across the analyses of the file. Analyses whose EDAX list misses a strong
-peak, or lists an element without a peak (`unexplained_peaks`, `absent_elements`), are left out of the calibration:
-their weight fractions are not trustworthy.
+leave-one-out error tells how large it was across the analyses of the file; it is measured on the calibration
+elements (>= MIN_CAL_WT and >= MIN_CAL_SIGNIFICANCE), so minor elements have no accuracy estimate of their own.
+Left out of the calibration: analyses whose EDAX list misses a strong peak (`unexplained_peaks`: their weight fractions
+are not trustworthy), whose peak fit reports a problem, with no recorded beam energy, or sharing no element line with
+the main group (the scale between unlinked groups is undetermined). A listed element without a peak
+(`absent_elements`) drops only that element from the analysis's calibration points.
 """
 
 from __future__ import annotations
@@ -217,6 +220,7 @@ class Calibration:
     def record(self) -> dict:
         return {"beam_kv": self.kv, "method": self.method, "analyses_used": self.used,
                 "analyses_left_out": [f"{a}: {r}" for a, r in self.left_out],
+                "left_out_reasons": [r for _, r in self.left_out],
                 "sensitivities": {s.name: {"a": s.a, "log_sd": s.log_sd, "n": s.n,
                                            "leave_one_out_median_rel_err": s.loo_rel_err}
                                   for s in self.sens.values()}}
@@ -263,13 +267,42 @@ def _solve(points: list[_CalPoint]) -> tuple[dict, dict, dict]:
     return out_a, out_sd, out_n
 
 
+def _linked(points: list[_CalPoint]) -> tuple[list[_CalPoint], list[_CalPoint]]:
+    """The largest group of analyses connected through shared element lines, and the rest: the relative scale of two
+    groups with no line in common is not determined by the data."""
+    parent = list(range(len(points)))
+
+    def root(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    first: dict = {}
+    for c, p in enumerate(points):
+        for k in p.nets:
+            if k in first:
+                parent[root(c)] = root(first[k])
+            else:
+                first[k] = c
+    groups: dict = {}
+    for c in range(len(points)):
+        groups.setdefault(root(c), []).append(c)
+    if not groups:
+        return [], []
+    main = max(groups.values(), key=len)
+    keep = set(main)
+    return [points[c] for c in main], [p for c, p in enumerate(points) if c not in keep]
+
+
 def calibrate(analyses, kv: float) -> Calibration:
     """Sensitivities from every EDAX quantification at this beam energy (analyses: iterable of Analysis)."""
     points: list[_CalPoint] = []
     left: list[tuple[str, str]] = []
     for an in analyses:
         sp, q = an.spectrum, an.quant
-        if sp is None or q is None or not q.z.size or abs((sp.hv_kv or 0) - kv) > KV_TOLERANCE:
+        if sp is None or q is None or not q.z.size or not (sp.hv_kv and sp.hv_kv > 0) \
+                or abs(sp.hv_kv - kv) > KV_TOLERANCE:
             continue
         label = an.label
         try:
@@ -280,18 +313,28 @@ def calibrate(analyses, kv: float) -> Calibration:
         if up:
             left.append((label, "EDAX list misses a peak: " + "; ".join(p.text() for p in up)))
             continue
+        if fit.problems:
+            left.append((label, "peak fit: " + "; ".join(fit.problems)))
+            continue
         bad = {(f.z, f.family) for f in absent}
+        # EDAX's weight fraction of each fitted (element, shell): paired by key, never by position (list_check fits
+        # only the K/L/M entries of the list)
+        wt_of = {(int(z), sh): float(w) for z, sh, w in zip(q.z, q.shell, q.wt_frac)}
         nets, wts = {}, {}
-        for f, wt in zip(fit.families, q.wt_frac):
+        for f in fit.families:
             k = (f.z, f.family)
-            if k in bad or not np.isfinite(f.net) or f.net <= 0 or wt < MIN_CAL_WT \
-                    or f.significance < MIN_CAL_SIGNIFICANCE:
+            wt = wt_of.get(k)
+            if wt is None or k in bad or not np.isfinite(f.net) or f.net <= 0 or wt < MIN_CAL_WT \
+                    or not (np.isfinite(f.sigma) and f.sigma > 0) or f.significance < MIN_CAL_SIGNIFICANCE:
                 continue
-            nets[k], wts[k] = f.net, float(wt)
+            nets[k], wts[k] = f.net, wt
         if len(nets) >= 2:
             points.append(_CalPoint(label, nets, wts))
         else:
             left.append((label, "fewer than two usable elements"))
+    points, unlinked = _linked(points)
+    left += [(p.label, "shares no element line with the other calibration analyses (scale undetermined)")
+             for p in unlinked]
     a, sd, n = _solve(points)
     # leave one out: predict each analysis from the others, compare with EDAX (renormalized over shared elements)
     errs: dict = {}
@@ -376,9 +419,12 @@ def compose(spec: Spectrum, zs, cal: Calibration) -> Composition:
     total = float(np.sum(spec.counts))
     for f in fit.families:
         s = cal.sens.get((f.z, f.family))
-        detected = bool(np.isfinite(f.net) and np.isfinite(f.sigma) and f.net >= DETECT_SIGMA * f.sigma)
+        detected = bool(np.isfinite(f.net) and np.isfinite(f.sigma) and f.sigma > 0
+                        and f.net >= DETECT_SIGMA * f.sigma)
         if not np.isfinite(f.net):
             note = f"{f.family} lines outside the fitted range"
+        elif not (np.isfinite(f.sigma) and f.sigma > 0):
+            note = "net counts undetermined (peak fit problem)"
         elif s is None:
             note = (f"no EDAX quantification with {symbol(f.z)} {f.family} at {cal.kv:g} kV in this file to "
                     f"calibrate on")
@@ -393,8 +439,8 @@ def compose(spec: Spectrum, zs, cal: Calibration) -> Composition:
         raw = np.array([r.net / r.sens.a for r in use])
         wt = raw / raw.sum()
         for r, w in zip(use, wt):
-            r_cal = r.sens.log_sd if np.isfinite(r.sens.log_sd) else 0.0
-            r.wt_frac, r.rel_unc = float(w), float(np.hypot(r.sigma / r.net, r_cal))
+            # one calibration analysis: its spread is unknown, so is the uncertainty (nan, shown as unknown)
+            r.wt_frac, r.rel_unc = float(w), float(np.hypot(r.sigma / r.net, r.sens.log_sd))
         for r in results.values():
             if r.sens is not None and not r.detected and np.isfinite(r.net):
                 r.wt_frac = 0.0
@@ -414,6 +460,17 @@ def compose(spec: Spectrum, zs, cal: Calibration) -> Composition:
     if nd:
         flags.append(Flag("info", where, f"not detected (peak below {DETECT_SIGMA:g} sigma): {', '.join(nd)}; "
                                          f"counted as 0"))
+    neg = [f for f in fit.families if np.isfinite(f.net) and np.isfinite(f.sigma) and f.sigma > 0
+           and f.net < -DETECT_SIGMA * f.sigma]
+    for f in neg:
+        flags.append(Flag("warning", where, f"{symbol(f.z)} {f.family}: negative net counts ({f.net:.0f} ± "
+                                            f"{f.sigma:.0f}): the fit does not describe the spectrum there (an "
+                                            f"overlap or an unlisted element?); counted as 0"))
+    for p in fit.problems:
+        flags.append(Flag("warning", where, f"peak fit: {p}"))
+    unc = [r.symbol for r in results.values() if r.wt_frac and r.rel_unc is not None and not np.isfinite(r.rel_unc)]
+    if unc:
+        flags.append(Flag("info", where, f"± unknown for {', '.join(unc)}: calibrated on a single EDAX analysis"))
     up = unexplained_peaks(spec, zs, fit)
     for p in up:
         flags.append(Flag("warning", where, f"{p.text()}"))

@@ -127,7 +127,8 @@ def composition_rows(results) -> list[dict]:
                 "spectrum": label, "element": e.symbol, "Z": e.z, "line_family": e.family or "",
                 "net_counts": e.net, "net_sigma": e.sigma, "detected": e.detected,
                 "wt_pct": "" if e.wt_frac is None else 100 * e.wt_frac,
-                "wt_pct_sigma": "" if e.wt_frac is None or e.rel_unc is None else 100 * e.wt_frac * e.rel_unc,
+                "wt_pct_sigma": "" if e.wt_frac is None or e.rel_unc is None else (
+                    100 * e.wt_frac * e.rel_unc if e.rel_unc == e.rel_unc else "unknown"),
                 "at_pct": "" if r is None else 100 * r.at_frac,
                 "oxide": "" if r is None or r.oxide is None else r.oxide,
                 "oxide_wt_pct": "" if r is None or r.oxide_wt_frac is None else 100 * r.oxide_wt_frac,

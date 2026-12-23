@@ -126,6 +126,50 @@ def test_calibration_on_edax_results_then_composition_of_a_new_spectrum(template
     assert [lab for lab, _ in cal2.left_out] == ["bad"]
 
 
+def test_calibration_pairs_by_element_links_groups_and_reports_unknown_spread(template):
+    a_true = {NA: 1.0e6, SI: 1.6e6, CA: 1.3e6, 15: 0.9e6, 19: 1.1e6, 22: 1.2e6}
+    rng = np.random.default_rng(7)
+    cal_set = []
+    for i in range(5):
+        w = rng.dirichlet([3, 5, 2])
+        an = _fake_analysis(template, dict(zip((NA, SI, CA), w)), a_true, rng.uniform(0.5, 2.0), f"cal{i}")
+        # an EDAX list entry with a shell code that is not K/L/M, first in the list: the weights must stay paired
+        q = an.quant
+        an.quant = dataclasses.replace(q, z=np.concatenate([[26], q.z]), shell=["?"] + list(q.shell),
+                                       wt_frac=np.concatenate([[0.1], 0.9 * q.wt_frac]),
+                                       net_cps=np.ones(len(q.z) + 1), net_rel_err=np.zeros(len(q.z) + 1),
+                                       wt_rel_unc=np.zeros(len(q.z) + 1))
+        cal_set.append(an)
+    # P appears in one analysis only: calibrated, spread unknown
+    cal_set.append(_fake_analysis(template, {NA: 0.2, SI: 0.4, CA: 0.2, 15: 0.2}, a_true, 1.0, "withP"))
+    # two analyses sharing no element with the others: their scale is undetermined
+    cal_set += [_fake_analysis(template, {19: 0.5, 22: 0.5}, a_true, 1.0, "KTi1"),
+                _fake_analysis(template, {19: 0.3, 22: 0.7}, a_true, 1.3, "KTi2")]
+    cal = C.calibrate(cal_set, template.hv_kv)
+    assert abs((cal.of(SI).a / cal.of(NA).a) / 1.6 - 1) < 0.03  # misaligned weights would break this ratio
+    assert abs((cal.of(CA).a / cal.of(NA).a) / 1.3 - 1) < 0.03
+    left = dict(cal.left_out)
+    assert set(left) == {"KTi1", "KTi2"} and all("shares no element" in r for r in left.values())
+    assert cal.of(19) is None and cal.of(15).n == 1
+    comp = C.compose(make_spectrum(template, {NA: 2e5, SI: 6e5, CA: 2e5, 15: 1e5}, label="new"), [NA, SI, 15, CA], cal)
+    p = next(e for e in comp.elements if e.z == 15)
+    assert p.wt_frac > 0 and not np.isfinite(p.rel_unc)
+    assert any("± unknown for P" in f.message for f in comp.flags)
+
+
+def test_a_strongly_negative_net_is_flagged(template):
+    sp = make_spectrum(template, {NA: 3e5, SI: 6e5}, label="dip")
+    e = sp.energy_kev
+    dip = np.abs(e - xrl.LineEnergy(MG, xrl.KA_LINE)) < 0.05  # a hole in the background where Mg Kα would be
+    counts = sp.counts.copy()
+    counts[dip] = (counts[dip] * 0.5).astype(np.int64)
+    sp = dataclasses.replace(sp, counts=counts)
+    cal = C.calibrate([_fake_analysis(template, {NA: 0.4, SI: 0.6}, {NA: 1e6, SI: 1.6e6}, 1.0, f"c{i}")
+                       for i in range(2)], template.hv_kv)
+    comp = C.compose(sp, [NA, MG, SI], cal)
+    assert any("Mg K: negative net counts" in f.message and f.level == "warning" for f in comp.flags)
+
+
 def test_oxide_mol_percent_against_hand_stoichiometry():
     na, si, o = xrl.AtomicWeight(11), xrl.AtomicWeight(14), xrl.AtomicWeight(8)
     # 1 Na2O : 2 SiO2 -> 33.3 / 66.7 mol %
