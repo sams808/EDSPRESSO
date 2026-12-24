@@ -116,6 +116,12 @@ Venv in `.venv` (Python 3.11, editable install `pip install -e ".[test]"`):
   `shutdown`. Tests: `tests/test_background.py` (real-file check from `local_paths.json: background_check`).
 - Spectrum plots: wheel over the y axis or Shift + wheel zooms y (`_SpectrumBox.wheelEvent`); log scale and legend are
   remembered for all plots (settings `spectrum/log_y`, `spectrum/legend`). Tests: `tests/test_spectrum_display.py`.
+- Every curve given to a pyqtgraph curve item goes through `plotkit.finite_span` (first to last finite sample). A
+  curve with connect="finite" that starts on NaN becomes a path whose first sub-path is a lone MoveTo, and Qt's
+  stroker for cosmetic pens <= 1 px (`QCosmeticStroker::drawPath`) then reads the point before the buffer: a
+  segmentation fault on macOS (dashed continuum curve, about one self-test in five of the 0.2.0 Intel build; Windows
+  and Linux heaps hide it). Pen width, antialiasing and the garbage collector were ruled out. Tests:
+  `tests/test_curve_paths.py` (the condition is read from the painted QPainterPath).
 - Kept map regions (`views/map.KeptRegion`, Keep regions box above the selection's spectrum (`keep_box`; not in the
   toolbar: the map toolbar must fit 1200 px on macOS in its three modes) = settings `map/keep_regions`, or Shift while
   selecting; Regions tab; `TileCanvas.set_regions`). Tests: `tests/test_map_regions.py`.

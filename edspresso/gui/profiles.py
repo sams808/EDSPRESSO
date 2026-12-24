@@ -17,7 +17,7 @@ from PySide6.QtGui import QColor
 from PySide6.QtWidgets import QFrame, QScrollArea, QVBoxLayout, QWidget
 
 from . import theme
-from .plotkit import pen, style_plot
+from .plotkit import finite_span, pen, style_plot
 
 ROW_PX = 70  # height of one stacked profile; with many profiles the stack scrolls
 LABEL_PX = 64  # width of the profile names column
@@ -175,8 +175,8 @@ class ProfilePanel(QWidget):
         for i, p in enumerate(lines):
             pi = self.plots[i if self.stacked else 0]
             if p.sigma is not None:
-                lo = pg.PlotDataItem(self.d, p.y - p.sigma, pen=pen(p.color, 0.5, "dot"))
-                hi = pg.PlotDataItem(self.d, p.y + p.sigma, pen=pen(p.color, 0.5, "dot"))
+                lo = pg.PlotDataItem(*finite_span(self.d, p.y - p.sigma), pen=pen(p.color, 0.5, "dot"))
+                hi = pg.PlotDataItem(*finite_span(self.d, p.y + p.sigma), pen=pen(p.color, 0.5, "dot"))
                 c = QColor(p.color)
                 c.setAlpha(50)
                 pi.addItem(pg.FillBetweenItem(lo, hi, brush=c))
@@ -184,7 +184,7 @@ class ProfilePanel(QWidget):
             sym = SYMBOLS[k]
             line_pen = pen(p.color, 1.4, "dash" if i >= len(SYMBOLS) else "solid")
             every = max(1, self.d.size // 30)  # symbols on ~30 points; the line carries every point
-            pi.plot(self.d, p.y, pen=line_pen, connect="finite")
+            pi.plot(*finite_span(self.d, p.y), pen=line_pen, connect="finite")
             j = np.arange(i % every, self.d.size, every)
             sym_kw = dict(symbol=sym, symbolSize=5 if sym in "o+x" else 6, symbolBrush=QColor(p.color),
                           symbolPen=pen(p.color, 1.0))

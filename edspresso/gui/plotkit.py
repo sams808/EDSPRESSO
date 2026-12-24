@@ -62,6 +62,26 @@ def pen(color: str, width: float = 1.0, style: str = "solid", alpha: int = 255) 
     return p
 
 
+def finite_span(x, y, step: bool = False) -> tuple[np.ndarray, np.ndarray]:
+    """A curve from its first to its last finite sample: what a curve item is given (display only; samples that are
+    not finite are not drawn, and gaps inside the span stay gaps).
+
+    A curve with connect="finite" that starts on a sample that is not finite becomes a QPainterPath whose first
+    sub-path is a MoveTo alone (pyqtgraph `arrayToQPath`, stream route). Qt's stroker for cosmetic pens of 1 px or
+    less then reads the point before the first one, outside its buffer (`QCosmeticStroker::drawPath`, closed
+    sub-path branch, `p[-4]`; qtbase 5.0 to 6.11): a segmentation fault on macOS, where that buffer starts a memory
+    page once the curve has 8192 points (the dashed continuum curve, Intel build of 0.2.0).
+    `step`: `x` holds the bin edges, one more than `y`."""
+    x = np.asarray(x, dtype=np.float64)
+    y = np.asarray(y, dtype=np.float64)
+    ok = np.isfinite(y) & ((np.isfinite(x[:-1]) & np.isfinite(x[1:])) if step else np.isfinite(x))
+    idx = np.flatnonzero(ok)
+    if idx.size == 0:
+        return x[:1 if step else 0], y[:0]
+    lo, hi = int(idx[0]), int(idx[-1]) + 1
+    return x[lo:hi + 1 if step else hi], y[lo:hi]
+
+
 def style_plot(plot: pg.PlotItem, background_widget=None):
     """Theme one PlotItem: axes, ticks and labels in the window's colours."""
     t = theme.tokens()
@@ -283,8 +303,8 @@ class SpectrumPlot(QWidget):
                   for c in curves]
         self._curves = list(curves)
         for c in curves:
-            y = self._display_y(c.y)
-            it = pg.PlotDataItem(c.x_edges, y, stepMode="center", pen=pen(c.color, c.width, c.dash), name=c.label,
+            x, y = finite_span(c.x_edges, self._display_y(c.y), step=True)
+            it = pg.PlotDataItem(x, y, stepMode="center", pen=pen(c.color, c.width, c.dash), name=c.label,
                                  connect="finite")
             it.setVisible(c.visible)
             self.plot.addItem(it)
@@ -410,7 +430,7 @@ class SpectrumPlot(QWidget):
                 y = np.where(top > 0, np.log10(np.where(top > 0, top, 1.0)) + 0.35, np.nan)  # 2.2x above, in decades
         else:
             y = top * 1.3
-        self._headroom.setData(centres, y, connect="finite")
+        self._headroom.setData(*finite_span(centres, y), connect="finite")
 
     def _display_y(self, y: np.ndarray) -> np.ndarray:
         y = np.asarray(y, dtype=np.float64)
@@ -425,7 +445,7 @@ class SpectrumPlot(QWidget):
             _save_flag("spectrum/log_y", self.log_y)
         self.plot.getAxis("left").setLogMode(self.log_y)
         for c in self._curves:
-            self._items[c.key].setData(c.x_edges, self._display_y(c.y))
+            self._items[c.key].setData(*finite_span(c.x_edges, self._display_y(c.y), step=True))
         self._update_headroom()
         self.box.enableAutoRange(axis="y", enable=True)
         self._layout_markers()
@@ -552,8 +572,7 @@ class SpectrumPlot(QWidget):
             if b.key not in shown or len(b.y) == 0:
                 continue
             if self.show_background:
-                x = np.asarray(b.x_edges, dtype=np.float64)
-                y = self._display_y(np.where(np.asarray(b.y) > 0, b.y, np.nan))
+                x, y = finite_span(b.x_edges, self._display_y(np.where(np.asarray(b.y) > 0, b.y, np.nan)), step=True)
                 line = pg.PlotDataItem(x, y, stepMode="center", pen=pen(b.color, 1.0, "dash", 230), connect="finite")
                 line.setZValue(-3)
                 self.box.addItem(line, ignoreBounds=True)
