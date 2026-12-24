@@ -164,6 +164,18 @@ Venv in `.venv` (Python 3.11, editable install `pip install -e ".[test]"`):
   + `gui/composition_panel.py` (tab in map and spectra views; calibration cached per project and kV). Tests:
   `tests/test_composition.py` (synthetic spectra written independently of fitnet; real-file check from
   `local_paths.json: composition_check`).
+- Analysed depth: `core/depth.py` (per line, mass depth in ug/cm2 holding `FRACTION` = 90 % of the emitted X-rays,
+  closed-form integral of the XPP phi(rho z) of `core/matrix.py` with absorption along the take-off direction;
+  Kanaya-Okayama electron range with the EPQ mixture rule; `sample_matrix` adds O by stoichiometry when O is not
+  quantified). `compose` attaches it (`Composition.depth`, record key `analysed_depth`). Composition tab: basis
+  "Analysed depth" and the Density field (micrometres only with a density; per panel, not stored; signals
+  `inputs_changed`, `density_changed`); export columns in `export/tables.composition_rows`. Map layer (key
+  "depth", kind "depth", Display > Analysed depth): `maptools.depth_map_blocks` (one composition per block of
+  pixels, `block_edge_px`: about `DEPTH_BLOCKS` blocks and at least `DEPTH_MIN_COUNTS` counts each) or
+  `depth_map_regions` (kept regions; `KeptRegion.mask`), with the tab's own routine
+  (`composition_panel.compose_spectrum`, `CompositionPanel.composer`), job `depth:<view>`, recomputed when its
+  signature (elements, method, entries, blocks or regions) changes. NaN = no value. Flat homogeneous bulk assumed.
+  Tests: `tests/test_depth.py`.
 - `edspresso/batch.py`: operations shared by CLI and GUI (spectra/quant/ROI exports, series ROIs)
 - `edspresso/data/`: package defaults (`edspresso.mplstyle`, `oxide_valences.json`); user overrides of the same
   name in the config folder (`%APPDATA%\edspresso`, `~/Library/Application Support/edspresso` on macOS,

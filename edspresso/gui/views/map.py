@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QHBoxLayout, QHeade
 
 from ..profiles import ProfileLine, ProfilePanel
 
+from ...core import depth as xdepth
 from ...core import lines as xlines
 from ...core import maptools
 from ...core.mapline import map_region_spectrum
@@ -43,6 +44,11 @@ CMAPS = [("element", "Element colour", "Black to the element's colour (the colou
          ("inferno", "Inferno", "Perceptually uniform, dark to bright"),
          ("cividis", "Cividis", "Perceptually uniform, readable with colour-vision deficiency"),
          ("gray", "Grey", "Black to white")]
+DEPTH_BY = [("blocks", "By blocks of pixels", "The map cut into about 300 blocks of pixels, one composition and one "
+                                               "depth per block (about a minute; blocks hold at least 1 000 counts)"),
+            ("fine", "By blocks, finer", "About 1 200 blocks: four times the detail, four times the time"),
+            ("regions", "By kept region", "One depth per kept region (Keep regions, or Shift while selecting), from "
+                                          "the region's summed spectrum; no value outside the regions")]
 TOOLS = [("pick", "Pick", "Click a pixel for its spectrum; drag to pan"),
          ("box", "Box", "Drag a rectangle: the summed spectrum of its pixels"),
          ("lasso", "Lasso", "Draw around a region: the summed spectrum of the pixels inside"),
@@ -60,6 +66,7 @@ class KeptRegion:
     spec: object = None  # summed Spectrum, None while summing
     what: str = ""
     name: str = ""  # the user's name
+    mask: object = None  # pixels of a "mask" region (the others are found again from geom)
 
     @property
     def label(self) -> str:
@@ -99,6 +106,14 @@ class MapView(DocumentView):
         self._cache: dict[str, np.ndarray] = {}
         self.layers: list[Layer] = []
         self._progress = 0.0
+        self.depth_of: str | None = None  # the depth layer: a line ("Si K"), "range" (electron range), None = off
+        self.depth_by = "blocks"  # one of DEPTH_BY
+        self._depth: maptools.DepthMap | None = None
+        self._depth_sig = None  # what the depth map (or the one being computed) is computed from
+        self._depth_progress = 0.0
+        self._depth_error = ""
+        self._depth_job = None  # the background job computing the depth map
+        self._sel_mask = None  # pixels of the temporary selection when it is a mask
         self.sel_spec = analysis.spectrum
         self.sel_what = "whole map (stored sum spectrum)"
         self.profile: tuple | None = None  # (x0, y0, x1, y1) um
@@ -168,6 +183,9 @@ class MapView(DocumentView):
         self.profile_panel.context_requested.connect(self._profile_menu)
         from ..composition_panel import CompositionPanel
         self.composition = CompositionPanel(workspace, f"map:{analysis.h5path}")
+        self.composition.inputs_changed.connect(self._depth_refresh)
+        self.composition.density_changed.connect(self._depth_show)
+        workspace.cancel_button.clicked.connect(self._depth_show)  # Cancel stops the depth map too: say so on its tile
         self.regions_table = QTableWidget(0, 4)
         self.regions_table.setHorizontalHeaderLabels(["Region", "Pixels", "Counts", "What"])
         self.regions_table.verticalHeader().setVisible(False)
@@ -276,6 +294,31 @@ class MapView(DocumentView):
         a.setChecked(self.overlay)
         a.setEnabled(self.m.electron_image is not None)
         a.setToolTip("Single view: the map added over the electron image (display only)")
+        menu.addSeparator()
+        sub = menu.addMenu("Analysed depth")
+        sub.setToolTipsVisible(True)
+        sub.setToolTip("A map of the depth the X-rays come from, computed from the composition found at each place "
+                       "(method and entries of the Composition tab; micrometres with its Density)")
+        g3 = QActionGroup(sub)
+        choices = [(None, "Off", "No depth map")]
+        choices += [(n, n, f"Depth from the surface holding {100 * xdepth.FRACTION:.0f} % of the {n} X-rays that "
+                           f"leave the sample toward the detector") for n in self.depth_lines()]
+        choices.append(("range", "Electron range", "How deep the beam electrons go (Kanaya-Okayama range): the "
+                                                   "outer limit of everything the spectrum can hold"))
+        for key, text, tip in choices:
+            a = sub.addAction(text, self._depth_setter("depth_of", key))
+            a.setCheckable(True)
+            a.setChecked(self.depth_of == key)
+            a.setToolTip(tip)
+            g3.addAction(a)
+        sub.addSeparator()
+        g4 = QActionGroup(sub)
+        for key, text, tip in DEPTH_BY:
+            a = sub.addAction(text, self._depth_setter("depth_by", key))
+            a.setCheckable(True)
+            a.setChecked(self.depth_by == key)
+            a.setToolTip(tip)
+            g4.addAction(a)
 
     def _setter(self, name, value):
         def slot(*_):
@@ -289,6 +332,136 @@ class MapView(DocumentView):
     def _reset_levels(self):
         self.user_levels.clear()
         self.redraw()
+
+    # ================================================================== analysed depth
+    def _depth_setter(self, name, value):
+        def slot(*_):
+            setattr(self, name, value)
+            self.user_levels.pop("depth", None)
+            if name == "depth_of" and value and self.mode == "single":
+                self.single_key = "depth"
+            if self._depth_stopped():  # stopped with Cancel: asking again computes it
+                self._depth_sig = None
+            self.rebuild()
+            self.touched.emit()
+        return slot
+
+    def depth_lines(self) -> list[str]:
+        """Lines a depth can be shown for: those of the computed depth map, else of the marked elements."""
+        if self._depth is not None and self._depth.emitted_ug_cm2:
+            return list(self._depth.emitted_ug_cm2)
+        from ...core import fitnet
+        beam = self.beam_kev()
+        fams = [(z, fitnet.default_family(z, beam)) for z in self.composition.used_zs()] if beam else []
+        return [f"{symbol(z)} {fam}" for z, fam in fams if fam]
+
+    def region_mask(self, k: KeptRegion) -> np.ndarray:
+        """Pixels of a kept region."""
+        if k.kind == "poly":
+            return self.lasso_mask(np.asarray(k.geom))
+        if k.kind == "box":
+            x0, y0, x1, y1 = k.geom
+            mask = np.zeros((self.m.n_lines, self.m.n_points), dtype=bool)
+            mask[int(round(y0 / self.py)):int(round(y1 / self.py)), int(round(x0 / self.px)):int(round(x1 / self.px))] = True
+            return mask
+        return k.mask if k.mask is not None else np.zeros((self.m.n_lines, self.m.n_points), dtype=bool)
+
+    def _depth_stopped(self) -> bool:
+        """The depth map was being computed and the work was stopped (Cancel in the status bar)."""
+        return self._depth is None and self._depth_job is not None and self._depth_job.cancelled()
+
+    def _depth_start(self) -> bool:
+        """Start the depth map when it is shown and what it is computed from changed; True when it started."""
+        job = f"depth:{self.key()}"
+        if not self.depth_of:
+            if self._depth is None and self._depth_sig is not None:  # being computed for nothing
+                self.ws.jobs.cancel(job)
+                self._depth_sig = None
+            return False
+        compose, sig = self.composition.composer(self.project)
+        an, m = self.an, self.m
+        if self.depth_by == "regions":
+            kept = [k for k in self.kept if k.spec is not None]
+            sig = (sig, "regions", tuple((k.rid, id(k.spec)) for k in kept))
+
+            def work(progress, cancelled):
+                regions = [(k.label, self.region_mask(k), k.spec) for k in kept]
+                return maptools.depth_map_regions(an, compose, regions, progress, cancelled)
+            title = f"Analysed depth of {len(kept)} region(s)"
+        else:
+            edge = maptools.block_edge_px(m, float(np.sum(an.spectrum.counts)), maptools.DEPTH_BLOCKS[self.depth_by])
+            sig = (sig, "blocks", edge)
+
+            def work(progress, cancelled):
+                return maptools.depth_map_blocks(an, compose, edge, progress, cancelled)
+            title = f"Analysed depth map ({-(-m.n_lines // edge) * -(-m.n_points // edge)} blocks)"
+        if sig == self._depth_sig:
+            return False
+        self.ws.jobs.cancel(job)
+        self._depth, self._depth_sig, self._depth_progress, self._depth_error = None, sig, 0.0, ""
+
+        def done(dm, sig=sig):
+            if sig != self._depth_sig:
+                return
+            self._depth = dm
+            self._depth_show()
+
+        def error(text, sig=sig):
+            if sig != self._depth_sig:
+                return
+            self._depth_error = f"no depth map: {text}"
+            self._depth_show()
+            self.message.emit(f"Could not compute the depth map: {text}")
+
+        self._depth_job = self.ws.jobs.submit(job, title, work, done, error, self._depth_progressed)
+        return True
+
+    def _depth_refresh(self, *_):
+        """Something the depth map is computed from may have changed (method, entries, regions)."""
+        if self._depth_start():
+            self._depth_show()
+
+    def _depth_progressed(self, f: float):
+        self._depth_progress = f
+        if self._depth is None and "depth" in self.canvas.tiles:
+            spec = self.canvas.tiles["depth"].spec
+            spec.pending_text = self._pending_text("depth")
+            self.canvas.update_tile(spec)
+
+    def _pending_text(self, kind: str) -> str:
+        if kind != "depth":
+            return f"computing {100 * self._progress:.0f} %"
+        if self._depth_stopped():
+            return "depth map stopped: choose it again in Display ▾ > Analysed depth"
+        return self._depth_error or f"computing the depth {100 * self._depth_progress:.0f} %"
+
+    def _depth_layer(self) -> Layer:
+        dm, rho = self._depth, self.composition.density_g_cm3
+        if self.depth_of == "range":
+            title, what = "Electron range", f"electron range ({xdepth.KO_SOURCE})"
+        else:
+            title = f"Depth {self.depth_of}"
+            what = (f"depth from the surface holding {100 * xdepth.FRACTION:.0f} % of the {self.depth_of} X-rays that "
+                    f"leave the sample toward the detector ({xdepth.METHOD})")
+        values = None
+        if dm is not None:
+            mass = dm.range_ug_cm2 if self.depth_of == "range" else dm.emitted_ug_cm2.get(self.depth_of)
+            if mass is None:  # a line the composition does not have
+                mass = np.full((self.m.n_lines, self.m.n_points), np.nan)
+            values = xdepth.depth_um(mass, rho) if rho else mass
+        note = what + ("; " + dm.what if dm is not None else "")
+        note += (f"; mass depth divided by the density entered, {rho:g} g/cm³" if rho else
+                 "; mass depth (µg/cm²): enter a Density in the Composition tab for micrometres")
+        return Layer("depth", title, "depth", "µm" if rho else "µg/cm²", note, values=values)
+
+    def _depth_show(self, *_):
+        """Put the depth layer (values, unit) as it is now into the shown layers."""
+        if not self.depth_of or not any(ly.kind == "depth" for ly in self.layers):
+            return
+        self.user_levels.pop("depth", None)
+        self.layers = [self._depth_layer() if ly.kind == "depth" else ly for ly in self.layers]
+        self.redraw(keep_view=True)
+        self._note()
 
     def set_mode(self, mode: str):
         self.mode = mode
@@ -375,6 +548,8 @@ class MapView(DocumentView):
         for ly in out:
             if ly.values is None and ly.key in self._cache:
                 ly.values = self._cache[ly.key]
+        if self.depth_of:
+            out.append(self._depth_layer())
         return out
 
     def stored_zs(self) -> list[int]:
@@ -388,6 +563,7 @@ class MapView(DocumentView):
 
     def rebuild(self):
         """Layers changed (marks, net, bands): rebuild the list, start any cube pass, redraw."""
+        self._depth_start()
         self.layers = self._build_layers()
         keys = [ly.key for ly in self.layers]
         el = [ly.key for ly in self.element_layers()]
@@ -419,7 +595,7 @@ class MapView(DocumentView):
     def _layers_progress(self, f: float):
         self._progress = f
         for ly in self.layers:
-            if ly.values is None and ly.key in self.canvas.tiles:
+            if ly.values is None and ly.kind != "depth" and ly.key in self.canvas.tiles:
                 spec = self.canvas.tiles[ly.key].spec
                 spec.pending_text = f"computing {100 * f:.0f} %"
                 self.canvas.update_tile(spec)
@@ -453,6 +629,8 @@ class MapView(DocumentView):
             return "gray", None
         if ly.kind == "total":
             return self.cmap_name, None
+        if ly.kind == "depth":  # not an element's map: no element colour
+            return ("viridis" if self.cmap_name == "element" else self.cmap_name), None
         return self.cmap_name, self._colour(ly, scheme)
 
     def levels_of(self, ly: Layer) -> tuple[float, float] | None:
@@ -472,7 +650,7 @@ class MapView(DocumentView):
         s = TileSpec(ly.key, title, self.width_um, self.height_um, values=ly.values,
                      cmap=None if ly.kind == "phases" else colormap(name, col), levels=self.levels_of(ly),
                      title_color=col if ly.kind in ("stored", "window", "net", "band") else None, tooltip=ly.note,
-                     pending_text=f"computing {100 * self._progress:.0f} %")
+                     pending_text=self._pending_text(ly.kind))
         if single and self.overlay and self.m.electron_image is not None and ly.kind not in ("electron", "phases"):
             s.underlay = self.m.electron_image
             s.underlay_levels = minmax_levels(self.m.electron_image)
@@ -580,6 +758,8 @@ class MapView(DocumentView):
                         "unallocated" if v == UNALLOCATED_ARGB else "no listed phase")
             return f"phase {name}"
         v = ly.values[r, c]
+        if ly.kind == "depth":
+            return f"{ly.title} {v:.3g} {ly.unit}" if np.isfinite(v) else f"{ly.title}: no value here"
         return f"{ly.title} {v:.4g}" if ly.kind == "net" else f"{ly.title} {v:g}"
 
     def _hover(self, key: str, x: float, y: float):
@@ -677,10 +857,11 @@ class MapView(DocumentView):
 
         kind, geom = (outline[0], outline[1]) if outline is not None else ("mask", None)
         if keep:
-            self._new_region(kind, geom, int(mask.sum()), work, wait)
+            self._new_region(kind, geom, int(mask.sum()), work, wait, mask=mask if kind == "mask" else None)
         else:
             self.canvas.set_selection(outline)
             self._sel_shape = (kind, geom, int(mask.sum()))
+            self._sel_mask = mask if kind == "mask" else None
             self._run_selection(work, wait)
         self.touched.emit()
 
@@ -697,11 +878,11 @@ class MapView(DocumentView):
         self._show_spectrum(keep_view=True)
 
     # ---- kept regions (several selections side by side)
-    def _new_region(self, kind: str, geom, n_px: int, work, wait: bool = False, spec=None) -> KeptRegion:
+    def _new_region(self, kind: str, geom, n_px: int, work, wait: bool = False, spec=None, mask=None) -> KeptRegion:
         used = {k.slot for k in self.kept}
         slot = next(i for i in range(1, len(used) + 2) if i not in used)  # slot 0: the temporary selection
         rid = max((k.rid for k in self.kept), default=0) + 1
-        reg = KeptRegion(rid, kind, geom, slot, n_px)
+        reg = KeptRegion(rid, kind, geom, slot, n_px, mask=mask)
         self.kept.append(reg)
         if self.bottom.currentWidget() is not self.regions_table:
             self.canvas.set_selection(None if self.profile is None else ("line", *self.profile))
@@ -731,7 +912,7 @@ class MapView(DocumentView):
         if sp is None or sp is self.an.spectrum or any(k.spec is sp for k in self.kept) or self._sel_shape is None:
             return
         kind, geom, n_px = self._sel_shape
-        self._new_region(kind, geom, n_px, None, spec=sp)
+        self._new_region(kind, geom, n_px, None, spec=sp, mask=self._sel_mask if kind == "mask" else None)
         self.touched.emit()
 
     def remove_regions(self, regions):
@@ -795,6 +976,8 @@ class MapView(DocumentView):
                     t.setItem(r, c, cell)
         t.blockSignals(False)
         self.bottom.setTabText(self.bottom.indexOf(t), f"Regions ({len(self.kept)})" if self.kept else "Regions")
+        if self.depth_by == "regions":
+            self._depth_refresh()
 
     def _region_edited(self, it: QTableWidgetItem):
         r = it.row()
@@ -854,6 +1037,7 @@ class MapView(DocumentView):
     def _update_composition(self):
         self.composition.set_inputs([(name, sp, self.project) for _, name, sp, _ in self.shown_spectra()],
                                     self.ws.elements.zs)
+        self._depth_refresh()  # the depth map is computed from the tab's elements
 
     def whole_map(self):
         """Back to the stored sum spectrum (the temporary selection goes; kept regions stay)."""
@@ -1235,6 +1419,18 @@ class MapView(DocumentView):
             parts.append(f"{n_comp} map(s) recomputed from the cube")
         if self.net:
             parts.append("element maps background-subtracted (can be negative)")
+        if self.depth_of:
+            dm = self._depth
+            if dm is None:
+                parts.append(self._depth_error or ("depth map stopped" if self._depth_stopped() else
+                                                   "depth map being computed"))
+            else:
+                text = f"depth map: {dm.what}"
+                if dm.failed:
+                    text += f"; {len(dm.failed)} of {dm.n_parts} without a depth ({dm.failed[0]})"
+                if self.depth_by == "regions" and not dm.n_parts:
+                    text = "depth map by kept region: no kept region yet (Keep regions, or Shift while selecting)"
+                parts.append(text)
         if getattr(self, "_skipped", None):
             parts.append("not mapped: " + "; ".join(self._skipped))
         if self._hidden_stored:
@@ -1266,6 +1462,7 @@ class MapView(DocumentView):
 
     def shutdown(self):
         self.ws.jobs.cancel(f"layers:{self.key()}")
+        self.ws.jobs.cancel(f"depth:{self.key()}")
         self.ws.jobs.cancel(f"sel:{self.key()}")
         self.ws.jobs.cancel(f"fit:areas:{id(self)}")
         for r in self.kept:
@@ -1358,6 +1555,12 @@ class MapView(DocumentView):
                 files += write_array_tiff(arr, folder / f"{stem}_{safe_name(ly.title)}.tif", self.px, self.py,
                                           {"source": self.m.source, "quantity": ly.unit, "definition": ly.note,
                                            "origin": "recomputed from the spectrum cube"})
+            if ly.kind == "depth" and ly.values is not None:  # float32: 7 digits; NaN = no value
+                files += write_array_tiff(ly.values.astype(np.float32), folder / f"{stem}_{safe_name(ly.title)}.tif",
+                                          self.px, self.py,
+                                          {"source": self.m.source, "quantity": f"{ly.title} ({ly.unit})",
+                                           "definition": ly.note, "origin": "computed from the composition of "
+                                           "each part of the map (pixels without a value are NaN)"})
         from ...export.spectrum import write_msa, write_spectrum_csv
         for key, name, sp, _ in self.shown_spectra():
             if sp is self.an.spectrum:

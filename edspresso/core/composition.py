@@ -484,6 +484,7 @@ class Composition:
     unexplained: list[UnexplainedPeak]
     flags: list[Flag] = field(default_factory=list)
     record: dict = field(default_factory=dict)
+    depth: object | None = None  # core.depth.Depths in the composition found (None: nothing quantified, no beam energy)
 
 
 def _matrix_corrected(use: list[ElementResult], cal: Calibration, flags: list[Flag], where: str,
@@ -633,5 +634,16 @@ def compose(spec: Spectrum, zs, cal: Calibration, not_measured: list[NotMeasured
     shown = [e for e in not_measured if e.z in results and results[e.z].entered]
     if shown:
         rec["not_measured"] = [{"formula": e.formula, "wt_pct_of_sample": e.wt_pct} for e in shown]
-    return Composition(spec.label, spec.source, total,
-                       [results[z] for z in zs if z in results] + [results[e.z] for e in shown], q, up, flags, rec)
+    out = Composition(spec.label, spec.source, total,
+                      [results[z] for z in zs if z in results] + [results[e.z] for e in shown], q, up, flags, rec)
+    # analysed depth, in the matrix just found (measured and entered elements; O by stoichiometry when not measured)
+    wt_found = {e.z: e.wt_frac for e in out.elements if e.wt_frac}
+    if wt_found:
+        from . import depth as _depth
+        try:
+            out.depth = _depth.analysed(wt_found, [(e.z, e.family) for e in out.elements if e.family],
+                                        float(spec.hv_kv or 0.0), float(spec.takeoff_deg))
+            rec["analysed_depth"] = out.depth.record()
+        except ValueError as exc:
+            rec["analysed_depth"] = {"not_computed": str(exc)}
+    return out

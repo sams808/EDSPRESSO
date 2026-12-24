@@ -114,15 +114,23 @@ def write_quant_xlsx(tables: list[QuantTable], path: Path) -> Path:
     return path
 
 
-def composition_rows(results) -> list[dict]:
-    """Long rows of `core.composition.Composition` results: one row per spectrum and element, every basis."""
+def composition_rows(results, density_g_cm3: float | None = None) -> list[dict]:
+    """Long rows of `core.composition.Composition` results: one row per spectrum and element, every basis, and the
+    analysed depth of the element's line (`core.depth`: mass depths; micrometres when a density is given)."""
+    from ..core.depth import depth_um
     from ..core.quant import quant_table
     out = []
+
+    def um(v):
+        return "" if density_g_cm3 is None or v == "" or v != v else depth_um(v, density_g_cm3)
+
     for label, comp in results:
         qt = {r.z: r for r in quant_table(comp.quant, label).rows} if comp.quant is not None else {}
         for e in comp.elements:
             r = qt.get(e.z)
             s = e.sens
+            d = comp.depth.of(e.z) if comp.depth is not None and not e.entered else None
+            rng = "" if comp.depth is None else comp.depth.range_ug_cm2
             out.append({
                 "spectrum": label, "element": e.symbol, "Z": e.z, "line_family": e.family or "",
                 # a compound typed as not measured has no peak: nothing in the three columns of the fit
@@ -135,6 +143,12 @@ def composition_rows(results) -> list[dict]:
                 "oxide": "" if r is None or r.oxide is None else r.oxide,
                 "oxide_wt_pct": "" if r is None or r.oxide_wt_frac is None else 100 * r.oxide_wt_frac,
                 "oxide_mol_pct": "" if r is None or r.oxide_mol_frac is None else 100 * r.oxide_mol_frac,
+                "depth_emitted_ug_cm2": "" if d is None else d.emitted_ug_cm2,
+                "depth_generated_ug_cm2": "" if d is None else d.generated_ug_cm2,
+                "electron_range_ug_cm2": rng,
+                "density_g_cm3": "" if density_g_cm3 is None else density_g_cm3,
+                "depth_emitted_um": "" if d is None else um(d.emitted_ug_cm2),
+                "electron_range_um": um(rng),
                 "calibration_analyses": "" if s is None else s.n,
                 "calibration_log_sd": "" if s is None else s.log_sd,
                 "leave_one_out_median_rel_err": "" if s is None else s.loo_rel_err,
@@ -143,12 +157,13 @@ def composition_rows(results) -> list[dict]:
     return out
 
 
-def write_composition(results, path: Path) -> list[Path]:
-    """CSV (one row per spectrum and element, all bases) + JSON sidecar (method, calibration, fit, flags)."""
+def write_composition(results, path: Path, density_g_cm3: float | None = None) -> list[Path]:
+    """CSV (one row per spectrum and element, all bases, analysed depths) + JSON sidecar (method, calibration,
+    fit, flags, depth method). density_g_cm3: the density entered by the user, for the depths in micrometres."""
     import json
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    rows = composition_rows(results)
+    rows = composition_rows(results, density_g_cm3)
     with path.open("w", newline="", encoding="utf-8") as fh:
         methods = sorted({str(comp.record["method"]) for _, comp in results if comp.record.get("method")})
         fh.write(f"# {provenance()}\n# composition method: {' | '.join(methods) or 'not recorded'}; "
@@ -157,7 +172,7 @@ def write_composition(results, path: Path) -> list[Path]:
         w.writeheader()
         w.writerows(rows)
     side = path.with_suffix(".json")
-    side.write_text(json.dumps({"provenance": provenance(), "spectra": [
+    side.write_text(json.dumps({"provenance": provenance(), "density_g_cm3_entered": density_g_cm3, "spectra": [
         {"spectrum": label, "source": comp.source, "record": comp.record,
          "flags": [f.to_dict() for f in comp.flags]} for label, comp in results]},
         indent=1, default=lambda o: o.tolist() if hasattr(o, "tolist") else str(o)), encoding="utf-8")

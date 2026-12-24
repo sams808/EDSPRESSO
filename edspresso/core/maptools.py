@@ -213,3 +213,112 @@ def line_profile(values: np.ndarray, p0: tuple[float, float], p1: tuple[float, f
         sums[ok] += values[r[ok], c[ok]]
         count[ok] += 1
     return t * length, sums, count
+
+
+# ------------------------------------------------------------------------------------------------ analysed depth
+# Fewest counts in a block of pixels for a depth: the depth moves little with the composition, and on the
+# developer's glass maps the depths of blocks of about 1 500 counts scatter by under 4 % (light lines) and under
+# 1 % (lines above 1.4 keV). Fewer counts than this in a block: the block is made larger.
+DEPTH_MIN_COUNTS = 1.0e3
+DEPTH_BLOCKS = {"blocks": 300, "fine": 1200}  # blocks in a depth map: one peak fit each (0.1 to 0.2 s)
+
+
+def block_edge_px(m: MapData, total_counts: float, max_blocks: int, min_counts: float = DEPTH_MIN_COUNTS) -> int:
+    """Edge (pixels) of the square blocks a map is cut into: at most about `max_blocks` blocks, and at least
+    `min_counts` counts in a block on average."""
+    n_px = m.n_lines * m.n_points
+    by_time = int(np.ceil(np.sqrt(n_px / max_blocks)))
+    per_px = float(total_counts) / n_px
+    by_counts = int(np.ceil(np.sqrt(min_counts / per_px))) if per_px > 0 else max(m.n_lines, m.n_points)
+    return max(1, min(max(by_time, by_counts), max(m.n_lines, m.n_points)))
+
+
+def block_spectra(m: MapData, edge_px: int, progress: Progress = None, cancelled: Cancel = None) -> np.ndarray:
+    """Summed pixel spectra of every edge x edge block of the map, int64 (rows of blocks, columns of blocks,
+    channels), one pass over the cube. The blocks of the last row and column are smaller when the map is not a
+    multiple of the edge: every pixel is in one block."""
+    if edge_px < 1:
+        raise ValueError(f"block edge {edge_px} px")
+    nby, nbx = -(-m.n_lines // edge_px), -(-m.n_points // edge_px)
+    out = np.zeros((nby, nbx, m.n_channels), dtype=np.int64)
+    col_starts = np.arange(0, m.n_points, edge_px)
+    for a, b in _blocks(m, progress=progress, cancelled=cancelled):
+        by_col = np.add.reduceat(m.read_block(a, b), col_starts, axis=1, dtype=np.int64)  # (rows, nbx, channels)
+        starts = np.array([a] + [r for r in range(a + 1, b) if r % edge_px == 0])  # rows where a block row begins
+        out[starts // edge_px] += np.add.reduceat(by_col, starts - a, axis=0)  # += : a block row can span two reads
+    return out
+
+
+@dataclass
+class DepthMap:
+    """Analysed depth over a map, in mass depth (ug/cm2): one value per block of pixels or per region, written in
+    every pixel of it. NaN where there is no value (no composition, line not seen, pixel outside every region)."""
+
+    what: str  # how it was cut, in words: the record
+    emitted_ug_cm2: dict[str, np.ndarray]  # line name ("Si K") -> (n_lines, n_points)
+    range_ug_cm2: np.ndarray  # electron range
+    n_parts: int
+    failed: list[str] = field(default_factory=list)  # parts without a composition, and why
+
+
+def _paint(dm: DepthMap, where, depth) -> None:
+    dm.range_ug_cm2[where] = depth.range_ug_cm2
+    for ln in depth.lines:
+        if ln.name not in dm.emitted_ug_cm2:
+            dm.emitted_ug_cm2[ln.name] = np.full(dm.range_ug_cm2.shape, np.nan)
+        dm.emitted_ug_cm2[ln.name][where] = ln.emitted_ug_cm2
+
+
+def depth_map_blocks(an: Analysis, composer, edge_px: int, progress: Progress = None,
+                     cancelled: Cancel = None) -> DepthMap:
+    """Depth of every edge x edge block of a map, from the composition of the block's summed spectrum.
+    composer: Spectrum -> (Composition or None, reason), the composition as the Composition tab computes it."""
+    m = an.map_data
+    cube_part = 0.1  # of the progress: the pass over the cube is short next to the fits
+    sums = block_spectra(m, edge_px, (lambda f: progress(cube_part * f)) if progress else None, cancelled)
+    nby, nbx = sums.shape[:2]
+    dm = DepthMap(f"blocks of {edge_px} × {edge_px} px ({nbx} × {nby} blocks), one composition per block from the "
+                  f"summed spectrum of its pixels", {}, np.full((m.n_lines, m.n_points), np.nan), nby * nbx)
+    for i in range(nby):
+        for j in range(nbx):
+            if cancelled is not None and cancelled():
+                raise Cancelled()
+            r0, c0 = i * edge_px, j * edge_px
+            r1, c1 = min(m.n_lines, r0 + edge_px), min(m.n_points, c0 + edge_px)
+            n_px = (r1 - r0) * (c1 - c0)
+            where = f"rows {r0}–{r1 - 1}, cols {c0}–{c1 - 1}"
+            sp = _derived(an, sums[i, j], m.energy_kev, n_px * m.dwell_us * 1e-6 * m.n_frames,
+                          f"{an.label}, {where}", f"{m.source}[{r0}:{r1}, {c0}:{c1}] summed over pixels",
+                          f"sum of SPD pixel spectra, {where} ({n_px} px)")
+            comp, why = composer(sp)
+            if comp is None or getattr(comp, "depth", None) is None:
+                dm.failed.append(f"{where}: {why or 'no depth'}")
+            else:
+                _paint(dm, (slice(r0, r1), slice(c0, c1)), comp.depth)
+            if progress is not None:
+                progress(cube_part + (1 - cube_part) * (i * nbx + j + 1) / (nby * nbx))
+    log.info("depth map %s: %s, %d block(s) without a depth", an.h5path, dm.what, len(dm.failed))
+    return dm
+
+
+def depth_map_regions(an: Analysis, composer, regions, progress: Progress = None,
+                      cancelled: Cancel = None) -> DepthMap:
+    """Depth of each region of a map, from the composition of its summed spectrum. regions: (name, mask, Spectrum)
+    in drawing order: where two regions overlap, the later one is shown."""
+    m = an.map_data
+    dm = DepthMap(f"{len(regions)} kept region(s), one composition per region from its summed spectrum; pixels "
+                  f"outside every region have no value", {}, np.full((m.n_lines, m.n_points), np.nan), len(regions))
+    for i, (name, mask, sp) in enumerate(regions):
+        if cancelled is not None and cancelled():
+            raise Cancelled()
+        comp, why = composer(sp)
+        if comp is None or getattr(comp, "depth", None) is None:
+            dm.failed.append(f"{name}: {why or 'no depth'}")
+        else:
+            for arr in dm.emitted_ug_cm2.values():  # a line this region does not have: no value where it covers
+                arr[mask] = np.nan
+            _paint(dm, mask, comp.depth)
+        if progress is not None:
+            progress((i + 1) / len(regions))
+    log.info("depth map %s: %s, %d region(s) without a depth", an.h5path, dm.what, len(dm.failed))
+    return dm

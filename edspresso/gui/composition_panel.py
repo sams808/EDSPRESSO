@@ -30,7 +30,11 @@ BASES = [("wt", "wt % (elements)", "Weight percent of the elements, normalized t
          ("at", "at % (elements)", "Atomic percent of the elements (from wt % and xraylib atomic weights)"),
          ("oxwt", "Oxide wt %", "Weight percent of oxides: each cation written as one oxide (valence table), O by "
                                 "stoichiometry, normalized to 100 %"),
-         ("oxmol", "Oxide mol %", "Mole percent of oxide formula units (Na2O, SiO2, …), normalized to 100 %")]
+         ("oxmol", "Oxide mol %", "Mole percent of oxide formula units (Na2O, SiO2, …), normalized to 100 %"),
+         ("depth", "Analysed depth", "How deep the signal comes from, in the composition found: per line, the depth "
+                                     "above which 90 % of the X-rays reaching the detector are produced; and the "
+                                     "electron range. Mass depth, and micrometres when a density is entered")]
+DEPTH_ROW = "Electron range"
 METHODS = [("file", "EDAX results in this file",
             "Sensitivities fitted to EDAX's own quantifications stored in the same file (no ZAF of its own)"),
            ("standards", "Standards library",
@@ -73,6 +77,28 @@ def calibration_for(project, kv: float) -> C.Calibration:
     return cal
 
 
+def compose_spectrum(sp, proj, zs, use_standards: bool, not_measured, libs) -> tuple[C.Composition | None, str]:
+    """Composition of one spectrum as the Composition tab computes it, or (None, why not). Thread-safe.
+    libs: the standards libraries (`standards_libraries()`), read with use_standards only."""
+    if use_standards:
+        from ..core import standards as S
+        # the library measured at this beam energy, else the nearest one converted by calculation
+        lib = S.library_at(sp.hv_kv, libs, C.KV_TOLERANCE) if sp.hv_kv and sp.hv_kv > 0 else None
+        if lib is None:
+            have = ", ".join(f"{x.kv:g} kV" for x in libs) or "none"
+            return None, _LIBS["error"] or (f"no standards library at {sp.hv_kv:g} kV (libraries: {have}; "
+                                            f"build one with 'edspresso standards build')")
+        try:
+            return C.compose(sp, zs, S.calibration(lib), not_measured), ""
+        except RuntimeError as exc:  # references or matrix iteration: this spectrum only
+            return None, f"no composition: {exc}"
+    if proj is None:
+        return None, "this spectrum's file is not open: no calibration"
+    if not (sp.hv_kv and sp.hv_kv > 0):
+        return None, "beam energy not recorded: no calibration at a known kV"
+    return C.compose(sp, zs, calibration_for(proj, sp.hv_kv), not_measured), ""
+
+
 def project_of(ws, spectrum):
     """The open file a spectrum comes from (its source starts with the file path), else None."""
     src = str(spectrum.source).split("::", 1)[0]
@@ -108,6 +134,8 @@ NOT_MEASURED_TIP = ("A compound known to be in the sample that the spectrum cann
 
 class CompositionPanel(QWidget):
     filled = Signal()  # the table has new content
+    inputs_changed = Signal()  # the method or the compounds not measured changed: compositions are others
+    density_changed = Signal()  # the density entered changed (micrometres only; nothing is recomputed)
 
     def __init__(self, ws, key: str):
         super().__init__()
@@ -161,6 +189,21 @@ class CompositionPanel(QWidget):
         self.not_measured.editingFinished.connect(self._not_measured_changed)
         self.not_measured.textChanged.connect(self._not_measured_cleared)  # the clear button ends no edit
         row2.addWidget(self.not_measured)
+        row2.addSpacing(12)
+        row2.addWidget(QLabel("Density"))
+        self.density = QLineEdit()
+        self.density.setPlaceholderText("g/cm³")
+        self.density.setClearButtonEnabled(True)
+        self.density.setFixedWidth(self.fontMetrics().horizontalAdvance("2.5555 g/cm³") + 34)
+        self.density.setToolTip("Density of the sample in g/cm³ (not in the file): turns the mass depths of the "
+                                "Analysed depth basis into micrometres. One value for every spectrum of this tab; "
+                                "nothing is recomputed. Not remembered when the app closes.")
+        self.density.editingFinished.connect(self._density_changed)
+        self.density.textChanged.connect(lambda text: self._density_changed() if not text.strip() else None)
+        self._density: float | None = None
+        self._density_text = ""
+        self._density_error = ""
+        row2.addWidget(self.density)
         row2.addStretch()
         self._sync_not_measured()
         row.addStretch()
@@ -237,30 +280,7 @@ class CompositionPanel(QWidget):
             out = _Results(gen)
             libs = standards_libraries() if use_standards else []
             for i, (lab, sp, proj) in enumerate(items):
-                if use_standards:
-                    from ..core import standards as S
-                    # the library measured at this beam energy, else the nearest one converted by calculation
-                    lib = S.library_at(sp.hv_kv, libs, C.KV_TOLERANCE) if sp.hv_kv and sp.hv_kv > 0 else None
-                    if lib is None:
-                        have = ", ".join(f"{x.kv:g} kV" for x in libs) or "none"
-                        out.append((lab, None, _LIBS["error"] or (
-                            f"no standards library at {sp.hv_kv:g} kV (libraries: {have}; "
-                            f"build one with 'edspresso standards build')")))
-                    else:
-                        try:
-                            out.append((lab, C.compose(sp, zs, S.calibration(lib), not_measured), ""))
-                        except RuntimeError as exc:  # references or matrix iteration: this spectrum only
-                            out.append((lab, None, f"no composition: {exc}"))
-                    progress((i + 1) / len(items))
-                    continue
-                if proj is None:
-                    out.append((lab, None, "this spectrum's file is not open: no calibration"))
-                    continue
-                if not (sp.hv_kv and sp.hv_kv > 0):
-                    out.append((lab, None, "beam energy not recorded: no calibration at a known kV"))
-                    continue
-                cal = calibration_for(proj, sp.hv_kv)
-                out.append((lab, C.compose(sp, zs, cal, not_measured), ""))
+                out.append((lab, *compose_spectrum(sp, proj, zs, use_standards, not_measured, libs)))
                 progress((i + 1) / len(items))
             return out
 
@@ -270,6 +290,27 @@ class CompositionPanel(QWidget):
         else:
             self._computing = True
             self.ws.jobs.submit(f"comp:{self.key}", "Composition", work, self._done, self._error)
+
+    def composer(self, project):
+        """(function Spectrum -> (Composition or None, why not), signature): the composition as this tab computes
+        it now, for a spectrum of `project`; the signature changes when the function would give another answer.
+        The function can run on a worker."""
+        zs = self.used_zs()
+        use_standards = self.method.currentData() == "standards"
+        not_measured = list(self._nm)
+        libs = standards_libraries() if use_standards else []
+
+        def compose(sp):
+            if not zs:
+                return None, "no element marked"
+            return compose_spectrum(sp, project, zs, use_standards, not_measured, libs)
+
+        return compose, (tuple(zs), use_standards, self._nm_text, _LIBS["mtime"] if use_standards else None)
+
+    @property
+    def density_g_cm3(self) -> float | None:
+        """The density entered in the tab, None when there is none (or not a density)."""
+        return self._density
 
     def _done(self, results):
         if results.gen != self._gen:
@@ -285,6 +326,7 @@ class CompositionPanel(QWidget):
     def _settle(self):
         """Before a copy or an export: apply an entry still being typed and wait for a running computation, so that
         what leaves the tab is what the tab shows."""
+        self._density_changed()  # a density typed and not confirmed
         typed = self.not_measured.isEnabled() and self.not_measured.text().strip() != self._nm_text
         if typed:
             self._read_not_measured()
@@ -299,6 +341,7 @@ class CompositionPanel(QWidget):
         settings().setValue("composition/method", self.method.currentData())
         self._sync_not_measured()
         self.refresh()
+        self.inputs_changed.emit()
 
     def _sync_not_measured(self):
         on = self.method.currentData() == "standards"
@@ -322,14 +365,34 @@ class CompositionPanel(QWidget):
     def _not_measured_changed(self):
         if self._read_not_measured():
             self.refresh()
+            self.inputs_changed.emit()
 
     def _not_measured_cleared(self, text: str):
         if not text.strip():
             self._not_measured_changed()
 
+    def _density_changed(self):
+        text = self.density.text().strip()
+        if text == self._density_text:
+            return
+        self._density_text, self._density, self._density_error = text, None, ""
+        if text:
+            try:
+                v = float(text.replace(",", "."))
+            except ValueError:
+                v = float("nan")
+            if v > 0 and v < 30:  # osmium, the densest element, is 22.6 g/cm3
+                self._density = v
+            else:
+                self._density_error = f"'{text}' is not a density in g/cm³ (a number above 0)"
+        if self.results:
+            self.render()
+        self.density_changed.emit()
+
     def _leave_c_changed(self, on: bool):
         settings().setValue("composition/leave_out_c", "true" if on else "false")
         self.refresh()
+        self.inputs_changed.emit()
 
     def _empty(self, text: str):
         self.results = []
@@ -345,6 +408,8 @@ class CompositionPanel(QWidget):
         comps = [(lab, c) for lab, c, _ in self.results if c is not None]
         names: list[str] = []
         cells: dict[str, dict[int, tuple[str, str, str]]] = {}
+        if basis == "depth":
+            return self._depth_rows(comps)
         for i, (lab, comp) in enumerate(comps):
             qt = {r.z: r for r in quant_table(comp.quant, lab).rows} if comp.quant is not None else {}
             for e in comp.elements:
@@ -402,23 +467,68 @@ class CompositionPanel(QWidget):
         n = len(comps)
         return names, [[cells[nm].get(i, ("", "", "")) for i in range(n)] for nm in names]
 
+    def _depth_rows(self, comps):
+        """Rows of the Analysed depth basis: per line (mass depth ug/cm2, depth um or '', tooltip), then the electron
+        range. Micrometres only with a density entered."""
+        from ..core.depth import FRACTION, depth_um
+        names: list[str] = []
+        cells: dict[str, dict[int, tuple[str, str, str]]] = {}
+        rho = self._density
+
+        def cell(mass, tip):
+            if not np.isfinite(mass):
+                return "—", "", tip
+            return f"{mass:.0f}", (f"{depth_um(mass, rho):.2f}" if rho else ""), tip
+
+        for i, (lab, comp) in enumerate(comps):
+            d = comp.depth
+            if d is None:  # no composition found for this spectrum (the notes say why): no depth, and shown as such
+                cells.setdefault(DEPTH_ROW, {})[i] = ("—", "", "No composition for this spectrum: no depth")
+                continue
+            for ln in d.lines:
+                tip = (f"{ln.name}: {100 * FRACTION:.0f} % of the X-rays that reach the detector are produced above "
+                       f"{ln.emitted_ug_cm2:.0f} µg/cm²" if np.isfinite(ln.emitted_ug_cm2) else f"{ln.name}: no depth")
+                if np.isfinite(ln.generated_ug_cm2):
+                    tip += f"\n{100 * FRACTION:.0f} % of those generated (before absorption): above {ln.generated_ug_cm2:.0f} µg/cm²"
+                if ln.note:
+                    tip += f"\n{ln.note}"
+                tip += f"\n{d.beam_kv:g} kV, take-off {d.toa_deg:g}°, in the composition found here"
+                if ln.name not in cells:
+                    names.append(ln.name)
+                    cells[ln.name] = {}
+                cells[ln.name][i] = cell(ln.emitted_ug_cm2, tip)
+            cells.setdefault(DEPTH_ROW, {})[i] = cell(
+                d.range_ug_cm2, f"How deep the beam electrons go at {d.beam_kv:g} kV in the composition found here "
+                                f"(Kanaya & Okayama 1972): {d.range_ug_cm2:.0f} µg/cm²")
+        if DEPTH_ROW in cells:
+            names.append(DEPTH_ROW)
+        n = len(comps)
+        for i in range(n):  # a line another spectrum has: said, not left blank
+            for nm in names:
+                cells[nm].setdefault(i, ("—", "", "No depth for this line in this spectrum"))
+        return names, [[cells[nm].get(i, ("", "", "")) for i in range(n)] for nm in names]
+
     def render(self):
         comps = [(lab, c) for lab, c, _ in self.results if c is not None]
         errors = [(lab, err) for lab, c, err in self.results if c is None]
         t = self.table
         t.clear()
         names, cells = self.rows()
-        unit = {"wt": "wt %", "at": "at %", "oxwt": "wt %", "oxmol": "mol %"}[self.basis.currentData()]
-        heads = ["Element" if self.basis.currentData() in ("wt", "at") else "Oxide"]
+        depth = self.basis.currentData() == "depth"
+        unit = {"wt": "wt %", "at": "at %", "oxwt": "wt %", "oxmol": "mol %", "depth": "µg/cm²"}[self.basis.currentData()]
+        heads = ["Line" if depth else "Element" if self.basis.currentData() in ("wt", "at") else "Oxide"]
         for lab, _ in comps:
-            heads += [f"{lab} ({unit})", "± (1σ)"]
+            heads += [f"{lab} ({unit})", "µm" if depth else "± (1σ)"]
         t.setColumnCount(len(heads))
-        t.setRowCount(len(names) + (1 if names else 0))
+        t.setRowCount(len(names) + (1 if names and not depth else 0))
         t.setHorizontalHeaderLabels(heads)
         for c in range(1, len(heads), 2):
             t.horizontalHeaderItem(c).setToolTip(heads[c])
-            t.horizontalHeaderItem(c + 1).setToolTip("1 sigma: counting statistics of the fitted peak and the spread "
-                                                     "of its calibration; normalization correlations ignored")
+            t.horizontalHeaderItem(c + 1).setToolTip(
+                ("Depth in micrometres = mass depth / density: " + (f"{self._density:g} g/cm³ entered" if self._density
+                                                                     else "enter the density of the sample (Density)"))
+                if depth else "1 sigma: counting statistics of the fitted peak and the spread "
+                              "of its calibration; normalization correlations ignored")
         right = Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
         for r, nm in enumerate(names):
             t.setItem(r, 0, QTableWidgetItem(nm))
@@ -429,7 +539,7 @@ class CompositionPanel(QWidget):
                     it.setToolTip(tip)
                 t.setItem(r, 1 + 2 * i, a)
                 t.setItem(r, 2 + 2 * i, b)
-        if names:
+        if names and not depth:
             r = len(names)
             t.setItem(r, 0, QTableWidgetItem("Total"))
             for i in range(len(comps)):
@@ -459,6 +569,23 @@ class CompositionPanel(QWidget):
         if self._nm_error:
             parts.append(f"<span style='color:{theme.tone_color('warning')}'>! Not measured: {self._nm_error}. "
                          f"Nothing entered is used.</span>")
+        if self._density_error:
+            parts.append(f"<span style='color:{theme.tone_color('warning')}'>! Density: {self._density_error}. "
+                         f"No depth in micrometres.</span>")
+        if self.basis.currentData() == "depth":
+            from ..core.depth import FRACTION
+            made = sorted({n for _, c in comps if c.depth is not None for n in c.depth.notes})
+            none = [lab for lab, c in comps if c.depth is None]
+            parts.append(
+                f"<i>Analysed depth: for each line, the depth above which {100 * FRACTION:.0f} % of the X-rays that "
+                f"reach the detector are produced (depth distribution of the XPP model, absorption along the take-off "
+                f"direction), and the electron range (Kanaya &amp; Okayama 1972), both in the composition found in each "
+                f"spectrum. Flat, homogeneous sample assumed: a coating, a layer or a grain thinner than the depth is "
+                f"not described. "
+                + ("".join(f"{m}. " for m in made))
+                + (f"Micrometres for a density of {self._density:g} g/cm³." if self._density else
+                   "Mass depth only: enter the density of the sample for micrometres (µm = µg/cm² / density / 100).")
+                + (f" No depth for {', '.join(none)}: nothing quantified." if none else "") + "</i>")
         cals = {}
         same: dict[tuple[str, str, str], list[str]] = {}  # (level, message, link) -> spectra: one line per message
         for lab, comp in comps:
@@ -538,7 +665,7 @@ class CompositionPanel(QWidget):
         res = [(lab, c) for lab, c, _ in self.results if c is not None]
         if not res:
             return []
-        return write_composition(res, path)
+        return write_composition(res, path, self._density)
 
     def export_dialog(self):
         self._settle()

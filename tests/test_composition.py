@@ -353,7 +353,8 @@ def test_map_composition_tab_shows_every_basis_and_exports(tmp_path, monkeypatch
             panel.basis.setCurrentIndex(i)
             names, cells = panel.rows()
             seen[panel.basis.currentData()] = names
-            assert panel.table.rowCount() == len(names) + 1  # + Total
+            total = 0 if panel.basis.currentData() == "depth" else 1  # depths have no Total row
+            assert panel.table.rowCount() == len(names) + total and names
         assert "O" in seen["wt"] and "O" not in seen["oxwt"]
         assert any(n.endswith("O") or "O2" in n or "O3" in n or "O5" in n for n in seen["oxmol"])
         # a box selection: the tab follows the new spectrum

@@ -187,7 +187,8 @@ composition of every shown spectrum side by side (next section).
 The **Composition** tab (map view, and Compare/spectra tabs) is a table of the composition of the marked elements.
 
 - **Basis ▾**: wt % or at % of the elements, oxide wt % or oxide mol % (each cation written as its oxide with the
-  valences of Tools > Oxide valences…, O by stoichiometry). Changing the basis recomputes nothing.
+  valences of Tools > Oxide valences…, O by stoichiometry), or **Analysed depth** (how deep the X-rays of each
+  line come from, see *Analysed depth* below). Changing the basis recomputes nothing.
 - **Leave out C (coating)**: carbon from the conductive coat is left out of the normalization (on by default).
 - **Not measured**: a compound the detector cannot measure but whose content is known, written as its formula and
   its wt % of the whole sample (boron in a borosilicate glass: `B2O3 17.3`; several entries separated by commas).
@@ -196,6 +197,9 @@ The **Composition** tab (map view, and Compare/spectra tabs) is a table of the c
   rest. Standards library method only (the other method says in its notes that it leaves the entry out). The
   formula holds one element, alone or with oxygen (`B2O3`, `H2O`, `Li`), and that element cannot be marked at the
   same time. The entry belongs to the tab: it is not remembered between sessions.
+- **Density**: the density of the sample in g/cm³ (it is not in the file). It is used by the Analysed depth basis
+  and by the depth map only, to write depths in micrometres; nothing is recomputed. Not remembered between
+  sessions.
 - **Copy** pastes into Excel; **Export…** writes every basis as CSV with a JSON record of the method and the
   calibration.
 
@@ -249,6 +253,50 @@ the exact beam energy. A library measured at the energy of the samples removes t
   below 0.6 keV (C, N, O) are not searched: mark those elements yourself.
 - Notes that hold for several spectra are written once ("All 3 spectra: …").
 
+### Analysed depth
+
+How deep a spectrum looks into the sample depends on the beam energy, on the line and on the material. The
+**Analysed depth** basis of the Composition tab gives it for every spectrum of the tab (whole map, pixel, box,
+lasso, kept regions, compared spectra), each in the composition found for that spectrum:
+
+- one row per line: the depth from the surface above which 90 % of the X-rays of that line that reach the detector
+  are produced. The tooltip of a cell gives the same depth before absorption (X-rays generated). A soft line (O K,
+  Na K) comes from nearer the surface than a hard one: its deeper part is absorbed on the way out;
+- **Electron range**: how deep the beam electrons go, the outer limit of everything the spectrum can hold.
+
+The depths are **mass depths** in µg/cm² (depth × density), which need no density. With a **Density** typed in the
+tab, a second column gives micrometres (µm = µg/cm² / (100 × density in g/cm³)). One density holds for every
+spectrum of the tab.
+
+The X-ray depths come from the depth distribution of the XPP model (Pouchou & Pichoir 1991), the one of the matrix
+correction, with absorption along the take-off direction; the electron range is that of Kanaya & Okayama (1972).
+Oxygen that is not marked is added to the material by stoichiometry (valence table), and compounds entered as Not
+measured are part of it; the note says so.
+
+On a map, **Display ▾ > Analysed depth** adds a layer with the depth of one line, or the electron range, over the
+map (µg/cm², or micrometres with the Density of the Composition tab):
+
+- **By blocks of pixels**: the map is cut into about 300 blocks (about 1 200 with **finer**), each holding at least
+  1 000 counts; each block gets the depth of the composition of its summed spectrum, computed like the Composition
+  tab does (same method, elements and entries). It runs in the background, 0.1 to 0.2 s per block, and can be
+  cancelled from the status bar. Single pixels are not computed one by one: a pixel holds too few counts for a
+  composition (click a pixel to see its own, noisy, depth in the Composition tab).
+- **By kept region**: one depth per kept region, from its summed spectrum; pixels outside every region have no
+  value.
+
+A block or a region where no composition is found has no value (blank); the line under the maps counts them.
+Changing the marked elements, the method or the Not measured entry computes the layer again.
+
+Limits to keep in mind:
+
+- The sample is taken as flat and homogeneous over the depth. A coating, a surface layer, a film or a grain thinner
+  than the depth is not described as a layer.
+- These are model values, not measurements. For K lines in light materials (Al, Si, SiO2) from 5 to 20 kV, the
+  depth holding 99 % of the generated X-rays agrees within 30 % with the empirical X-ray range of Andersen & Hasler
+  (1966); lines excited close to their threshold and heavy materials are less certain.
+- Only the depth is given, not the width of the analysed volume. X-rays produced by fluorescence, which can come
+  from deeper, are not counted.
+
 ## 6. Identifying elements
 
 1. **Click a peak** in any spectrum. The Elements panel lists every line within one detector FWHM of that energy,
@@ -297,6 +345,7 @@ under the view lists any stored maps hidden because their element is not marked.
 | Marked elements without a stored map | recomputed from the spectrum cube: main line ± 1 FWHM |
 | Background-subtracted maps (Display ▾) | recomputed: window minus a background from line-free side windows, per pixel; can be negative |
 | Energy bands | Shift + drag on the map's spectrum: the counts in that band, per pixel |
+| Analysed depth (Display ▾) | computed from the composition of each block of pixels or kept region (section 5, *Analysed depth*) |
 | Total counts, electron image, APEX phases | the file, as stored |
 
 Maps recomputed from the cube are made in the background, all in one pass, with progress in the status bar.
@@ -304,7 +353,8 @@ Maps recomputed from the cube are made in the background, all in one pass, with 
 ### Display ▾
 
 The colour table (element colour, viridis, inferno, cividis, grey), the contrast (0.5–99.5 % or min–max), the reset
-of dragged levels, background subtraction, and in Single mode the map over the electron image.
+of dragged levels, background subtraction, in Single mode the map over the electron image, and the **Analysed
+depth** layer (a line or the electron range; by blocks of pixels or by kept region).
 
 ### Tools
 
@@ -452,7 +502,10 @@ The map profile figure has the same choices, plus which map is drawn beside the 
 - **File > Export project > Metadata…**: a summary CSV and one JSON file per analysis.
 - **Details panel > Quant**: the EDAX quant table (wt %, at %, oxide wt % and oxide mol % with the valences of
   Tools > Oxide valences…) to Excel and CSV.
-- **Composition tab > Export…**: the composition of a region or of several spectra in every basis (CSV + JSON).
+- **Composition tab > Export…**: the composition of a region or of several spectra in every basis (CSV + JSON),
+  with the analysed depth of each line and the electron range as mass depths (µg/cm²), and in micrometres when a
+  Density is entered (the density is written in the file). A depth layer shown on a map is written by Export data
+  of the view as a TIFF of decimal numbers (NaN where there is no value).
 - **Tools > Methods text…**: a methods paragraph written from the file's values only. Values that are not in the file
   are left as bracketed blanks for you to fill in.
 
@@ -513,6 +566,9 @@ The mouse wheel never changes the value of a field in a panel: it scrolls the pa
 ## 14. Questions
 
 **A map or a profile disappeared.** Its element was unmarked. Mark it again (periodic table, or EDAX set).
+
+**How deep does my analysis go?** Composition tab > Basis ▾ > Analysed depth, with the Density of the sample for
+micrometres; on a map, Display ▾ > Analysed depth (section 5, *Analysed depth*).
 
 **The labels of my spectrum are far from their peaks.** Crowded labels are moved sideways and joined to their lines
 by slanted leaders. For fewer labels, choose element symbols, or α lines only, in the export dialog. On screen, labels that do not fit are left out, and the lines stay named in the status bar when hovered.
