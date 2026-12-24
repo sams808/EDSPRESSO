@@ -31,13 +31,15 @@ from .base import DocumentView, ExportOption, FigureRequest
 log = logging.getLogger("edspresso.gui")
 
 NORM_TEXT = {"none": "Counts", "live_time": "Counts / s", "live_time_per_kev": "Counts / s / keV",
-             "total": "Fraction of total", "window": "÷ window"}
+             "total": "Fraction of total", "max": "÷ highest peak", "window": "÷ window"}
 NORM_TIP = {"none": "Counts as stored", "live_time": "Counts divided by the live time of each spectrum",
             "live_time_per_kev": "Counts per second per keV (live time and channel width)",
             "total": "Each spectrum divided by its total counts",
+            "max": "Each spectrum divided by its highest channel (above 0.1 keV): peaks compare by shape",
             "window": "Each spectrum divided by its counts in the energy window (Shift + drag to set it)"}
 Y_LABEL = {"none": "Counts", "live_time": "Counts s⁻¹", "live_time_per_kev": "Counts s⁻¹ keV⁻¹",
-           "total": "Fraction of total counts", "window": "Counts / counts in window"}
+           "total": "Fraction of total counts", "max": "Counts / highest channel",
+           "window": "Counts / counts in window"}
 
 
 @dataclass

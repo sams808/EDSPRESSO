@@ -114,6 +114,9 @@ class MapView(DocumentView):
         self._depth_error = ""
         self._depth_job = None  # the background job computing the depth map
         self._sel_mask = None  # pixels of the temporary selection when it is a mask
+        from ..plotkit import region_display
+        self.spec_norm, self.spec_offset = region_display()  # how the spectra of the Spectrum tab are drawn together
+        self._spec_scales: dict[str, tuple[float, float]] = {}  # curve key -> (scale, offset) of what is drawn
         self.sel_spec = analysis.spectrum
         self.sel_what = "whole map (stored sum spectrum)"
         self.profile: tuple | None = None  # (x0, y0, x1, y1) um
@@ -1074,16 +1077,29 @@ class MapView(DocumentView):
             self.spec.show_empty("This map stores no sum spectrum")
             return
         whole = self.an.spectrum
-        curves = []
-        if sp is not whole and whole is not None and whole.live_time_s > 0:
-            k = sp.live_time_s / whole.live_time_s
-            curves.append(Curve("whole", f"whole map × {k:.3g} (live-time scaled)", edges_of(whole.energy_kev),
-                                whole.counts * k, theme.tokens().muted, "solid", True, 1.0))
+        from ..plotkit import REGION_Y_LABEL, display_y
         shown = self.shown_spectra()
+        with_whole = sp is not whole and whole is not None and whole.live_time_s > 0
+        k = sp.live_time_s / whole.live_time_s if with_whole else 1.0
+        counts_scale = self.spec_norm == "none"
+        drawn = display_y(([("whole", whole)] if with_whole else []) + [(key, one) for key, _, one, _ in shown],
+                          self.spec_norm, self.spec_offset, {"whole": k} if (with_whole and counts_scale) else None)
+        self._spec_scales = {key: (s, o) for key, (_, s, o) in drawn.items()}
+
+        def raised(key):
+            off = drawn[key][2]
+            return f" (+{off:.3g})" if off else ""
+
+        curves = []
+        if with_whole:
+            name = f"whole map × {k:.3g} (live-time scaled)" if counts_scale else "whole map"
+            curves.append(Curve("whole", name + raised("whole"), edges_of(whole.energy_kev), drawn["whole"][0],
+                                theme.tokens().muted, "solid", True, 1.0))
         for key, name, one, col in shown:
-            curves.append(Curve(key, name, edges_of(one.energy_kev), one.counts, col))
+            curves.append(Curve(key, name + raised(key), edges_of(one.energy_kev), drawn[key][0], col))
         beam = self.beam_kev() or float(sp.energy_kev[-1])
         self.spec.set_curves(curves, x_max=min(beam, float(sp.energy_kev[-1])), keep_view=keep_view)
+        self.spec.set_y_label(REGION_Y_LABEL[self.spec_norm])
         self.spec.set_markers(element_markers(self.ws.elements, beam, 0.0, beam))
         self._fit_areas({key: one for key, _, one, _ in shown}, {key: col for key, _, _, col in shown})
         lt = f"live time {sp.live_time_s:.4g} s{' (nominal)' if sp is not whole else ' (nominal, whole map)'}"
@@ -1112,8 +1128,9 @@ class MapView(DocumentView):
             cols = {c.key: c.color for c in self.spec.curves()}
             for key, dec in res.items():
                 if not isinstance(dec, str):
-                    areas += peak_area_items(key, dec, self.ws.elements)
-                    b = background_item(key, dec, spectra[key], cols.get(key, (colors or {}).get(key, "")))
+                    k, off = self._spec_scales.get(key, (1.0, 0.0))  # drawn as counts * k + off
+                    areas += peak_area_items(key, dec, self.ws.elements, k, off)
+                    b = background_item(key, dec, spectra[key], cols.get(key, (colors or {}).get(key, "")), k, off)
                     if b is not None:
                         bgs.append(b)
             self.spec.set_backgrounds(bgs)
@@ -1401,6 +1418,9 @@ class MapView(DocumentView):
         a = menu.addAction("Log scale", lambda: self.spec.set_log(not self.spec.log_y))
         a.setCheckable(True)
         a.setChecked(self.spec.log_y)
+        from ..plotkit import add_scale_menus
+        add_scale_menus(menu, self.spec_norm, self.spec_offset, len(self.spec.curves()), self.set_spec_norm,
+                        self.set_spec_offset)
         band = menu.addAction("Map an energy band: Shift + drag here")
         band.setEnabled(False)
         menu.addSeparator()
@@ -1408,6 +1428,22 @@ class MapView(DocumentView):
         menu.addAction("Export spectrum (CSV + MSA)…", self._export_spectrum)
         menu.addAction("Copy spectrum as image", lambda: self.ws.copy_image(self.spec.grab_image()))
         menu.exec(gpos)
+
+    def set_spec_norm(self, norm: str):
+        """How the spectra of the Spectrum tab are scaled (plotkit.REGION_NORMS); remembered."""
+        from ..widgets import settings
+        self.spec_norm = norm
+        settings().setValue("spectrum/region_norm", norm)
+        self._show_spectrum(keep_view=True)
+        self.spec.fit_y()
+
+    def set_spec_offset(self, offset: float):
+        """Stacking of the spectra of the Spectrum tab (fraction of the highest value per spectrum); remembered."""
+        from ..widgets import settings
+        self.spec_offset = offset
+        settings().setValue("spectrum/region_offset", offset)
+        self._show_spectrum(keep_view=True)
+        self.spec.fit_y()
 
     def _note(self):
         m = self.m
@@ -1595,7 +1631,7 @@ class MapView(DocumentView):
             default = theme.series_color(0 if reg is None else reg.slot, "light")
             cols.append(self.spec.shown_color(key, default) if key in self.spec.user_colors else default)
         return spectrum_request(self.ws, self.project, [sp for _, _, sp, _ in shown], names, cols,
-                                ["solid"] * len(shown),
+                                ["solid"] * len(shown), norm=self.spec_norm, offset=self.spec_offset,
                                 log_y=self.spec.log_y, background=self.spec.background_state(),
                                 show_background=self.spec.show_background,
                                 x_range=self.spec.x_range(), what=f"Spectrum: {self.an.label}, {self.sel_what}",

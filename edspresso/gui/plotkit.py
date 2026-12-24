@@ -35,7 +35,8 @@ os.environ.setdefault("PYQTGRAPH_QT_LIB", "PySide6")
 import numpy as np  # noqa: E402
 import pyqtgraph as pg  # noqa: E402
 from PySide6.QtCore import QPointF, Qt, Signal  # noqa: E402
-from PySide6.QtGui import QBrush, QColor, QFont, QFontMetrics, QPainterPath, QPen, QPolygonF  # noqa: E402
+from PySide6.QtGui import (QActionGroup, QBrush, QColor, QFont, QFontMetrics, QPainterPath, QPen,  # noqa: E402
+                           QPolygonF)
 from PySide6.QtWidgets import (QColorDialog, QGraphicsPathItem, QInputDialog, QMenu, QVBoxLayout,  # noqa: E402
                                QWidget)
 
@@ -652,6 +653,10 @@ class SpectrumPlot(QWidget):
         self.box.setXRange(0.0, self._x_max, padding=0.0)
         self.box.enableAutoRange(axis="y", enable=True)
 
+    def fit_y(self):
+        """The y axis back to the data (after a change of scale); the energy range stays."""
+        self.box.enableAutoRange(axis="y", enable=True)
+
     def x_range(self) -> tuple[float, float]:
         lo, hi = self.box.viewRange()[0]
         return float(lo), float(hi)
@@ -848,6 +853,81 @@ def add_curve_actions(menu: QMenu, plot: SpectrumPlot, global_pos, parent, renam
     menu.addAction("Default colour", lambda: recolor(c.key, None))
     menu.addSeparator()
     return c
+
+
+# ---- several spectra of one map or line on one plot: how each is scaled, and stacking
+REGION_NORMS = [("none", "Counts", "Counts as summed; the whole map (or line) is scaled to the live time of the "
+                                   "selection so both compare"),
+                ("live_time", "Counts per second", "Each spectrum divided by its live time (nominal for pixels "
+                                                   "and regions)"),
+                ("max", "Each to its highest peak", "Each spectrum divided by its highest channel (above 0.1 keV): "
+                                                    "spectra of very different counts compare by shape"),
+                ("total", "Each to its total counts", "Each spectrum divided by its total counts")]
+REGION_Y_LABEL = {"none": "Counts", "live_time": "Counts s⁻¹", "max": "Counts / highest channel",
+                  "total": "Fraction of total counts"}
+REGION_OFFSETS = [(0.0, "Overlaid"), (0.1, "Offset 10 %"), (0.25, "Offset 25 %"), (0.5, "Offset 50 %")]
+
+
+def region_display() -> tuple[str, float]:
+    """(scale, stack offset) remembered for the spectra of maps and lines."""
+    from .widgets import settings
+    norm = str(settings().value("spectrum/region_norm", "none"))
+    try:
+        off = float(settings().value("spectrum/region_offset", 0.0))
+    except (TypeError, ValueError):
+        off = 0.0
+    return (norm if norm in REGION_Y_LABEL else "none"), (off if off in [v for v, _ in REGION_OFFSETS] else 0.0)
+
+
+def display_y(items, norm: str, offset_rel: float, fixed: dict | None = None) -> dict:
+    """How several spectra are drawn together. items: [(key, Spectrum)] in drawing order; fixed: {key: scale} for a
+    curve with its own scale (the whole map scaled to the selection's live time). Returns {key: (y, scale, offset)}
+    with y = counts * scale + offset: every scale is linear, so areas and continua follow with the same two
+    numbers. offset = position in the list x offset_rel x the highest value drawn (stacking, display only)."""
+    from ..core.spectrum import normalize
+    fixed = fixed or {}
+    scaled = []
+    for key, sp in items:
+        counts = np.asarray(sp.counts, dtype=np.float64)
+        if key in fixed:
+            k = float(fixed[key])
+        else:
+            try:
+                y, _, _ = normalize(sp, norm)
+                tot = float(counts.sum())
+                k = float(np.sum(y)) / tot if tot > 0 else 1.0
+            except ValueError:  # no counts to divide by: an empty spectrum is flat at zero in any scale
+                k = 0.0
+        scaled.append((key, counts * k, k))
+    tops = [float(np.nanmax(y)) for _, y, _ in scaled if y.size and np.isfinite(y).any()]
+    top = max(tops) if tops else 0.0
+    return {key: (y + i * offset_rel * top, k, i * offset_rel * top) for i, (key, y, k) in enumerate(scaled)}
+
+
+def add_scale_menus(menu: QMenu, norm: str, offset: float, n_curves: int, set_norm, set_offset) -> None:
+    """'Scale' and 'Stack spectra' submenus of a plot that shows the spectra of one map or line."""
+    sm = menu.addMenu("Scale")
+    sm.setToolTipsVisible(True)
+    g = QActionGroup(sm)
+    for key, text, tip in REGION_NORMS:
+        a = sm.addAction(text, lambda k=key: set_norm(k))
+        a.setCheckable(True)
+        a.setChecked(key == norm)
+        a.setToolTip(tip)
+        g.addAction(a)
+    st = menu.addMenu("Stack spectra")
+    st.setToolTipsVisible(True)
+    g2 = QActionGroup(st)
+    for v, text in REGION_OFFSETS:
+        a = st.addAction(text, lambda x=v: set_offset(x))
+        a.setCheckable(True)
+        a.setChecked(v == offset)
+        a.setToolTip("Every spectrum on the same baseline" if not v else
+                     f"Each spectrum raised by {100 * v:g} % of the highest value above the one before (display only)")
+        g2.addAction(a)
+    st.setEnabled(n_curves > 1)
+    st.menuAction().setToolTip("Stack the spectra one above the other" if n_curves > 1 else
+                               "Not available: one spectrum is shown (select a region, or keep several)")
 
 
 def peak_area_items(key: str, dec, elements, scale: float = 1.0, offset: float = 0.0) -> list[Area]:

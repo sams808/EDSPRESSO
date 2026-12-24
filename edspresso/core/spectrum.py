@@ -20,8 +20,12 @@ NORMALIZATIONS = {
     "live_time": "Counts s$^{-1}$",
     "live_time_per_kev": "Counts s$^{-1}$ keV$^{-1}$",
     "total": "Fraction of total counts",
+    "max": "Counts / highest channel",
     "window": "Counts / counts in window",
 }
+# "max" looks for the highest channel from this energy up: below it lies the detector's noise peak, not a line (the
+# lower limit of the peak fit, fitnet.EMIN_KEV)
+NORM_MAX_FROM_KEV = 0.1
 
 
 def channel_mask(spec: Spectrum, lo_kev: float, hi_kev: float) -> np.ndarray:
@@ -46,6 +50,15 @@ def normalize(spec: Spectrum, mode: str = "none", window_kev: tuple[float, float
         if tot <= 0:
             raise ValueError(f"{spec.label}: total counts {tot}, cannot normalize")
         y, rec = counts / tot, {"divisor_total_counts": float(tot)}
+    elif mode == "max":
+        m = spec.energy_kev >= NORM_MAX_FROM_KEV
+        top = float(counts[m].max()) if m.any() else 0.0
+        if top <= 0:
+            raise ValueError(f"{spec.label}: no counts above {NORM_MAX_FROM_KEV:g} keV, cannot normalize")
+        i = int(np.nonzero(m)[0][0] + np.argmax(counts[m]))
+        y, rec = counts / top, {"divisor_highest_channel_counts": top, "highest_channel": i,
+                                "highest_channel_kev": float(spec.energy_kev[i]),
+                                "searched_from_kev": NORM_MAX_FROM_KEV}
     elif mode == "window":
         if window_kev is None:
             raise ValueError("window normalization needs window_kev=(lo, hi)")

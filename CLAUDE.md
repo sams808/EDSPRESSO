@@ -164,6 +164,15 @@ Venv in `.venv` (Python 3.11, editable install `pip install -e ".[test]"`):
   + `gui/composition_panel.py` (tab in map and spectra views; calibration cached per project and kV). Tests:
   `tests/test_composition.py` (synthetic spectra written independently of fitnet; real-file check from
   `local_paths.json: composition_check`).
+- Several spectra under a map or a line scan (whole map / line sum, selection, kept regions): right-click > Scale
+  (`plotkit.REGION_NORMS`: counts, per second, each to its highest channel = `core.spectrum.normalize(..., "max")`
+  searched from `NORM_MAX_FROM_KEV`, each to its total) and Stack spectra (`REGION_OFFSETS`), settings
+  `spectrum/region_norm`, `spectrum/region_offset`. One routine, `plotkit.display_y` -> {key: (y, scale, offset)};
+  the views pass the same two numbers to `peak_area_items` / `background_item` (`_spec_scales`) and the scale to
+  `spectrum_request`. Display only. The line view has a Composition tab (`LineView.composition`, the panel of the
+  map view fed with the clicked point or the line sum; its pane grows like the Compare view's). The context menu
+  is `QMenu.exec`: tests call `plotkit.add_scale_menus` on a menu, never `_spec_menu`. Tests:
+  `tests/test_region_spectra.py`.
 - Analysed depth: `core/depth.py` (per line, mass depth in ug/cm2 holding `FRACTION` = 90 % of the emitted X-rays,
   closed-form integral of the XPP phi(rho z) of `core/matrix.py` with absorption along the take-off direction;
   Kanaya-Okayama electron range with the EPQ mixture rule; `sample_matrix` adds O by stoichiometry when O is not

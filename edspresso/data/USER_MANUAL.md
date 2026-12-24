@@ -102,7 +102,9 @@ right-click > Overlay, to overlay them. **→ Compare** (in map and line-scan vi
 
 - **Linear / Log**: the counts axis. On a log axis, channels with 0 counts are not drawn.
 - **Y ▾**: what the y axis shows. The choices are counts as stored, counts per second (divided by the live time),
-  counts per second per keV, fraction of the total counts, or counts divided by the counts in the energy window.
+  counts per second per keV, fraction of the total counts, counts divided by the counts in the energy window, or
+  **÷ highest peak** (each spectrum divided by its highest channel above 0.1 keV, so that spectra of very different
+  counts compare by shape).
   These are display only, and the choice is recorded in every export.
 - **View all**: the whole energy range.
 
@@ -160,7 +162,8 @@ diamonds on or off. The figure export has a **Background curve** option; the JSO
 parameters (Duane-Hunt limit included), the points and any problem.
 
 Right-click > **Stack spectra** offsets each spectrum by 10, 25 or 50 % of the highest value (display only; the offset
-is written in the legend and in the export record).
+is written in the legend and in the export record). The spectra under a map and under a line scan have the same
+choice, with **Scale** next to it (section 7, Tools).
 
 ### Series table
 
@@ -184,7 +187,8 @@ composition of every shown spectrum side by side (next section).
 
 ### Composition of a region
 
-The **Composition** tab (map view, and Compare/spectra tabs) is a table of the composition of the marked elements.
+The **Composition** tab (map view, line-scan view, and Compare/spectra tabs) is a table of the composition of the
+marked elements.
 
 - **Basis ▾**: wt % or at % of the elements, oxide wt % or oxide mol % (each cation written as its oxide with the
   valences of Tools > Oxide valences…, O by stoichiometry), or **Analysed depth** (how deep the X-rays of each
@@ -376,6 +380,18 @@ temporary selection without summing it again. The spectrum export draws every sh
 writes each region's spectrum. Live times of summed pixels are nominal (from the dwell time), as APEX stores them. Right-click the spectrum's curve
 to rename it or change its colour for this view.
 
+When several spectra are shown together (the whole map, the selection, kept regions), right-click the spectrum:
+
+- **Scale**: *Counts* (as summed; the whole map is scaled to the live time of the selection), *Counts per second*,
+  *Each to its highest peak* (each spectrum divided by its highest channel above 0.1 keV: a pixel and the whole map
+  then compare by shape) or *Each to its total counts*.
+- **Stack spectra**: *Overlaid*, or each spectrum raised above the one before by 10, 25 or 50 % of the highest value
+  drawn; the offset is written in the legend.
+
+Both are display only: peak areas and the background curve follow their spectrum, the composition does not change,
+and the spectrum export draws the same scale (recorded in its JSON). The choice is remembered for maps and line
+scans.
+
 The **Composition** tab under the maps gives the composition of the current selection (a pixel, a box, a lasso
 region, the brightest pixels of a map, or the whole map), and of every kept region side by side.
 
@@ -406,6 +422,11 @@ unmarking one hides its profile.
 - **Ratio ▾**: the ratio of two profiles point by point, with its Poisson 1 σ band.
 - **Click** a point of a profile: its spectrum appears below and a cross marks it on the image. **Line sum** (Esc)
   returns to the stored sum spectrum.
+- **Composition** tab (next to Spectrum, under the profiles): the composition of the clicked point, or of the line
+  sum when no point is chosen, with the same Basis, Method, Not measured and Density as on a map (section 5,
+  *Composition of a region*). One point holds few counts: check its ± column before reading a trend.
+- Right-click the spectrum > **Scale** and **Stack spectra**: the point and the line sum in counts, counts per
+  second, each to its highest peak or to its total counts, overlaid or offset (section 7, Tools).
 
 Profiles follow the marked elements. For a marked element, the profile is the window APEX stored if there is one;
 otherwise its main line ± 1 FWHM is summed from the stored point spectra. All profiles are gross counts (background
@@ -566,6 +587,13 @@ The mouse wheel never changes the value of a field in a panel: it scrolls the pa
 ## 14. Questions
 
 **A map or a profile disappeared.** Its element was unmarked. Mark it again (periodic table, or EDAX set).
+
+**The Composition tab says "no standards library at 15 kV".** Versions up to 0.2.1 need a library measured at the
+beam energy of the sample. Later versions convert the nearest library by calculation and say so in the notes
+(section 5, *Another beam energy*). In an older version, choose Method > From this file.
+
+**A pixel's spectrum is too small to see next to the whole map.** Right-click the spectrum > Scale > Each to its
+highest peak, and Stack spectra to separate the curves (section 7, Tools).
 
 **How deep does my analysis go?** Composition tab > Basis ▾ > Analysed depth, with the Density of the sample for
 micrometres; on a map, Display ▾ > Analysed depth (section 5, *Analysed depth*).

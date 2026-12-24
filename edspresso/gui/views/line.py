@@ -16,7 +16,8 @@ from dataclasses import dataclass
 import numpy as np
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QKeySequence, QShortcut
-from PySide6.QtWidgets import QHBoxLayout, QLabel, QMenu, QSizePolicy, QSplitter, QToolButton, QVBoxLayout, QWidget
+from PySide6.QtWidgets import (QHBoxLayout, QLabel, QMenu, QSizePolicy, QSplitter, QTabWidget, QToolButton, QVBoxLayout,
+                               QWidget)
 
 from ...core import lines as xlines
 from ...core.mapline import line_point_spectrum
@@ -65,6 +66,9 @@ class LineView(DocumentView):
         self.d = np.asarray(self.ln.distance_um, dtype=np.float64)
         self.spec_point = analysis.spectrum
         self._hidden_stored: list[str] = []
+        from ..plotkit import region_display
+        self.spec_norm, self.spec_offset = region_display()  # how the point and the line sum are drawn together
+        self._spec_scales: dict[str, tuple[float, float]] = {}  # curve key -> (scale, offset) of what is drawn
         # opening the view marks the elements of its stored profiles (added to the marked set, nothing unmarked);
         # unmarking one afterwards hides its profile here and in every other view
         new = [z for z in self.stored_zs() if z not in self.ws.elements.zs]
@@ -125,9 +129,20 @@ class LineView(DocumentView):
         head.addWidget(cmp_button)
         sl.addLayout(head)
         sl.addWidget(self.spec, 1)
+        from ..composition_panel import CompositionPanel
+        self.composition = CompositionPanel(workspace, f"line:{analysis.h5path}")
+        self.bottom = QTabWidget()
+        self.bottom.addTab(spec_box, "Spectrum")
+        self.bottom.addTab(self.composition, "Composition")
+        self.bottom.setTabToolTip(1, "Composition of the spectrum shown: the line sum, or the point clicked on a "
+                                     "profile (a single point holds few counts: see its ±)")
         right = QSplitter(Qt.Orientation.Vertical)
         right.addWidget(self.profiles_panel)
-        right.addWidget(spec_box)
+        right.addWidget(self.bottom)
+        self.right_split = right
+        self._composition_fitted = 0  # rows of the Composition table the lower pane was last grown for
+        self.composition.filled.connect(self._fit_composition_pane)
+        self.bottom.currentChanged.connect(self._fit_composition_pane)
         right.setSizes([420, 260])
         split = QSplitter(Qt.Orientation.Horizontal)
         split.addWidget(self.canvas)
@@ -286,15 +301,26 @@ class LineView(DocumentView):
     def _show_spectrum(self, keep_view: bool = False):
         sp = self.spec_point
         whole = self.an.spectrum
+        from ..plotkit import REGION_Y_LABEL, display_y
+        with_whole = sp is not whole and whole is not None and whole.live_time_s > 0
+        k = sp.live_time_s / whole.live_time_s if with_whole else 1.0
+        counts_scale = self.spec_norm == "none"
+        drawn = display_y(([("whole", whole)] if with_whole else []) + [("sel", sp)], self.spec_norm,
+                          self.spec_offset, {"whole": k} if (with_whole and counts_scale) else None)
+        self._spec_scales = {key: (s, o) for key, (_, s, o) in drawn.items()}
         curves = []
-        if sp is not whole and whole is not None and whole.live_time_s > 0:
-            k = sp.live_time_s / whole.live_time_s
-            curves.append(Curve("whole", f"line sum × {k:.3g} (live-time scaled)", edges_of(whole.energy_kev),
-                                whole.counts * k, theme.tokens().muted, "solid", True, 1.0))
+        if with_whole:
+            name = f"line sum × {k:.3g} (live-time scaled)" if counts_scale else "line sum"
+            curves.append(Curve("whole", name, edges_of(whole.energy_kev), drawn["whole"][0],
+                                theme.tokens().muted, "solid", True, 1.0))
         what = self.spectrum_what()
-        curves.append(Curve("sel", what, edges_of(sp.energy_kev), sp.counts, theme.series_color(0)))
+        off = drawn["sel"][2]
+        curves.append(Curve("sel", what + (f" (+{off:.3g})" if off else ""), edges_of(sp.energy_kev), drawn["sel"][0],
+                            theme.series_color(0)))
         beam = self.beam_kev() or float(sp.energy_kev[-1])
         self.spec.set_curves(curves, x_max=min(beam, float(sp.energy_kev[-1])), keep_view=keep_view)
+        self.spec.set_y_label(REGION_Y_LABEL[self.spec_norm])
+        self.composition.set_inputs([(what, sp, self.project)], self.ws.elements.zs)
         self.spec.set_markers(element_markers(self.ws.elements, beam, 0.0, beam))
         self._fit_areas(sp)
         self.sel_label.setText(f"Spectrum: {what}  ·  {int(sp.counts.sum()):,} counts  ·  live time "
@@ -317,9 +343,10 @@ class LineView(DocumentView):
             cur = getattr(self, "_areas_for", None)
             if cur is not None and cur[0] is sp and cur[1] == bg and dec is not None and not isinstance(dec, str):
                 col = next((c.color for c in self.spec.curves() if c.key == "sel"), "")
-                b = background_item("sel", dec, sp, col)
+                k, off = self._spec_scales.get("sel", (1.0, 0.0))  # drawn as counts * k + off
+                b = background_item("sel", dec, sp, col, k, off)
                 self.spec.set_backgrounds([b] if b is not None else [])
-                self.spec.set_areas(peak_area_items("sel", dec, self.ws.elements))
+                self.spec.set_areas(peak_area_items("sel", dec, self.ws.elements, k, off))
 
         submit_decompositions(self.ws, f"areas:{id(self)}", {"sel": sp}, self.ws.elements.zs, done, background=bg)
 
@@ -409,11 +436,43 @@ class LineView(DocumentView):
         a = menu.addAction("Log scale", lambda: self.spec.set_log(not self.spec.log_y))
         a.setCheckable(True)
         a.setChecked(self.spec.log_y)
+        from ..plotkit import add_scale_menus
+        add_scale_menus(menu, self.spec_norm, self.spec_offset, len(self.spec.curves()), self.set_spec_norm,
+                        self.set_spec_offset)
         menu.addSeparator()
         menu.addAction("Export spectrum figure…", self._export_spectrum)
         menu.addAction("Export spectrum (CSV + MSA)…", self._export_spectrum_data)
         menu.addAction("Copy spectrum as image", lambda: self.ws.copy_image(self.spec.grab_image()))
         menu.exec(gpos)
+
+    def _fit_composition_pane(self, *_):
+        """When the Composition tab shows more rows than the lower pane was last grown for, grow the pane (never
+        beyond 45 % of the view) until every row shows. It never shrinks: a size the user sets is kept."""
+        rows = self.composition.table.rowCount()
+        if rows <= self._composition_fitted or self.bottom.currentWidget() is not self.composition:
+            return
+        self._composition_fitted = rows
+        top, bottom = self.right_split.sizes()
+        need = self.composition.wanted_height() + self.bottom.tabBar().sizeHint().height() + 4
+        want = min(need, int(0.45 * (top + bottom)))
+        if want > bottom:
+            self.right_split.setSizes([top + bottom - want, want])
+
+    def set_spec_norm(self, norm: str):
+        """How the point spectrum and the line sum are scaled (plotkit.REGION_NORMS); remembered."""
+        from ..widgets import settings
+        self.spec_norm = norm
+        settings().setValue("spectrum/region_norm", norm)
+        self._show_spectrum(keep_view=True)
+        self.spec.fit_y()
+
+    def set_spec_offset(self, offset: float):
+        """Stacking of the point spectrum over the line sum; remembered."""
+        from ..widgets import settings
+        self.spec_offset = offset
+        settings().setValue("spectrum/region_offset", offset)
+        self._show_spectrum(keep_view=True)
+        self.spec.fit_y()
 
     def _fill_ratio_menu(self):
         m = self.ratio_menu
@@ -519,6 +578,7 @@ class LineView(DocumentView):
         name = self.spec.shown_name("sel", what)
         return spectrum_request(self.ws, self.project, [sp], [name if name != what else f"{self.an.label}: {what}"],
                                 [self.spec.shown_color("sel", theme.series_color(0, "light"))], ["solid"],
+                                norm=self.spec_norm,
                                 log_y=self.spec.log_y, background=self.spec.background_state(),
                                 show_background=self.spec.show_background,
                                 x_range=self.spec.x_range(), what=f"Spectrum: {self.an.label}, {what}",
