@@ -302,6 +302,17 @@ def zaf(comp: dict[int, float], z: int, family: str, e0_kev: float, toa_deg: flo
     return ZAF(p.area, em, em / p.area, fluorescence(comp, z, family, e0_kev, toa_deg), p.r, chi)
 
 
+def pure_intensity(z: int, family: str, e0_kev: float, toa_deg: float) -> float:
+    """Emitted intensity of a line family of the pure element per incident electron, up to the constants of the
+    line (fluorescence yield, line weight, detector efficiency): ionisation cross section at E0 x phi(rho z) area x
+    f(chi), that is R x (1/S) x f(chi) of Pouchou & Pichoir (1991): the ionisations an electron makes while it slows
+    down from E0 to the edge, less the backscatter loss, times the fraction of the photons that leaves the sample.
+    Unlike the other results of this module it is not a ratio at one beam energy: only its ratio between two beam
+    energies, for the same line and take-off angle, has a meaning (how a pure-element reference moves with the beam
+    energy; `standards.converted`)."""
+    return _q_family(z, family, e0_kev) * zaf({z: 1.0}, z, family, e0_kev, toa_deg).intensity
+
+
 def k_ratio(unk: dict[int, float], std: dict[int, float], z: int, family: str, e0_kev: float,
             toa_deg: float) -> float:
     """k = I_unk / I_std for the same line, beam and geometry; compositions as mass fractions (not normalised:

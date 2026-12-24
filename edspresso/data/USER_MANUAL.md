@@ -223,9 +223,17 @@ the 100 %, and the result is as good as the entered value. When O is marked, the
 part of the measured oxygen and is not added a second time.
 When O is not marked it is
 taken by stoichiometry for the matrix correction; mark O to use the measured oxygen instead. The library must have
-been measured at the same beam energy and take-off angle; the note says when it was not. The note gives, per
+been measured at the same take-off angle; the note says when it was not. The note gives, per
 element, the error found when each standard is quantified from the others: that is the accuracy to expect. Building
 a library: section 15.
+
+*Another beam energy.* A sample measured at a beam energy with no library of its own is quantified with the nearest
+library, its references converted to the sample's energy by calculation (how much more or less a pure element
+emits there, from the same model). The note says so and names the energy of the standards. It is an estimate: the
+conversion has not been validated on standards measured at two beam energies, and its error is not in the ±. An
+element whose line changes between the two energies (Fe: K line at 20 kV, L line at 10 kV) has no reference and is
+shown as "—". A line close to its excitation threshold is named in the note: it is weak and depends strongly on
+the exact beam energy. A library measured at the energy of the samples removes these limits.
 
 - The note under the table lists, per element, how many analyses (or standards) calibrated it and the
   leave-one-out error (each analysis or standard predicted from the others). That error is the realistic accuracy of
@@ -544,7 +552,9 @@ edspresso standards show
 `build` reads the spec file, fits every spectrum, prints one row per element (reference intensity, spread between
 standards, leave-one-standard-out error) and writes `standards.json` in the configuration folder (section 12), plus
 a table with one row per spectrum and element next to it. A library at another beam energy is added to the same
-file; building again at the same energy replaces it. `show` prints the libraries in use.
+file; building again at the same energy replaces it. `show` prints the libraries in use; `show --kv 10` prints the
+references used at 10 kV (those measured there, or those of the nearest library converted by calculation, with the
+factor applied to each and the elements that could not be converted).
 
 What is needed:
 
@@ -553,7 +563,8 @@ What is needed:
 - the certified composition of each standard, in wt %;
 - beam-current readings (Faraday cup, in pA) with their date and time: each spectrum uses the latest reading of the
   same day before it;
-- the same beam energy, working distance and take-off angle as the samples.
+- the same working distance and take-off angle as the samples, and the same beam energy for results worth quoting
+  (at another energy the references are converted by calculation, an estimate: section 5, Another beam energy).
 
 The spec file format, with an example, is in `docs/STANDARDS.md` of the repository.
 

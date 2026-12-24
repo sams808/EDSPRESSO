@@ -236,7 +236,8 @@ class Calibration:
     left_out: list[tuple[str, str]]  # (label, reason)
     method: str = ""
     # set for a standards library (core.standards): {"kv", "toa_deg"}; a is then the pure-element intensity and
-    # compose applies the XPP matrix correction
+    # compose applies the XPP matrix correction. A library converted from another beam energy adds
+    # {"converted_from_kv", "conversion_factors", "near_threshold"} (standards.converted)
     matrix: dict | None = None
 
     def of(self, z: int) -> Sensitivity | None:
@@ -593,6 +594,15 @@ def compose(spec: Spectrum, zs, cal: Calibration, not_measured: list[NotMeasured
     if cal.matrix is not None and abs(spec.takeoff_deg - cal.matrix["toa_deg"]) > 1.0:
         flags.append(Flag("warning", where, f"take-off angle {spec.takeoff_deg:g} deg, standards measured at "
                                             f"{cal.matrix['toa_deg']:g} deg: the references may not apply"))
+    if cal.matrix is not None and cal.matrix.get("converted_from_kv") is not None:
+        weak = [n for n in cal.matrix.get("near_threshold", [])
+                if any(r.sens is not None and f"{r.symbol} {r.family}" == n for r in results.values())]
+        flags.append(Flag("warning", where,
+                          f"standards measured at {cal.matrix['converted_from_kv']:g} kV: references converted to "
+                          f"{cal.kv:g} kV by calculation, an estimate not checked on standards at this beam energy "
+                          f"(not in ±)"
+                          + (f"; {', '.join(weak)} close to the excitation threshold at {cal.kv:g} kV: weak, and "
+                             f"very sensitive to the exact beam energy" if weak else "")))
     if total < FEW_COUNTS:
         flags.append(Flag("warning", where, f"{int(total):,} counts in this spectrum: the composition is dominated "
                                             f"by counting noise (see ±)"))

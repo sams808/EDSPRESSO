@@ -101,6 +101,15 @@
       },
       "tolerance": 0.0
     },
-    "_note": "standards library built from the spec: leave-one-standard-out error per element below loso_max; a reference glass against its published oxide composition (renormalised over the listed oxides); glass_entered: with that entry, every listed oxide (not renormalised) within the tolerance of the lowest and highest published values"
+    "converted": {
+      "file": "C:/path/to/a file with a standard measured at another beam energy.edaxh5",
+      "field_contains": "part of the field name",
+      "kv": 0.0,
+      "wt_pct": {
+        "symbol": 0.0
+      },
+      "tolerance": 0.0
+    },
+    "_note": "standards library built from the spec: leave-one-standard-out error per element below loso_max; a reference glass against its published oxide composition (renormalised over the listed oxides); glass_entered: with that entry, every listed oxide (not renormalised) within the tolerance of the lowest and highest published values; converted: a standard measured at a beam energy with no library, quantified with the library converted to that energy, every listed element within the tolerance of its certified content"
   }
 }

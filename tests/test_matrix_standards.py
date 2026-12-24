@@ -8,7 +8,11 @@ Independent checks:
 - synthetic spectra whose peak areas are written here from a known composition (Gaussians of tests/test_composition,
   no code shared with the fit), quantified back through composition.compose;
 - on the user's standards (key `standards_check`): leave-one-standard-out errors against the certified compositions,
-  and a reference glass against its published composition.
+  and a reference glass against its published composition;
+- conversion of a library to another beam energy: the ionisations of a slowing-down electron integrated here by
+  quadrature from the published equations (core.matrix uses the closed form), a synthetic glass written at one
+  energy from references at another, and (key `standards_check.converted`) a real standard measured at an energy
+  with no library against its certified composition.
 """
 
 import json
@@ -156,6 +160,115 @@ def test_library_round_trip_and_choice_by_beam_energy(tmp_path):
     assert S.load_libraries(tmp_path / "none.json") == []
 
 
+# ------------------------------------------------------------------------------------------------ another beam energy
+def _ionisations(z: int, family: str, e0_kev: float) -> float:
+    """Ionisations of a shell per electron slowing down from E0 to the edge in the pure element, up to a constant:
+    integral of Q(E) / |dE/d(rho s)| from the edge to E0, by quadrature. Written here from the equations of Pouchou
+    & Pichoir (1991): Q = ln(U) / (Ec^2 U^m), dE/d(rho s) = -(M / J) / f(V), V = E / J,
+    f(V) = sum D_k V^P_k, with Zeller's mean ionisation potential. No code shared with core.matrix (which uses the
+    closed form of this integral)."""
+    ec = xrl.EdgeEnergy(z, {"K": xrl.K_SHELL, "L": xrl.L3_SHELL}[family])
+    m = 0.86 + 0.12 * np.exp(-(z / 5.0) ** 2) if family == "K" else 0.82
+    j = z * (10.04 + 8.25 * np.exp(-z / 11.22)) / 1000.0  # keV
+    big_m = z / xrl.AtomicWeight(z)
+    d = (6.6e-6, 1.12e-5 * (1.35 - 0.45 * j * j), 2.2e-6 / j)
+    p = (0.78, 0.1, -(0.5 - 0.25 * j))
+    e = np.linspace(ec, e0_kev, 400001)
+    u = e / ec
+    f = sum(dk * (e / j) ** pk for dk, pk in zip(d, p))
+    y = np.log(u) / (ec * ec * u ** m) * (j / big_m) * f
+    return float(np.sum((y[1:] + y[:-1]) * np.diff(e)) / 2.0)
+
+
+def _pure_ratio(z: int, family: str, kv_to: float, kv_from: float, toa: float) -> float:
+    """Emitted pure-element intensity at kv_to over that at kv_from: the quadrature above for the ionisations, the
+    backscatter loss and the absorption of core.matrix (checked on measured k-ratios in the test above)."""
+    a, b = matrix.zaf({z: 1.0}, z, family, kv_to, toa), matrix.zaf({z: 1.0}, z, family, kv_from, toa)
+    return _ionisations(z, family, kv_to) / _ionisations(z, family, kv_from) * (a.r * a.f_chi) / (b.r * b.f_chi)
+
+
+def test_pure_element_intensity_moves_with_the_beam_energy_as_the_ionisation_integral():
+    toa = 35.0
+    got = {}
+    for z, fam in ((O, "K"), (SI, "K"), (CA, "K"), (40, "L")):
+        for kv_to, kv_from in ((10.0, 20.0), (15.0, 20.0), (30.0, 20.0)):
+            r = matrix.pure_intensity(z, fam, kv_to, toa) / matrix.pure_intensity(z, fam, kv_from, toa)
+            assert r == pytest.approx(_pure_ratio(z, fam, kv_to, kv_from, toa), rel=1e-6), (z, fam, kv_to)
+            got[(z, kv_to)] = r
+    # physics: a line loses more intensity than a softer one when the beam energy falls (lower overvoltage)
+    assert got[(CA, 10.0)] < got[(SI, 10.0)] < got[(O, 10.0)] < 1.0 < got[(SI, 30.0)] < got[(CA, 30.0)]
+
+
+def test_a_library_converted_to_another_beam_energy_recovers_a_synthetic_glass(template):
+    kv, toa = float(template.hv_kv), float(template.takeoff_deg)
+    kv_lib = kv + 10.0  # the standards were measured there; the sample at kv
+    zs = [O, NA, AL, SI, CA]
+    # counts per (cps/nA): ten times the acquisition of the test above, because the lower beam energy leaves Ca K
+    # 0.41 of its intensity (8 000 counts at 8.0: a counting noise of 3.4 %, as large as the tolerance)
+    scale = 80.0
+    # what the sample emits at kv, written from the references at kv_lib with the quadrature of this file
+    areas = {z: scale * P_REF[z] * _pure_ratio(z, "K", kv, kv_lib, toa) * GLASS[z]
+             * matrix.zaf(GLASS, z, "K", kv, toa).intensity / matrix.zaf({z: 1.0}, z, "K", kv, toa).intensity
+             for z in zs}
+    sp = make_spectrum(template, areas, label="glass at another energy", rng=np.random.default_rng(12))
+    measured = _library(kv_lib, toa)
+    lib = S.library_at(kv, [measured], C.KV_TOLERANCE)
+    assert lib.kv == kv and lib.converted_from == kv_lib and not lib.not_converted
+    assert measured.refs["Si K"].p_cps_na == P_REF[SI] and measured.converted_from is None  # the measured one is intact
+    comp = C.compose(sp, zs, S.calibration(lib))
+    got = {e.z: e.wt_frac for e in comp.elements}
+    for z in zs:
+        assert got[z] == pytest.approx(GLASS[z], rel=0.03), (z, got[z], GLASS[z])
+    mat = comp.record["calibration"]["matrix"]
+    assert mat["kv"] == kv and mat["converted_from_kv"] == kv_lib and mat["near_threshold"] == []
+    assert mat["conversion_factors"]["Ca K"] == pytest.approx(_pure_ratio(CA, "K", kv, kv_lib, toa), rel=1e-6)
+    said = [f for f in comp.flags if "converted to" in f.message]
+    assert len(said) == 1 and said[0].level == "warning" and f"measured at {kv_lib:g} kV" in said[0].message
+    assert "threshold" not in said[0].message and "converted" in comp.record["method"]
+    # control: the same numbers taken as if they had been measured at kv give another glass (the test can fail)
+    wrong = C.compose(sp, zs, S.calibration(_library(kv, toa)))
+    off = {e.z: e.wt_frac / GLASS[e.z] - 1 for e in wrong.elements}
+    assert off[O] > 0.05 and off[CA] < -0.10, off
+    assert not [f for f in wrong.flags if "converted" in f.message]
+
+
+def test_conversion_keeps_the_lines_still_used_and_is_never_stored(tmp_path):
+    fe = 26
+    refs = {"Si K": S.Reference(SI, "K", 74000.0, 0.03, {"A": 1.0, "B": 1.0}, 10),
+            "Ca K": S.Reference(CA, "K", 43000.0, 0.03, {"A": 1.0}, 5, left_out={"C": "an overlap"}),
+            "Fe K": S.Reference(fe, "K", 30000.0, float("nan"), {"B": 1.0}, 5)}
+    lib = S.Library(kv=20.0, toa_deg=35.0, refs=refs, built="test", spec="test", n_spectra=20, skipped={})
+    low = S.converted(lib, 10.0)  # Fe K edge 7.11 keV: overvoltage 1.4, the peak fit takes Fe L there
+    assert set(low.refs) == {"Si K", "Ca K"} and "L line is used" in low.not_converted["Fe K"]
+    assert 0 < low.conversion["Ca K"] < low.conversion["Si K"] < 1
+    assert low.refs["Ca K"].p_cps_na == pytest.approx(43000.0 * low.conversion["Ca K"])
+    assert (low.refs["Ca K"].rel_sd, low.refs["Ca K"].left_out) == (0.03, {"C": "an overlap"})  # kept as measured
+    assert set(S.converted(lib, 15.0).refs) == set(refs)  # overvoltage 2.1: Fe K still used
+    assert set(S.converted(lib, 1.5).refs) == set() and "not excited" in S.converted(lib, 1.5).not_converted["Si K"]
+    same = S.converted(lib, 20.0)
+    assert all(t == pytest.approx(1.0, abs=1e-12) for t in same.conversion.values())
+    back = S.converted(S.converted(lib, 12.0), 20.0)  # there and back: the measured values
+    assert {k: r.p_cps_na for k, r in back.refs.items()} == pytest.approx({"Si K": 74000.0, "Ca K": 43000.0})
+    # which library: the measured one when there is one, else the nearest in beam energy, converted
+    other = S.Library(kv=15.0, toa_deg=35.0, refs=dict(refs), built="test", spec="test", n_spectra=20, skipped={})
+    assert S.library_at(20.1, [lib, other]) is lib and S.library_at(10.0, []) is None
+    assert S.library_at(10.0, [lib, other]).converted_from == 15.0
+    assert S.library_at(27.0, [lib, other]).converted_from == 20.0
+    # the calibration says what was done and what is fragile: Ca K at 7 kV is below the overvoltage of a free choice
+    cal = S.calibration(S.converted(lib, 7.0))
+    assert cal.matrix["near_threshold"] == ["Ca K"] and cal.matrix["converted_from_kv"] == 20.0
+    assert ("Fe K", "not converted: " + S.converted(lib, 7.0).not_converted["Fe K"]) in cal.left_out
+    assert "near_threshold" not in S.calibration(lib).matrix and S.calibration(lib).matrix == {"kv": 20.0, "toa_deg": 35.0}
+    assert "converted by calculation" in S.table(low) and "not converted: Fe K" in S.table(low)
+    assert "converted" not in S.table(lib)
+    # a calculated library is never written (it would be read back as a measured one); the file format is unchanged
+    with pytest.raises(ValueError, match="converted library is not stored"):
+        S.save_libraries([lib, low], tmp_path / "standards.json")
+    assert not (tmp_path / "standards.json").exists()
+    text = S.save_libraries([lib], tmp_path / "standards.json").read_text(encoding="utf-8")
+    assert not any(k in text for k in ("converted_from", "conversion", "not_converted"))
+
+
 def test_standard_names_and_cup_current():
     names = ["Andradite", "NaCl", "Fluorite"]
     assert S.standard_of("S12_Andradite-3", names, {}) == "Andradite"
@@ -235,7 +348,16 @@ def test_composition_tab_method_menu_uses_the_library(monkeypatch):
         shown = list(panel.results)
         panel._done(_Results(panel._gen - 1))  # a computation asked before the last change comes back late
         assert panel.results == shown and "Li2O" in panel.rows()[0]
-        S.save_libraries([_library(kv + 5.0, 35.0)], lib_path)  # no library at this beam energy: said so
+        S.save_libraries([_library(kv + 5.0, 35.0)], lib_path)  # no library at this beam energy: converted, said so
+        panel.refresh(wait=True)
+        app.processEvents()
+        assert panel.results[0][1] is not None, panel.results
+        assert panel.results[0][1].record["calibration"]["matrix"]["converted_from_kv"] == kv + 5.0
+        note = panel.notes.text()
+        assert f"measured at {kv + 5:g} kV, converted to {kv:g} kV" in note and "an estimate" in note
+        tips = [c[0][2] for c in panel.rows()[1]]
+        assert any(f"measured at {kv + 5:g} kV, converted by calculation" in t for t in tips), tips
+        lib_path.unlink()  # no library at all: said so
         panel.refresh(wait=True)
         assert panel.results[0][1] is None and "no standards library" in panel.results[0][2]
         panel.method.setCurrentIndex(panel.method.findData("file"))
@@ -284,6 +406,22 @@ def test_real_standards_leave_one_out_and_a_reference_glass(local_values):
                 for name, lo in ent["published_min"].items():
                     hi = ent["published_max"][name]
                     assert lo * (1 - ent["tolerance"]) <= ox[name] <= hi * (1 + ent["tolerance"]), (name, ox[name])
+    conv = chk.get("converted")
+    if conv:  # a standard measured at another beam energy, quantified with the library converted to that energy
+        want = {xrl.SymbolToAtomicNumber(s): w for s, w in conv["wt_pct"].items()}
+        tot = sum(want.values())
+        with open_project(Path(conv["file"])) as p:
+            spectra = [a.spectrum for _s, f, a in p.iter_analyses()
+                       if conv["field_contains"].lower() in f.name.lower() and a.spectrum is not None
+                       and abs(a.spectrum.hv_kv - conv["kv"]) < 0.1]
+            assert spectra and abs(conv["kv"] - lib.kv) > 1.0
+            for sp in spectra:
+                used = S.library_at(sp.hv_kv, [lib], C.KV_TOLERANCE)
+                assert used.converted_from == lib.kv
+                comp = C.compose(sp, sorted(want), S.calibration(used))
+                assert any("converted to" in f.message for f in comp.flags)
+                for e in comp.elements:
+                    assert abs(e.wt_frac / (want[e.z] / tot) - 1) < conv["tolerance"], (e.symbol, e.wt_frac, sp.label)
 
 
 def test_quantify_refuses_what_it_cannot_quantify():

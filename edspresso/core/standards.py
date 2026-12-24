@@ -17,6 +17,13 @@ iterated on the composition and normalised to 1 over the quantified elements, si
 beam-current reading. O, when not quantified, enters the matrix by stoichiometry (valence table); elements not
 measured (B, Li, H) are left out of the matrix and of the total.
 
+Another beam energy (`converted`, `library_at`): a sample measured at an energy with no library of its own is
+quantified with the nearest library moved to that energy by calculation, each reference multiplied by the ratio of
+the emitted pure-element intensities at the two energies (`matrix.pure_intensity`, the same XPP model). Only a
+reference whose line is still the element's analytical line there is converted. It is an estimate: the spreads
+and leave-one-out errors stay those measured at the library's energy, the error of the conversion is not in them,
+and the result says so (`composition.compose`). A converted library is never written to the library file.
+
 The library lives in the user's config folder (`standards.json`): it holds measured values, never part of the
 package or the repository.
 """
@@ -26,7 +33,7 @@ from __future__ import annotations
 import json
 import logging
 import re
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 
@@ -35,11 +42,13 @@ import numpy as np
 from ..config import user_dir
 from ..io.elements import symbol
 from . import fitnet, matrix
+from .lines import MIN_OVERVOLTAGE
 
 log = logging.getLogger("edspresso.core")
 
 LIBRARY_NAME = "standards.json"
 LIBRARY_VERSION = 1
+_CONVERSION_FIELDS = ("converted_from", "conversion", "not_converted")  # of a calculated library: not in the file
 MIN_STD_WT = 0.01  # an element below 1 wt% of a standard gives no reference (a choice, recorded in the library)
 MIN_REF_SIGNIFICANCE = 3.0  # a reference needs its peak this many sigma above 0 (a choice; as core.composition.DETECT_SIGMA)
 SPEC_KEYS = ("kv", "toa_deg", "files", "compositions", "cup_pa")  # entries a spec file must have
@@ -75,14 +84,21 @@ class Library:
     min_std_wt: float = MIN_STD_WT
     method: str = METHOD
     notes: list = field(default_factory=list)  # what the build did to its input, in sentences (shown by `table`)
+    # set by `converted` only (never stored in the library file):
+    converted_from: float | None = None  # beam energy (kV) of the measured library this one was calculated from
+    conversion: dict = field(default_factory=dict)  # "Si K" -> factor applied to its reference intensity
+    not_converted: dict = field(default_factory=dict)  # reference of the measured library -> why it has none here
 
     def of(self, z: int) -> Reference | None:
         return next((r for r in self.refs.values() if r.z == z), None)
 
     def record(self) -> dict:
+        conv = {} if self.converted_from is None else {
+            "converted_from_kv": self.converted_from, "conversion_factors": dict(self.conversion),
+            "not_converted": dict(self.not_converted)}
         return {"kv": self.kv, "toa_deg": self.toa_deg, "built": self.built, "spec": self.spec,
                 "n_spectra": self.n_spectra, "min_std_wt": self.min_std_wt, "method": self.method,
-                "notes": list(self.notes),
+                "notes": list(self.notes), **conv,
                 "references": {k: {"p_cps_na": r.p_cps_na, "rel_sd": r.rel_sd, "n_standards": len(r.standards),
                                    "leave_one_out_median_rel_err": r.loo_rel_err} for k, r in self.refs.items()}}
 
@@ -94,9 +110,13 @@ def library_path() -> Path:
 
 def save_libraries(libs: list[Library], path: Path | None = None) -> Path:
     path = path or library_path()
+    calculated = [f"{lib.kv:g} kV" for lib in libs if lib.converted_from is not None]
+    if calculated:  # it would then be read back as a measured one
+        raise ValueError(f"a converted library is not stored ({', '.join(calculated)}): it is calculated from the "
+                         f"measured one each time")
     path.parent.mkdir(parents=True, exist_ok=True)
     data = {"version": LIBRARY_VERSION, "libraries": [
-        {**{k: v for k, v in asdict(lib).items() if k != "refs"},
+        {**{k: v for k, v in asdict(lib).items() if k not in ("refs", *_CONVERSION_FIELDS)},
          "refs": {k: asdict(r) for k, r in lib.refs.items()}} for lib in libs]}
     path.write_text(json.dumps(data, indent=1, default=float), encoding="utf-8")
     log.info("wrote standards library %s (%d beam energies)", path, len(libs))
@@ -122,8 +142,45 @@ def load_libraries(path: Path | None = None) -> list[Library]:
 
 
 def library_for(kv: float, libs: list[Library] | None = None, tol_kv: float = 0.25) -> Library | None:
+    """The library measured at kv (None when there is none within tol_kv)."""
     libs = load_libraries() if libs is None else libs
     return next((lib for lib in libs if abs(lib.kv - kv) <= tol_kv), None)
+
+
+def converted(lib: Library, kv: float) -> Library:
+    """`lib` moved to the beam energy kv by calculation: each reference intensity times the ratio of the emitted
+    pure-element intensities at kv and at lib.kv (`matrix.pure_intensity`: ionisation cross section x XPP
+    phi(rho z) x absorption, at the library's take-off angle). The constants of a line (fluorescence yield, line
+    weight, detector efficiency) are the same at both energies and cancel.
+
+    A reference is converted only when its line family is still the element's analytical line at kv
+    (`fitnet.default_family`); the others are listed with the reason in `not_converted` and the element then has
+    no reference. Spreads and leave-one-out errors are kept as measured at lib.kv: the error of the conversion is
+    not known and not in them."""
+    kv = float(kv)
+    refs, factors, lost = {}, {}, {}
+    for key, r in lib.refs.items():
+        fam = fitnet.default_family(r.z, kv)
+        if fam != r.family or kv <= matrix.edge_kev(r.z, r.family):
+            lost[key] = (f"measured on the {r.family} line at {lib.kv:g} kV; at {kv:g} kV "
+                         + (f"the {fam} line is used" if fam and fam != r.family else "that line is not excited"))
+            continue
+        t = (matrix.pure_intensity(r.z, r.family, kv, lib.toa_deg)
+             / matrix.pure_intensity(r.z, r.family, lib.kv, lib.toa_deg))
+        refs[key], factors[key] = replace(r, p_cps_na=r.p_cps_na * t), t
+    log.info("standards library %g kV converted to %g kV: %d of %d references%s", lib.kv, kv, len(refs),
+             len(lib.refs), f" (not converted: {', '.join(lost)})" if lost else "")
+    return replace(lib, kv=kv, refs=refs, converted_from=lib.kv, conversion=factors, not_converted=lost)
+
+
+def library_at(kv: float, libs: list[Library] | None = None, tol_kv: float = 0.25) -> Library | None:
+    """The library to use at kv: the one measured there, else the measured library nearest in beam energy,
+    converted to kv (`converted`). None when there is no library at all."""
+    libs = load_libraries() if libs is None else libs
+    lib = library_for(kv, libs, tol_kv)
+    if lib is not None or not libs:
+        return lib
+    return converted(min(libs, key=lambda x: abs(x.kv - kv)), kv)
 
 
 # ------------------------------------------------------------------------------------------------ building
@@ -429,13 +486,24 @@ def calibration(lib: Library):
             for r in lib.refs.values()}
     used = sorted({s for r in lib.refs.values() for s in r.standards})
     left = sorted({(s, f"{r.name}: {why}") for r in lib.refs.values() for s, why in r.left_out.items()})
-    return Calibration(lib.kv, sens, used, left, f"{lib.method} (library built {lib.built})",
-                       matrix={"kv": lib.kv, "toa_deg": lib.toa_deg})
+    method, mat = f"{lib.method} (library built {lib.built})", {"kv": lib.kv, "toa_deg": lib.toa_deg}
+    if lib.converted_from is not None:
+        method += (f"; references measured at {lib.converted_from:g} kV, converted to {lib.kv:g} kV by the ratio of "
+                   f"the emitted pure-element intensities of the same model (an estimate)")
+        left += [(k, f"not converted: {why}") for k, why in lib.not_converted.items()]
+        # a line below the overvoltage at which the peak fit would choose it freely: weak, and steep in beam energy
+        weak = sorted(r.name for r in lib.refs.values()
+                      if lib.kv / matrix.edge_kev(r.z, r.family) < MIN_OVERVOLTAGE)
+        mat.update(converted_from_kv=lib.converted_from, conversion_factors=dict(lib.conversion),
+                   near_threshold=weak)
+    return Calibration(lib.kv, sens, used, left, method, matrix=mat)
 
 
 def table(lib: Library) -> str:
     """Plain-text summary of a library: one row per element."""
-    lines = [f"standards library: {lib.kv:g} kV, take-off {lib.toa_deg:g} deg, built {lib.built}, "
+    conv = "" if lib.converted_from is None else (f" (converted by calculation from the library measured at "
+                                                  f"{lib.converted_from:g} kV: an estimate)")
+    lines = [f"standards library: {lib.kv:g} kV{conv}, take-off {lib.toa_deg:g} deg, built {lib.built}, "
              f"{lib.n_spectra} spectra; skipped: " + (", ".join(f"{k} ({v})" for k, v in lib.skipped.items()) or "none"),
              f"{'line':6s} {'P (cps/nA)':>11s} {'spread':>7s} {'LOSO err':>8s}  standards (P relative to the median)"]
     for r in sorted(lib.refs.values(), key=lambda r: (r.z, r.family)):
@@ -443,6 +511,12 @@ def table(lib: Library) -> str:
         lo = f"{100 * r.loo_rel_err:6.1f} %" if np.isfinite(r.loo_rel_err) else "     n/a"
         stds = "  ".join(f"{k} {v:.3f}" for k, v in sorted(r.standards.items(), key=lambda kv: kv[1]))
         out = f"; left out: {', '.join(f'{k} ({v})' for k, v in r.left_out.items())}" if r.left_out else ""
+        if r.name in lib.conversion:
+            out += f"; measured value x {lib.conversion[r.name]:.3f}"
         lines.append(f"{r.name:6s} {r.p_cps_na:11.0f} {sd:>7s} {lo:>8s}  {stds}{out}")
+    lines += [f"not converted: {k} ({why})" for k, why in lib.not_converted.items()]
+    if lib.converted_from is not None:
+        lines.append(f"note: spread and LOSO err are those measured at {lib.converted_from:g} kV; the error of the "
+                     f"conversion is not in them")
     lines += [f"note: {n}" for n in lib.notes]
     return "\n".join(lines)

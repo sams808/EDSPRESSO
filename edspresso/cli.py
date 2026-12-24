@@ -120,6 +120,9 @@ def cmd_standards(args) -> int:
             print(f"no standards library ({S.library_path()})")
             return 1
         print(f"{S.library_path()}\n")
+        if args.kv is not None:  # the references the Composition tab uses at that beam energy
+            print(S.table(S.library_at(args.kv, libs)))
+            return 0
         print("\n\n".join(S.table(lib) for lib in libs))
         return 0
     if args.spec is None:
@@ -207,6 +210,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("action", choices=["build", "show"])
     p.add_argument("spec", type=Path, nargs="?", help="build: the spec file (JSON, see docs/STANDARDS.md)")
     p.add_argument("--out", type=Path, help="library file (default: standards.json in the config folder)")
+    p.add_argument("--kv", type=float, help="show: the references used at this beam energy (those of the nearest "
+                                            "library converted by calculation when none was measured there)")
     p.set_defaults(func=cmd_standards)
 
     p = sub.add_parser("gui", help="open the desktop GUI")

@@ -35,7 +35,8 @@ METHODS = [("file", "EDAX results in this file",
             "Sensitivities fitted to EDAX's own quantifications stored in the same file (no ZAF of its own)"),
            ("standards", "Standards library",
             "Pure-element references measured on standards (edspresso standards build) with the XPP matrix "
-            "correction; normalized to 100 %")]
+            "correction; normalized to 100 %. At a beam energy with no library of its own, the references of the "
+            "nearest library are converted by calculation (an estimate, said in the note)")]
 Z_C = 6
 
 _LIBS: dict = {"mtime": None, "libs": [], "error": ""}
@@ -238,7 +239,8 @@ class CompositionPanel(QWidget):
             for i, (lab, sp, proj) in enumerate(items):
                 if use_standards:
                     from ..core import standards as S
-                    lib = S.library_for(sp.hv_kv, libs, C.KV_TOLERANCE) if sp.hv_kv and sp.hv_kv > 0 else None
+                    # the library measured at this beam energy, else the nearest one converted by calculation
+                    lib = S.library_at(sp.hv_kv, libs, C.KV_TOLERANCE) if sp.hv_kv and sp.hv_kv > 0 else None
                     if lib is None:
                         have = ", ".join(f"{x.kv:g} kV" for x in libs) or "none"
                         out.append((lab, None, _LIBS["error"] or (
@@ -350,10 +352,14 @@ class CompositionPanel(QWidget):
                 tip = (f"{e.symbol} {e.family or ''}: net {e.net:.0f} ± {e.sigma:.0f} counts" if np.isfinite(e.net)
                        else f"{e.symbol}: not fitted")
                 if s is not None and comp.record.get("calibration", {}).get("matrix"):
+                    conv = comp.record["calibration"]["matrix"].get("converted_from_kv")
                     tip += (f"\nreference from {s.n} standard(s)"
+                            + (f" measured at {conv:g} kV, converted by calculation" if conv is not None else "")
                             + (f"; spread {100 * s.log_sd:.0f} %" if np.isfinite(s.log_sd) else " (no spread known)"))
                     if np.isfinite(s.loo_rel_err):
                         tip += f"; median error on the standards (leave one out) {100 * s.loo_rel_err:.0f} %"
+                    if conv is not None:
+                        tip += f"\nspread and error are those at {conv:g} kV: the conversion is not in them"
                 elif s is not None:
                     tip += (f"\ncalibrated on {s.n} EDAX analysis(es); spread {100 * s.log_sd:.0f} %"
                             if np.isfinite(s.log_sd) else f"\ncalibrated on {s.n} EDAX analysis (no spread known)")
@@ -485,9 +491,13 @@ class CompositionPanel(QWidget):
                                  for k, v in loo.items() if k.split()[0] in {e.symbol for _, c in comps
                                                                             for e in c.elements}
                                  and np.isfinite(v["leave_one_out_median_rel_err"]))
-                parts.append(f"<i>Standards library at {kv:g} kV ({n} standards): pure-element references, XPP "
+                conv = cal["matrix"].get("converted_from_kv")
+                head = (f"Standards library at {kv:g} kV ({n} standards)" if conv is None else
+                        f"Standards library measured at {conv:g} kV, converted to {kv:g} kV ({n} standards)")
+                at = "" if conv is None else f" (at {conv:g} kV)"
+                parts.append(f"<i>{head}: pure-element references, XPP "
                              f"matrix correction, normalized to 100 % (no beam current on the sample). "
-                             f"{'Median error on the standards, each predicted from the others: ' + errs + '. ' if errs else ''}"
+                             f"{'Median error on the standards, each predicted from the others' + at + ': ' + errs + '. ' if errs else ''}"
                              f"Elements neither marked nor entered as not measured (B, Li, H) are not in the total."
                              f"{' C left out (coating).' if self.leave_c.isChecked() and Z_C in self.zs else ''}"
                              f"{' Oxides: O by stoichiometry from the valence table.' if self.basis.currentData() in ('oxwt', 'oxmol') else ''}</i>")

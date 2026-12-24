@@ -150,6 +150,14 @@ Venv in `.venv` (Python 3.11, editable install `pip install -e ".[test]"`):
   Unexplained-peak candidates: an element with a second family seen goes first (`COMPANION_SIGMA`); the panel
   gives one Mark link per candidate. Spec format: `docs/STANDARDS.md`. Tests: `tests/test_matrix_standards.py` (PAP k-ratio
   database and the real standards from `local_paths.json: pap_database, standards_check`).
+  A sample at a beam energy with no library: `standards.library_at` (used by the panel) takes the nearest library
+  and `standards.converted` moves it there, each reference times the ratio of `matrix.pure_intensity` (R x 1/S x
+  f(chi) of the pure element) at the two energies; only references whose family is still `fitnet.default_family`
+  at the new energy (the others: `Library.not_converted`, element not quantified). An estimate, not validated on
+  standards at two energies: `compose` adds a warning flag (and names converted lines under overvoltage 2), the
+  record carries `matrix["converted_from_kv"]`, spreads stay those of the measured library, and a converted
+  library is never saved (`save_libraries` refuses). `edspresso standards show --kv 10` prints it. Real check:
+  `local_paths.json: standards_check.converted`.
 - Composition of any spectrum (pixel, box, lasso, Compare tab): `core/fitnet.py` (filtered least-squares net counts,
   per-spectrum energy/width refinement) + `core/composition.py` (per-element sensitivities fitted to the file's own
   EDAX net/wt pairs at one kV, leave-one-out errors; EDAX-list checks `edax_list_flags`, cached per spectrum source)

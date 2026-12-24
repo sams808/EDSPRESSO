@@ -65,8 +65,39 @@ When O is measured, the oxygen of the entry is part of the measured oxygen and i
 oxides of the measured elements are normalised to the rest. The composition CSV marks these rows in the `entered`
 column and leaves their net counts empty.
 
+## Another beam energy
+
+A sample measured at a beam energy with no library is quantified with the library nearest in beam energy, converted
+to the sample's energy (`standards.library_at`, `standards.converted`). Each reference is multiplied by
+
+    P(E) / P(E_library) = [R (1/S) f(chi)] at E / [R (1/S) f(chi)] at E_library
+
+for the pure element: the ionisations an electron makes while it slows down from the beam energy to the edge (the
+ionisation cross section integrated over the stopping power, 1/S), less the backscatter loss R, times the absorption
+factor f(chi), all from the same XPP model (`matrix.pure_intensity`). The constants of a line (fluorescence yield,
+line weight, detector efficiency) are the same at both energies and cancel. The matrix correction of the sample is
+then computed at the sample's energy, as with a measured library.
+
+- A reference is converted only when its line family is still the element's analytical line at the new energy (the
+  first of K, L, M with an overvoltage of 2). An element measured on its K line at 20 kV and fitted on its L line at
+  10 kV has no reference at 10 kV and is reported as not quantified.
+- `edspresso standards show --kv 10` prints the references used at 10 kV, the factor applied to each and the
+  references that were not converted.
+- The Composition tab and the exported record say that the references were converted and from which energy. A
+  converted line below an overvoltage of 2 is named: it is weak, and its intensity is steep in beam energy.
+- Spreads and leave-one-standard-out errors stay those measured at the library's energy. The error of the conversion
+  is not in the ± of the result.
+- A converted library is never written to `standards.json`. A library measured at the energy of the samples (`build`
+  with that `kv`) takes the place of the conversion for that energy.
+
 ## Limits
 
+- Conversion to another beam energy: an estimate. It is tested for consistency with the model (the closed form
+  against a numerical integration of the published equations, a synthetic glass) and has been compared with a
+  measurement on one standard only (one pair of lines, 10 kV against 20 kV), which is not a validation. The largest
+  errors are expected for lines below 1 keV, whose absorption correction at the higher energy is large, and for
+  lines close to their excitation threshold, where a small difference in landing energy (charging, coating) moves
+  the intensity a lot.
 - No continuum fluorescence; mass absorption coefficients from xraylib. On Pouchou and Pichoir's database of
   measured binary k-ratios the correction reproduces the compositions within 1.2 % (lines above 3 keV), 3 %
   (1 to 3 keV) and 15 % (below 1 keV, mostly rows next to an absorption edge), 1 sigma.
