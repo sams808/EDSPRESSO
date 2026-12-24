@@ -1304,7 +1304,8 @@ class MapView(DocumentView):
 
     # ================================================================== profile
     def profile_layers(self) -> list[Layer]:
-        """The layers whose profiles are shown: the maps shown in the current mode (not the electron image)."""
+        """The layers whose profiles are shown: the count maps shown in the current mode (not the electron image,
+        nor the computed layers: a depth or a backscatter coefficient is not summed across the line)."""
         if self.mode == "single":
             shown = [self.layer(self.single_key)]
         elif self.mode == "rgb":
@@ -1312,7 +1313,7 @@ class MapView(DocumentView):
         else:
             shown = [ly for ly in self.layers if ly.key not in self.hidden]
         return [ly for ly in shown if ly is not None and ly.values is not None and ly.values.ndim == 2
-                and ly.kind not in ("electron", "phases")]
+                and ly.kind not in ("electron", "phases", "depth", "bse")]
 
     def profile_series(self, scheme: str | None = None) -> tuple[np.ndarray, list[ProfileLine]]:
         """(distance µm, profiles) along the drawn line, summed over profile_width pixels across."""
@@ -1602,9 +1603,14 @@ class MapView(DocumentView):
                                                  "calculated BSE being computed"))
             else:
                 per = "per pixel" if self.bse_bin == 1 else f"per bin of {self.bse_bin} × {self.bse_bin} px"
-                parts.append(f"calculated BSE: backscatter coefficient {per} from the net maps of "
-                             f"{', '.join(self._bse.scaled)} and the whole-map composition (whole map "
-                             f"{self._bse.eta_whole:.3f}); composition contrast only, method in the tile's tooltip")
+                text = (f"calculated BSE: backscatter coefficient {per} from the net maps of "
+                        f"{', '.join(self._bse.scaled)} and the whole-map composition (whole map "
+                        f"{self._bse.eta_whole:.3f})")
+                if self._bse.held:
+                    text += f"; without a map of their own, spread evenly: {', '.join(self._bse.held)}"
+                if self._bse.n_empty:
+                    text += f"; {self._bse.n_empty} {'pixel' if self.bse_bin == 1 else 'bin'}(s) without a value"
+                parts.append(text + "; composition contrast only, method in the tile's tooltip")
         if getattr(self, "_skipped", None):
             parts.append("not mapped: " + "; ".join(self._skipped))
         if self._hidden_stored:

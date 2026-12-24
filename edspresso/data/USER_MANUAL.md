@@ -387,8 +387,11 @@ What is computed, at each pixel:
   response of a real detector. Grey levels compare within a map; the number under the cursor is the backscatter
   coefficient.
 - Taking the net counts as proportional to the concentration neglects the difference of matrix effects between the
-  phases of the map: the contrast is right in sign and order, the values are estimates. A pixel without net counts
-  has no value.
+  phases of the map: the contrast is right in sign and order, the values are estimates. A pixel without net counts,
+  or where the counting noise gives a composition that the elements of the map cannot make, has no value; the note
+  under the maps counts them. Binning leaves fewer of them.
+- The Line tool draws profiles of count maps only: the calculated BSE and the analysed depth are not in the Profile
+  tab.
 - Elements that are not marked are not in it. The data export writes it as a 32-bit TIFF.
 
 ### Tools

@@ -96,7 +96,7 @@ def test_one_element_alone_has_its_coefficient_wherever_it_has_counts(an):
                            depth=SimpleNamespace(matrix={z1: 1.0}))
     bm = maptools.bse_map(an, comp, avoid)
     nets = _pixel_nets(an, z1, avoid)
-    assert bm.eta.shape == nets.shape and bm.n_empty == int((nets <= 0).sum())
+    assert bm.eta.shape == nets.shape and bm.n_empty == int((nets <= 0).sum()) > 0
     assert np.isnan(bm.eta[nets <= 0]).all()
     assert bm.eta[nets > 0] == pytest.approx(_pap({z1: 1.0}), rel=1e-12)
     assert bm.eta_whole == pytest.approx(_pap({z1: 1.0}), rel=1e-12) and bm.held == []
@@ -128,7 +128,9 @@ def test_calculated_bse_is_its_definition_pixel_by_pixel(an, bin_px):
             c = {z: ref[z] * binned[z][i, j] / binned[z].mean() for z in (z1, z2)}
             c[B] = ref[B] * (c[z1] + c[z2]) / (ref[z1] + ref[z2])
             c[O] = sum(c[z] * o_per[z] for z in (z1, z2, B))
-            if sum(c.values()) > 0 and sum(x * math.sqrt(z) for z, x in c.items()) > 0:
+            total = sum(c.values())
+            root_z = sum(x * math.sqrt(z) for z, x in c.items()) / total if total > 0 else float("nan")
+            if math.sqrt(min(c)) <= root_z <= math.sqrt(max(c)):  # a composition the elements of the map can make
                 want[i * bin_px:(i + 1) * bin_px, j * bin_px:(j + 1) * bin_px] = _pap(c)
             else:
                 n_empty += 1
@@ -141,6 +143,29 @@ def test_calculated_bse_is_its_definition_pixel_by_pixel(an, bin_px):
     assert not np.allclose(maptools.bse_map(an, other, avoid, bin_px).eta, want, equal_nan=True)
     with pytest.raises(maptools.Cancelled):
         maptools.bse_map(an, comp, avoid, bin_px, cancelled=lambda: True)
+
+
+@pytest.mark.parametrize("bin_px", [1, 2, 4])
+def test_no_backscatter_coefficient_outside_the_elements_of_the_map(an, bin_px):
+    """Few counts per pixel and many elements: net counts are negative in many pixels. Whatever the noise does, a
+    value shown lies between the coefficients of the lightest and the heaviest element (a physical bound, from the
+    formula written in this file), and the pixels left without a value are counted and said."""
+    valences, _ = load_valences()
+    kv = float(an.spectrum.hv_kv)
+    zs = [z for z in an.spectrum.z_identified if z != O and valences.get(symbol(z)) and xlines.main_line(z, kv)]
+    assert len(zs) >= 8, zs
+    comp, ref = _comp({z: 1.0 / len(zs) for z in zs})
+    comp.elements = [SimpleNamespace(z=e.z, family=None, wt_frac=e.wt_frac, entered=False) for e in comp.elements]
+    for e in comp.elements:  # the family the app would fit for each element at this beam energy
+        e.family = xlines.main_line(e.z, kv).name.split()[1][0]
+    bm = maptools.bse_map(an, comp, list(an.spectrum.z_identified), bin_px)
+    lo, hi = _pap({min(ref): 1.0}), _pap({max(ref): 1.0})
+    finite = bm.eta[np.isfinite(bm.eta)]
+    assert finite.size and lo - 1e-8 <= finite.min() and finite.max() <= hi + 1e-8, (finite.min(), finite.max(), lo, hi)
+    n_nan_bins = int(np.isnan(bm.eta[::bin_px, ::bin_px]).sum())
+    assert bm.n_empty == n_nan_bins and (bin_px > 1 or bm.n_empty > 0)  # per pixel, the noise does make some
+    if bm.n_empty:
+        assert f"{bm.n_empty} {'pixel' if bin_px == 1 else 'bin'}(s) have no value" in bm.what
 
 
 def test_calculated_bse_says_why_it_has_nothing(an):
@@ -205,6 +230,8 @@ def test_map_view_calculated_bse_layer(monkeypatch, tmp_path):
         r, c = (int(v[0]) for v in np.nonzero(np.isfinite(ly.values)))
         assert mv._value_text(ly, r, c) == f"Calculated BSE η {ly.values[r, c]:.3f}"
         assert mv.figure_request() is not None
+        # a computed layer is not a count map: it is not summed into the profiles of the Line tool
+        assert "bse" not in [x.key for x in mv.profile_layers()] and mv.profile_layers()
         files = mv.export_data(tmp_path)
         tif = next(f for f in files if f.name.endswith("calculated_BSE.tif"))
         assert tifffile.imread(tif) == pytest.approx(ly.values.astype(np.float32), nan_ok=True)

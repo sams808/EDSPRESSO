@@ -404,6 +404,7 @@ def test_map_view_depth_layer_is_the_depth_of_the_composition_of_each_part(monke
         mv.set_mode("single")
         mv._depth_setter("depth_of", "Si K")()
         assert mv.single_key == "depth" and mv.layer("depth").title == "Depth Si K"
+        assert mv.profile_layers() == []  # a depth is not summed across a line as counts are
         w.jobs.wait(120)
         comp = C.compose(map_region_spectrum(man, 0, edge, 0, edge), zs, cal)
         assert mv.layer("depth").values[0, 0] == pytest.approx(comp.depth.of(SI).emitted_ug_cm2, rel=1e-12)

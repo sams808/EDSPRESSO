@@ -339,7 +339,7 @@ class BseMap:
     eta_whole: float  # of the composition of the whole map
     scaled: list[str]  # lines whose net map carries their element
     held: list[str]  # elements without a map of their own: kept in proportion to the others
-    n_empty: int  # pixels (or bins) without a value
+    n_empty: int  # pixels (or bins) without a value: no net counts, or counting noise gives no possible composition
 
 
 def _bin_sum(values: np.ndarray, edge_px: int) -> np.ndarray:
@@ -363,6 +363,9 @@ def bse_map(an: Analysis, comp, avoid_z, bin_px: int = 1, progress: Progress = N
     Elements without a map (entered as not measured, line above the pixel spectra) keep their proportion to the
     measured ones; O by stoichiometry is recomputed per pixel. The fractions are normalised to 1 and the coefficient
     is that of their PAP mean atomic number (`matrix.backscatter_coefficient`).
+    Net counts of a pixel scatter around zero for an element that is not there: the negative shares are kept (clipping
+    them would bias the mean), but a pixel whose mean atomic number then leaves the range of the elements of the
+    matrix is an impossible composition and has no value (NaN, counted in `n_empty`).
     It holds the composition contrast only: no topography, no channelling, no detector response."""
     from . import depth as xdepth
     from . import matrix
@@ -410,9 +413,14 @@ def bse_map(an: Analysis, comp, avoid_z, bin_px: int = 1, progress: Progress = N
         c[Z_O] = sum(c[z] * xdepth.oxygen_per_mass(z) for z in list(c))
     total = sum(c.values())
     root = sum(c[z] * np.sqrt(z) for z in c)
-    ok = (total > 0) & (root > 0)
+    ok = total > 0
+    root_z = np.full(total.shape, np.nan)  # square root of the PAP mean atomic number
+    root_z[ok] = root[ok] / total[ok]
+    with np.errstate(invalid="ignore"):
+        # between the lightest and the heaviest element (1e-9: rounding, one element alone sits on both bounds)
+        ok &= (root_z >= np.sqrt(min(c)) * (1 - 1e-9)) & (root_z <= np.sqrt(max(c)) * (1 + 1e-9))
     eta = np.full(total.shape, np.nan)
-    eta[ok] = matrix.backscatter_coefficient((root[ok] / total[ok]) ** 2)
+    eta[ok] = matrix.backscatter_coefficient(root_z[ok] ** 2)
     n_empty = int((~ok).sum())
     if bin_px > 1:
         eta = np.repeat(np.repeat(eta, bin_px, axis=0), bin_px, axis=1)[:m.n_lines, :m.n_points]
@@ -425,7 +433,8 @@ def bse_map(an: Analysis, comp, avoid_z, bin_px: int = 1, progress: Progress = N
             + f"; normalised to 1; coefficient of the PAP mean atomic number ({matrix.ETA_SOURCE}); matrix effects "
               f"between phases neglected; composition contrast only (no topography, no detector response); whole "
               f"map: {eta_whole:.3f}"
-            + (f"; {n_empty} {'pixel' if bin_px == 1 else 'bin'}(s) without net counts have no value" if n_empty else ""))
+            + (f"; {n_empty} {'pixel' if bin_px == 1 else 'bin'}(s) have no value (no net counts, or counting noise "
+               f"gives a composition outside the elements of the map)" if n_empty else ""))
     log.info("calculated BSE %s: bins of %d px, %d element map(s), %d held, %d without a value", an.h5path, bin_px,
              len(scaled), len(held), n_empty)
     return BseMap(eta, what, eta_whole, scaled, held, n_empty)
