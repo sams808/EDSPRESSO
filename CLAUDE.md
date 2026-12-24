@@ -154,7 +154,8 @@ Venv in `.venv` (Python 3.11, editable install `pip install -e ".[test]"`):
   and `standards.converted` moves it there, each reference times the ratio of `matrix.pure_intensity` (R x 1/S x
   f(chi) of the pure element) at the two energies; only references whose family is still `fitnet.default_family`
   at the new energy (the others: `Library.not_converted`, element not quantified). An estimate, not validated on
-  standards at two energies: `compose` adds a warning flag (and names converted lines under overvoltage 2), the
+  standards at two energies: `compose` adds an info flag (a quiet note: the owner asked for the conversion to be
+  applied without asking and not signalled heavily) and a warning only for converted lines under overvoltage 2, the
   record carries `matrix["converted_from_kv"]`, spreads stay those of the measured library, and a converted
   library is never saved (`save_libraries` refuses). `edspresso standards show --kv 10` prints it. Real check:
   `local_paths.json: standards_check.converted`.

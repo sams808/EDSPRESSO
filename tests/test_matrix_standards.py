@@ -223,8 +223,15 @@ def test_a_library_converted_to_another_beam_energy_recovers_a_synthetic_glass(t
     assert mat["kv"] == kv and mat["converted_from_kv"] == kv_lib and mat["near_threshold"] == []
     assert mat["conversion_factors"]["Ca K"] == pytest.approx(_pure_ratio(CA, "K", kv, kv_lib, toa), rel=1e-6)
     said = [f for f in comp.flags if "converted to" in f.message]
-    assert len(said) == 1 and said[0].level == "warning" and f"measured at {kv_lib:g} kV" in said[0].message
-    assert "threshold" not in said[0].message and "converted" in comp.record["method"]
+    assert len(said) == 1 and said[0].level == "info" and f"measured at {kv_lib:g} kV" in said[0].message  # a note
+    assert not [f for f in comp.flags if "threshold" in f.message] and "converted" in comp.record["method"]
+    # a converted line close to its excitation threshold is the only thing raised as a check
+    cal_weak = S.calibration(lib)
+    cal_weak.matrix["near_threshold"] = ["Ca K"]
+    by_level = {f.level: f.message for f in C.compose(sp, zs, cal_weak).flags
+                if "converted" in f.message}
+    assert set(by_level) == {"info", "warning"} and by_level["warning"].startswith("Ca K close to the excitation")
+    assert "threshold" not in by_level["info"]
     # control: the same numbers taken as if they had been measured at kv give another glass (the test can fail)
     wrong = C.compose(sp, zs, S.calibration(_library(kv, toa)))
     off = {e.z: e.wt_frac / GLASS[e.z] - 1 for e in wrong.elements}

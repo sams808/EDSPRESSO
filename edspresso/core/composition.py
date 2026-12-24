@@ -598,12 +598,16 @@ def compose(spec: Spectrum, zs, cal: Calibration, not_measured: list[NotMeasured
     if cal.matrix is not None and cal.matrix.get("converted_from_kv") is not None:
         weak = [n for n in cal.matrix.get("near_threshold", [])
                 if any(r.sens is not None and f"{r.symbol} {r.family}" == n for r in results.values())]
-        flags.append(Flag("warning", where,
-                          f"standards measured at {cal.matrix['converted_from_kv']:g} kV: references converted to "
-                          f"{cal.kv:g} kV by calculation, an estimate not checked on standards at this beam energy "
-                          f"(not in ±)"
-                          + (f"; {', '.join(weak)} close to the excitation threshold at {cal.kv:g} kV: weak, and "
-                             f"very sensitive to the exact beam energy" if weak else "")))
+        # the conversion is applied without asking and said as a note (the owner's choice, 2026-12-23: "just
+        # signal it, not too heavily"); only a line it makes fragile is a check
+        flags.append(Flag("info", where,
+                          f"standards measured at {cal.matrix['converted_from_kv']:g} kV, converted to "
+                          f"{cal.kv:g} kV by calculation (an estimate, not in ±)"))
+        if weak:
+            flags.append(Flag("warning", where,
+                              f"{', '.join(weak)} close to the excitation threshold at {cal.kv:g} kV: weak, and very "
+                              f"sensitive to the exact beam energy (references converted from "
+                              f"{cal.matrix['converted_from_kv']:g} kV)"))
     if total < FEW_COUNTS:
         flags.append(Flag("warning", where, f"{int(total):,} counts in this spectrum: the composition is dominated "
                                             f"by counting noise (see ±)"))

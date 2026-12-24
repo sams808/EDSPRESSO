@@ -237,7 +237,8 @@ a library: section 15.
 
 *Another beam energy.* A sample measured at a beam energy with no library of its own is quantified with the nearest
 library, its references converted to the sample's energy by calculation (how much more or less a pure element
-emits there, from the same model). The note says so and names the energy of the standards. It is an estimate: the
+emits there, from the same model). This is done without asking; a plain note under the table says so and names the
+energy of the standards. It is an estimate: the
 conversion has not been validated on standards measured at two beam energies, and its error is not in the ±. An
 element whose line changes between the two energies (Fe: K line at 20 kV, L line at 10 kV) has no reference and is
 shown as "—". A line close to its excitation threshold is named in the note: it is weak and depends strongly on
