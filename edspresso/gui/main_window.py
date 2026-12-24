@@ -973,6 +973,12 @@ class MainWindow(QMainWindow):
             self.progress.setValue(int(100 * f))
 
     # ================================================================== help
+    def _keep_tool_window(self, dlg):
+        """Hold a non-modal tool window while it is open. A closed one is deleted by Qt (WA_DeleteOnClose): asking
+        it anything then raises, which stopped every later help window from opening."""
+        import shiboken6
+        self._tool_windows = [w for w in self._tool_windows if shiboken6.isValid(w) and w.isVisible()] + [dlg]
+
     def _show_methods(self):
         p = self.project
         if p is None:
@@ -993,7 +999,7 @@ class MainWindow(QMainWindow):
         bb.rejected.connect(dlg.reject)
         lay.addWidget(bb)
         dlg.resize(700, 320)
-        self._tool_windows = [w for w in self._tool_windows if w.isVisible()] + [dlg]
+        self._keep_tool_window(dlg)
         dlg.show()
 
     def _show_quick_start(self):
@@ -1010,7 +1016,7 @@ class MainWindow(QMainWindow):
         bb.rejected.connect(dlg.reject)
         lay.addWidget(bb)
         dlg.resize(640, 520)
-        self._tool_windows = [w for w in self._tool_windows if w.isVisible()] + [dlg]
+        self._keep_tool_window(dlg)
         dlg.show()
 
     def show_manual(self):
@@ -1053,7 +1059,7 @@ class MainWindow(QMainWindow):
         bb.rejected.connect(dlg.reject)
         lay.addWidget(bb)
         dlg.resize(820, 760)
-        self._tool_windows = [w for w in self._tool_windows if w.isVisible()] + [dlg]
+        self._keep_tool_window(dlg)
         dlg.show()
         self.manual_browser = browser
 

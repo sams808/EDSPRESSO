@@ -261,6 +261,36 @@ def test_methods_and_help_windows_are_not_modal(app, win):
         d.close()
 
 
+def test_help_windows_open_again_after_one_was_closed(app, win):
+    # as a user does: Help > User manual, close it, then Quick start, the manual again, the methods text.
+    # A closed window is deleted (WA_DeleteOnClose); the list that kept it must not be asked about it afterwards.
+    import sys
+    from PySide6.QtGui import QAction
+    errors = []
+    hook, sys.excepthook = sys.excepthook, lambda *exc: errors.append(f"{exc[0].__name__}: {exc[1]}")
+    try:
+        acts = {a.text().replace("&", ""): a for a in win.findChildren(QAction)}
+        for name, title in (("User manual", "user manual"), ("Quick start", "Quick start"),
+                            ("User manual", "user manual"), ("Quick start", "Quick start")):
+            acts[name].trigger()
+            settle(app)
+            shown = [w for w in QApplication.topLevelWidgets() if isinstance(w, QDialog) and w.isVisible()]
+            assert [d for d in shown if title in d.windowTitle()], (name, errors)
+            for d in shown:
+                d.close()
+            settle(app)  # the closed window is deleted here
+        win._show_methods()
+        settle(app)
+        shown = [w for w in QApplication.topLevelWidgets() if isinstance(w, QDialog) and w.isVisible()]
+        assert any("Methods text" in d.windowTitle() for d in shown), errors
+        for d in shown:
+            d.close()
+        settle(app)
+    finally:
+        sys.excepthook = hook
+    assert not errors, errors
+
+
 def test_log_lines_are_sentences(app, win):
     text = win.details.log_view.toPlainText()
     assert "opened" in text or "read" in text
