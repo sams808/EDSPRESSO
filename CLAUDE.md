@@ -116,7 +116,8 @@ Venv in `.venv` (Python 3.11, editable install `pip install -e ".[test]"`):
   `shutdown`. Tests: `tests/test_background.py` (real-file check from `local_paths.json: background_check`).
 - Spectrum plots: wheel over the y axis or Shift + wheel zooms y (`_SpectrumBox.wheelEvent`); log scale and legend are
   remembered for all plots (settings `spectrum/log_y`, `spectrum/legend`). Tests: `tests/test_spectrum_display.py`.
-- Kept map regions (`views/map.KeptRegion`, toolbar Keep regions = settings `map/keep_regions`, or Shift while
+- Kept map regions (`views/map.KeptRegion`, Keep regions box above the selection's spectrum (`keep_box`; not in the
+  toolbar: the map toolbar must fit 1200 px on macOS in its three modes) = settings `map/keep_regions`, or Shift while
   selecting; Regions tab; `TileCanvas.set_regions`). Tests: `tests/test_map_regions.py`.
 - Annotations on maps and fields (`plot/annotations.py` model + matplotlib drawing, `gui/annotate.Annotations` menus
   and storage per dataset in settings `annotations/<sha1(source)>`, `TileCanvas.set_annotations`; export option

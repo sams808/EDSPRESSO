@@ -18,7 +18,7 @@ import numpy as np
 from matplotlib.path import Path as MplPath
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QActionGroup, QColor
-from PySide6.QtWidgets import (QAbstractItemView, QHBoxLayout, QHeaderView, QLabel, QMenu, QSizePolicy, QSplitter,
+from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QHBoxLayout, QHeaderView, QLabel, QMenu, QSizePolicy, QSplitter,
                                QTableWidget, QTableWidgetItem, QTabWidget, QToolButton, QVBoxLayout, QWidget)
 
 from ..profiles import ProfileLine, ProfilePanel
@@ -143,6 +143,13 @@ class MapView(DocumentView):
         self.sel_label = QLabel("")
         self.sel_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         head.addWidget(self.sel_label, 1)
+        self.keep_box = QCheckBox("Keep regions")
+        self.keep_box.setChecked(self.keep_regions)
+        self.keep_box.setToolTip("Each new box, lasso or pixel is kept next to the others, in its own colour, to "
+                                 "compare their spectra and compositions (or hold Shift while selecting). Regions "
+                                 "tab: rename, remove")
+        self.keep_box.toggled.connect(self._set_keep)
+        head.addWidget(self.keep_box)
         self.whole_button = QToolButton()
         self.whole_button.setText("Whole map")
         self.whole_button.setToolTip("Back to the stored sum spectrum of the whole map (Esc)")
@@ -183,8 +190,8 @@ class MapView(DocumentView):
         self.bottom = QTabWidget()
         self.bottom.addTab(spec_box, "Spectrum")
         self.bottom.addTab(self.regions_table, "Regions")
-        self.bottom.setTabToolTip(1, "Several regions kept side by side (Keep regions in the toolbar, or Shift while "
-                                     "selecting): rename, remove, compare")
+        self.bottom.setTabToolTip(1, "Several regions kept side by side (Keep regions in the Spectrum tab, or Shift "
+                                     "while selecting): rename, remove, compare")
         self.bottom.addTab(self.profile_panel, "Profile")
         self.bottom.addTab(self.composition, "Composition")
         self.bottom.setTabToolTip(3, "Composition of the selection (wt %, at %, oxide wt %, oxide mol %), calibrated on "
@@ -228,10 +235,6 @@ class MapView(DocumentView):
         self.display_menu.aboutToShow.connect(self._fill_display_menu)
         self.toolbar.addSeparator()
         self.tool_group = self.tb_choice(TOOLS, "pick", self._set_tool)
-        self.keep_action = self.tb_action(
-            "Keep regions", "Each new box, lasso or pixel is kept next to the others, in its own colour, to compare "
-            "their spectra and compositions (or hold Shift while selecting). Regions tab: rename, remove",
-            self._set_keep, checkable=True, checked=self.keep_regions)
         self.tb_spacer()
         self.tb_action("Export…", "Figure of what is shown, with a live preview (Ctrl+E)", self._export)
         self._mode_controls()
@@ -769,8 +772,8 @@ class MapView(DocumentView):
         t.blockSignals(True)
         if not self.kept:
             t.setRowCount(1)
-            it = QTableWidgetItem("No kept region. Turn on Keep regions (toolbar), or hold Shift while drawing a box "
-                                  "or a lasso, to keep several regions side by side")
+            it = QTableWidgetItem("No kept region. Turn on Keep regions (Spectrum tab), or hold Shift while drawing "
+                                  "a box or a lasso, to keep several regions side by side")
             it.setFlags(Qt.ItemFlag.ItemIsEnabled)
             t.setItem(0, 0, it)
             for c in range(1, t.columnCount()):

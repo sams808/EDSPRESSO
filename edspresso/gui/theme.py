@@ -167,7 +167,7 @@ QHeaderView::section {{ background: {t.alt}; color: {t.ink}; border: 0; border-r
 #cursor_readout {{ color: {t.ink}; }}
 QToolBar#main_toolbar {{ spacing: 6px; border: 0; }}
 QToolBar#view_toolbar {{ spacing: 4px; border: 0; border-bottom: 1px solid {t.line}; padding: 2px 4px; }}
-QToolBar#view_toolbar QToolButton {{ padding: 3px 8px; border-radius: 4px; }}
+QToolBar#view_toolbar QToolButton {{ padding: 3px 6px; border-radius: 4px; }}
 QToolBar#view_toolbar QToolButton:checked {{ background: {t.select}; color: {t.select_ink}; }}
 QToolBar#view_toolbar QToolButton:hover {{ background: {t.alt}; }}
 QTabWidget#documents::pane {{ border: 0; border-top: 1px solid {t.line}; }}

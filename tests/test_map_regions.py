@@ -99,13 +99,13 @@ def test_spectrum_export_and_compare_take_every_shown_region(app, win):
 @pytest.mark.parametrize("on", [True, False])
 def test_keep_toggle_is_remembered(app, win, on):
     mv, an = _map_view(win, app)
-    mv.keep_action.setChecked(on)
+    mv.keep_box.setChecked(on)
     from edspresso.gui.views.map import MapView
     mv2 = MapView(win, mv.project, an)  # the next map opened
     try:
-        assert mv2.keep_regions is on and mv2.keep_action.isChecked() is on
+        assert mv2.keep_regions is on and mv2.keep_box.isChecked() is on
     finally:
-        mv.keep_action.setChecked(False)
+        mv.keep_box.setChecked(False)
         mv2.shutdown()
         mv2.deleteLater()
         settle(app)

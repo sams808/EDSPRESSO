@@ -124,13 +124,16 @@ def test_no_clipped_or_hidden_controls(app, win, size):
     problems, checked = [], 0
     for v in views:
         win.docs.setCurrentWidget(v)
-        settle(app)
-        ext = v.toolbar.findChild(QToolButton, "qt_toolbar_ext_button")
-        if ext is not None and ext.isVisible():  # actions pushed into the » overflow menu
-            problems.append(f"{v.kind} toolbar overflows at {size}")
-        n, pr = _clipped(v, v.width())
-        checked += n
-        problems += [f"{v.kind}: {x}" for x in pr]
+        for mode in (("grid", "single", "rgb") if v.kind == "map" else ("",)):  # each map mode has its own buttons
+            if mode:
+                v.set_mode(mode)
+            settle(app)
+            ext = v.toolbar.findChild(QToolButton, "qt_toolbar_ext_button")
+            if ext is not None and ext.isVisible():  # actions pushed into the » overflow menu
+                problems.append(f"{v.kind} {mode} toolbar overflows at {size}")
+            n, pr = _clipped(v, v.width())
+            checked += n
+            problems += [f"{v.kind} {mode}: {x}" for x in pr]
     win.el_dock.raise_()
     settle(app)
     scroll = win.el_dock.widget()

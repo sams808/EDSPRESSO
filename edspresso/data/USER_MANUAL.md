@@ -304,12 +304,11 @@ of dragged levels, background subtraction, and in Single mode the map over the e
 - **Box**: drag a rectangle for the summed spectrum of its pixels.
 - **Lasso**: draw around a region for the summed spectrum of the pixels inside.
 - **Line**: draw a line for the profile of the shown maps along it (Profile tab).
-- **Keep regions**: each new box, lasso or pixel is kept next to the others instead of replacing the last one.
-  Holding **Shift** while drawing keeps one region with the toggle off.
 
 The spectrum of the selection appears under the maps, with the whole-map spectrum scaled to the same live time in
-grey. **Whole map** (Esc) returns to the stored sum spectrum (kept regions stay). **→ Compare** sends the shown
-spectra to the Compare tab.
+grey. **Keep regions** (box above that spectrum): each new box, lasso or pixel is kept next to the others instead of
+replacing the last one; holding **Shift** while drawing keeps one region with the box unticked. **Whole map** (Esc)
+returns to the stored sum spectrum (kept regions stay). **→ Compare** sends the shown spectra to the Compare tab.
 
 Kept regions are named R1, R2… and each has its own colour: its outline and name on every map, its curve in the
 spectrum, its column in the Composition tab. The **Regions** tab lists them (pixels, counts, what was selected):
