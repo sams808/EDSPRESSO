@@ -113,6 +113,18 @@ class MapView(DocumentView):
         self._depth_progress = 0.0
         self._depth_error = ""
         self._depth_job = None  # the background job computing the depth map
+        from ..widgets import settings
+        try:  # the calculated BSE layer: pixels per bin (1, 2, 4), 0 = off; remembered for every map
+            self.bse_bin = int(settings().value("map/calculated_bse", 0))
+        except (TypeError, ValueError):
+            self.bse_bin = 0
+        if self.bse_bin not in maptools.BSE_BINS:
+            self.bse_bin = 0
+        self._bse: maptools.BseMap | None = None
+        self._bse_sig = None  # what the calculated BSE (or the one being computed) is computed from
+        self._bse_progress = 0.0
+        self._bse_error = ""
+        self._bse_job = None
         self._sel_mask = None  # pixels of the temporary selection when it is a mask
         from ..plotkit import region_display
         self.spec_norm, self.spec_offset = region_display()  # how the spectra of the Spectrum tab are drawn together
@@ -189,6 +201,8 @@ class MapView(DocumentView):
         self.composition.inputs_changed.connect(self._depth_refresh)
         self.composition.density_changed.connect(self._depth_show)
         workspace.cancel_button.clicked.connect(self._depth_show)  # Cancel stops the depth map too: say so on its tile
+        self.composition.inputs_changed.connect(self._bse_refresh)
+        workspace.cancel_button.clicked.connect(self._bse_show)
         self.regions_table = QTableWidget(0, 4)
         self.regions_table.setHorizontalHeaderLabels(["Region", "Pixels", "Counts", "What"])
         self.regions_table.verticalHeader().setVisible(False)
@@ -298,6 +312,21 @@ class MapView(DocumentView):
         a.setEnabled(self.m.electron_image is not None)
         a.setToolTip("Single view: the map added over the electron image (display only)")
         menu.addSeparator()
+        sub = menu.addMenu("Calculated BSE")
+        sub.setToolTipsVisible(True)
+        sub.setToolTip("An image like a backscattered-electron image, computed from the spectra of the map: the "
+                       "backscatter coefficient of the composition at each pixel (heavier = brighter). Composition "
+                       "contrast only; method and entries of the Composition tab")
+        g5 = QActionGroup(sub)
+        tips = {0: "No calculated image", 1: "One value per pixel: full detail, the most noise",
+                2: "Net counts summed over 2 × 2 pixels first: half the noise",
+                4: "Net counts summed over 4 × 4 pixels first: a quarter of the noise"}
+        for key, text in [(0, "Off")] + list(maptools.BSE_BINS.items()):
+            a = sub.addAction(text, lambda k=key: self.set_bse(k))
+            a.setCheckable(True)
+            a.setChecked(self.bse_bin == key)
+            a.setToolTip(tips[key])
+            g5.addAction(a)
         sub = menu.addMenu("Analysed depth")
         sub.setToolTipsVisible(True)
         sub.setToolTip("A map of the depth the X-rays come from, computed from the composition found at each place "
@@ -432,6 +461,10 @@ class MapView(DocumentView):
             self.canvas.update_tile(spec)
 
     def _pending_text(self, kind: str) -> str:
+        if kind == "bse":
+            if self._bse_stopped():
+                return "stopped: choose it again in Display ▾ > Calculated BSE"
+            return self._bse_error or f"computing {100 * self._bse_progress:.0f} %"
         if kind != "depth":
             return f"computing {100 * self._progress:.0f} %"
         if self._depth_stopped():
@@ -463,6 +496,96 @@ class MapView(DocumentView):
             return
         self.user_levels.pop("depth", None)
         self.layers = [self._depth_layer() if ly.kind == "depth" else ly for ly in self.layers]
+        self.redraw(keep_view=True)
+        self._note()
+
+    # ================================================================== calculated BSE
+    def set_bse(self, bin_px: int):
+        """Show the calculated BSE layer with bins of bin_px pixels (1, 2, 4), or hide it (0)."""
+        from ..widgets import settings
+        self.bse_bin = int(bin_px) if int(bin_px) in maptools.BSE_BINS else 0
+        settings().setValue("map/calculated_bse", self.bse_bin)
+        self.user_levels.pop("bse", None)
+        if self.bse_bin and self.mode == "single":
+            self.single_key = "bse"
+        if self._bse_stopped():  # stopped with Cancel: asking again computes it
+            self._bse_sig = None
+        self.rebuild()
+        self.touched.emit()
+
+    def _bse_stopped(self) -> bool:
+        return self._bse is None and self._bse_job is not None and self._bse_job.cancelled()
+
+    def _bse_start(self) -> bool:
+        """Start the calculated BSE when it is shown and what it is computed from changed; True when it started."""
+        job = f"bse:{self.key()}"
+        if not self.bse_bin:
+            if self._bse is None and self._bse_sig is not None:  # being computed for nothing
+                self.ws.jobs.cancel(job)
+                self._bse_sig = None
+            return False
+        compose, sig = self.composition.composer(self.project)
+        an, avoid, bin_px = self.an, self._avoid(), self.bse_bin
+        sig = (sig, bin_px, tuple(avoid))
+        if sig == self._bse_sig:
+            return False
+        self.ws.jobs.cancel(job)
+        self._bse, self._bse_sig, self._bse_progress, self._bse_error = None, sig, 0.0, ""
+
+        def work(progress, cancelled):
+            comp, why = compose(an.spectrum)  # the composition of the whole map, as the Composition tab gives it
+            if comp is None:
+                return why or "no composition of the whole map"
+            try:
+                return maptools.bse_map(an, comp, avoid, bin_px, progress, cancelled)
+            except ValueError as exc:
+                return str(exc)
+
+        def done(result, sig=sig):
+            if sig != self._bse_sig:
+                return
+            if isinstance(result, str):
+                self._bse_error = f"no calculated BSE: {result}"
+                self.message.emit(f"Could not compute the BSE image: {result}")
+            else:
+                self._bse = result
+            self._bse_show()
+
+        def error(text, sig=sig):
+            if sig != self._bse_sig:
+                return
+            self._bse_error = f"no calculated BSE: {text}"
+            self._bse_show()
+            self.message.emit(f"Could not compute the BSE image: {text}")
+
+        self._bse_job = self.ws.jobs.submit(job, "Calculated BSE image", work, done, error, self._bse_progressed)
+        return True
+
+    def _bse_refresh(self, *_):
+        """Something the calculated BSE is computed from may have changed (elements, method, entries)."""
+        if self._bse_start():
+            self._bse_show()
+
+    def _bse_progressed(self, f: float):
+        self._bse_progress = f
+        if self._bse is None and "bse" in self.canvas.tiles:
+            spec = self.canvas.tiles["bse"].spec
+            spec.pending_text = self._pending_text("bse")
+            self.canvas.update_tile(spec)
+
+    def _bse_layer(self) -> Layer:
+        b = self._bse
+        note = b.what if b is not None else ("backscatter coefficient of the composition at each pixel, computed "
+                                             "from the spectra of the map")
+        return Layer("bse", "Calculated BSE", "bse", "backscatter coefficient", note,
+                     values=None if b is None else b.eta)
+
+    def _bse_show(self, *_):
+        """Put the calculated BSE layer as it is now into the shown layers."""
+        if not self.bse_bin or not any(ly.kind == "bse" for ly in self.layers):
+            return
+        self.user_levels.pop("bse", None)
+        self.layers = [self._bse_layer() if ly.kind == "bse" else ly for ly in self.layers]
         self.redraw(keep_view=True)
         self._note()
 
@@ -553,6 +676,8 @@ class MapView(DocumentView):
                 ly.values = self._cache[ly.key]
         if self.depth_of:
             out.append(self._depth_layer())
+        if self.bse_bin:  # next to the electron image it is compared with
+            out.insert(1 if out and out[0].kind == "electron" else 0, self._bse_layer())
         return out
 
     def stored_zs(self) -> list[int]:
@@ -567,6 +692,7 @@ class MapView(DocumentView):
     def rebuild(self):
         """Layers changed (marks, net, bands): rebuild the list, start any cube pass, redraw."""
         self._depth_start()
+        self._bse_start()
         self.layers = self._build_layers()
         keys = [ly.key for ly in self.layers]
         el = [ly.key for ly in self.element_layers()]
@@ -598,7 +724,7 @@ class MapView(DocumentView):
     def _layers_progress(self, f: float):
         self._progress = f
         for ly in self.layers:
-            if ly.values is None and ly.kind != "depth" and ly.key in self.canvas.tiles:
+            if ly.values is None and ly.kind not in ("depth", "bse") and ly.key in self.canvas.tiles:
                 spec = self.canvas.tiles[ly.key].spec
                 spec.pending_text = f"computing {100 * f:.0f} %"
                 self.canvas.update_tile(spec)
@@ -628,8 +754,8 @@ class MapView(DocumentView):
         return pal[(len(els.zs) + i) % len(pal)]
 
     def _cmap_for(self, ly: Layer, scheme: str | None = None):
-        if ly.kind == "electron" or (ly.kind == "total" and self.cmap_name == "element"):
-            return "gray", None
+        if ly.kind in ("electron", "bse") or (ly.kind == "total" and self.cmap_name == "element"):
+            return "gray", None  # the calculated BSE is read against the electron image: grey like it
         if ly.kind == "total":
             return self.cmap_name, None
         if ly.kind == "depth":  # not an element's map: no element colour
@@ -763,6 +889,8 @@ class MapView(DocumentView):
         v = ly.values[r, c]
         if ly.kind == "depth":
             return f"{ly.title} {v:.3g} {ly.unit}" if np.isfinite(v) else f"{ly.title}: no value here"
+        if ly.kind == "bse":
+            return f"{ly.title} η {v:.3f}" if np.isfinite(v) else f"{ly.title}: no value here"
         return f"{ly.title} {v:.4g}" if ly.kind == "net" else f"{ly.title} {v:g}"
 
     def _hover(self, key: str, x: float, y: float):
@@ -1041,6 +1169,7 @@ class MapView(DocumentView):
         self.composition.set_inputs([(name, sp, self.project) for _, name, sp, _ in self.shown_spectra()],
                                     self.ws.elements.zs)
         self._depth_refresh()  # the depth map is computed from the tab's elements
+        self._bse_refresh()
 
     def whole_map(self):
         """Back to the stored sum spectrum (the temporary selection goes; kept regions stay)."""
@@ -1467,6 +1596,15 @@ class MapView(DocumentView):
                 if self.depth_by == "regions" and not dm.n_parts:
                     text = "depth map by kept region: no kept region yet (Keep regions, or Shift while selecting)"
                 parts.append(text)
+        if self.bse_bin:
+            if self._bse is None:
+                parts.append(self._bse_error or ("calculated BSE stopped" if self._bse_stopped() else
+                                                 "calculated BSE being computed"))
+            else:
+                per = "per pixel" if self.bse_bin == 1 else f"per bin of {self.bse_bin} × {self.bse_bin} px"
+                parts.append(f"calculated BSE: backscatter coefficient {per} from the net maps of "
+                             f"{', '.join(self._bse.scaled)} and the whole-map composition (whole map "
+                             f"{self._bse.eta_whole:.3f}); composition contrast only, method in the tile's tooltip")
         if getattr(self, "_skipped", None):
             parts.append("not mapped: " + "; ".join(self._skipped))
         if self._hidden_stored:
@@ -1499,6 +1637,7 @@ class MapView(DocumentView):
     def shutdown(self):
         self.ws.jobs.cancel(f"layers:{self.key()}")
         self.ws.jobs.cancel(f"depth:{self.key()}")
+        self.ws.jobs.cancel(f"bse:{self.key()}")
         self.ws.jobs.cancel(f"sel:{self.key()}")
         self.ws.jobs.cancel(f"fit:areas:{id(self)}")
         for r in self.kept:
@@ -1591,6 +1730,12 @@ class MapView(DocumentView):
                 files += write_array_tiff(arr, folder / f"{stem}_{safe_name(ly.title)}.tif", self.px, self.py,
                                           {"source": self.m.source, "quantity": ly.unit, "definition": ly.note,
                                            "origin": "recomputed from the spectrum cube"})
+            if ly.kind == "bse" and ly.values is not None:  # float32; NaN = no value
+                files += write_array_tiff(ly.values.astype(np.float32), folder / f"{stem}_calculated_BSE.tif",
+                                          self.px, self.py,
+                                          {"source": self.m.source, "quantity": "backscatter coefficient (calculated)",
+                                           "definition": ly.note, "origin": "computed from the spectrum cube and "
+                                           "the composition of the whole map (pixels without a value are NaN)"})
             if ly.kind == "depth" and ly.values is not None:  # float32: 7 digits; NaN = no value
                 files += write_array_tiff(ly.values.astype(np.float32), folder / f"{stem}_{safe_name(ly.title)}.tif",
                                           self.px, self.py,

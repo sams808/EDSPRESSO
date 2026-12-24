@@ -134,6 +134,18 @@ def _inv_stopping(comp: dict[int, float], z: int, family: str, e0_kev: float) ->
     return (u0 / (v0 * big_m)) * tmp
 
 
+ETA_SOURCE = ("Pouchou & Pichoir, in Electron Probe Quantitation (Heinrich & Newbury eds., Plenum 1991), as in NIST "
+              "EPQ BackscatterCoefficient.PouchouAndPichoir91")
+
+
+def backscatter_coefficient(mean_zb):
+    """Backscatter coefficient from the PAP mean atomic number (sum C_i sqrt(Z_i))^2: the formula of `_eta`, for a
+    float or an array of mean atomic numbers (a map)."""
+    import numpy as np
+    zp = np.asarray(mean_zb, dtype=np.float64)
+    return 1.75e-3 * zp + 0.37 * (1.0 - np.exp(-0.015 * zp ** 1.3))
+
+
 def _backscatter_r(comp: dict[int, float], z: int, family: str, e0_kev: float) -> float:
     """Backscatter loss factor R (Pouchou & Pichoir 1991, EPQ BackscatterFactor.Pouchou1991)."""
     eta = _eta(comp)

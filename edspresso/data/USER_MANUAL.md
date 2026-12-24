@@ -351,6 +351,7 @@ under the view lists any stored maps hidden because their element is not marked.
 | Background-subtracted maps (Display ▾) | recomputed: window minus a background from line-free side windows, per pixel; can be negative |
 | Energy bands | Shift + drag on the map's spectrum: the counts in that band, per pixel |
 | Analysed depth (Display ▾) | computed from the composition of each block of pixels or kept region (section 5, *Analysed depth*) |
+| Calculated BSE (Display ▾) | computed: the backscatter coefficient of the composition at each pixel (*Calculated BSE* below) |
 | Total counts, electron image, APEX phases | the file, as stored |
 
 Maps recomputed from the cube are made in the background, all in one pass, with progress in the status bar.
@@ -358,8 +359,37 @@ Maps recomputed from the cube are made in the background, all in one pass, with 
 ### Display ▾
 
 The colour table (element colour, viridis, inferno, cividis, grey), the contrast (0.5–99.5 % or min–max), the reset
-of dragged levels, background subtraction, in Single mode the map over the electron image, and the **Analysed
-depth** layer (a line or the electron range; by blocks of pixels or by kept region).
+of dragged levels, background subtraction, in Single mode the map over the electron image, the **Calculated BSE**
+layer (per pixel, or pixels binned 2 × 2 or 4 × 4) and the **Analysed depth** layer (a line or the electron range;
+by blocks of pixels or by kept region).
+
+### Calculated BSE
+
+The electron image stored with a map is the one of the detector that was active, often the secondary-electron
+detector. Display ▾ > **Calculated BSE** adds an image computed from the spectra of the map that shows what a
+backscattered-electron image shows of the composition: heavier places are brighter. It appears next to the
+electron image, in grey, and the choice is remembered for the next maps.
+
+What is computed, at each pixel:
+
+1. The composition of the whole map is taken from the Composition tab (its method, its marked elements, its Not
+   measured entries).
+2. Each measured element's share is scaled by its background-subtracted map divided by the mean of that map: a
+   pixel with twice the mean net counts of an element holds twice the whole-map share of it.
+3. Oxygen follows the cations by stoichiometry when it is not quantified itself; an element typed as not measured
+   keeps its proportion to the measured ones.
+4. The shares are normalised to 1, and the value shown is the backscatter coefficient of that composition (Pouchou
+   & Pichoir 1991, the model of the matrix correction).
+
+- **Per pixel** has the full detail and the most noise. **Pixels binned 2 × 2** or **4 × 4** sum the net counts of
+  the bin first: half or a quarter of the noise, coarser detail.
+- It is the composition contrast only: no relief, no shadowing, no crystal-orientation contrast, and not the
+  response of a real detector. Grey levels compare within a map; the number under the cursor is the backscatter
+  coefficient.
+- Taking the net counts as proportional to the concentration neglects the difference of matrix effects between the
+  phases of the map: the contrast is right in sign and order, the values are estimates. A pixel without net counts
+  has no value.
+- Elements that are not marked are not in it. The data export writes it as a 32-bit TIFF.
 
 ### Tools
 
@@ -595,6 +625,10 @@ beam energy of the sample. Later versions convert the nearest library by calcula
 
 **A pixel's spectrum is too small to see next to the whole map.** Right-click the spectrum > Scale > Each to its
 highest peak, and Stack spectra to separate the curves (section 7, Tools).
+
+**My map only has the secondary-electron image. Can I get a backscattered-electron image?** Not the recorded one, but
+Display ▾ > Calculated BSE computes the composition contrast of one from the spectra of the map (section 7,
+*Calculated BSE*).
 
 **How deep does my analysis go?** Composition tab > Basis ▾ > Analysed depth, with the Density of the sample for
 micrometres; on a map, Display ▾ > Analysed depth (section 5, *Analysed depth*).

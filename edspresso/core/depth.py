@@ -120,22 +120,27 @@ class Depths:
                                     **({"note": ln.note} if ln.note else {})} for ln in self.lines}}
 
 
+def oxygen_per_mass(z: int) -> float:
+    """Mass of oxygen bound to a unit mass of an element in its oxide of the valence table (0: no valence set)."""
+    from .quant import Z_O, load_valences, oxide_formula
+    valences, _ = load_valences()
+    v = valences.get(symbol(z))
+    if not v or z == Z_O:
+        return 0.0
+    _, x, y = oxide_formula(symbol(z), int(v))
+    return y * xlines.atomic_weight(Z_O) / (x * xlines.atomic_weight(z))
+
+
 def sample_matrix(wt: dict[int, float]) -> tuple[dict[int, float], list[str]]:
     """The matrix of a quantified spectrum: its mass fractions {Z: w} (measured and entered elements), with O added
     by stoichiometry from the valence table when O is not among them. Returns it normalised, and what was done."""
-    from .quant import Z_O, load_valences, oxide_formula
+    from .quant import Z_O
     comp = {int(z): float(w) for z, w in wt.items() if w and w > 0}
     if not comp:
         raise ValueError("no quantified element: no matrix to compute a depth in")
     notes = []
     if Z_O not in comp:
-        valences, _ = load_valences()
-        a_o, o = xlines.atomic_weight(Z_O), 0.0
-        for z, w in comp.items():
-            v = valences.get(symbol(z))
-            if v:
-                _, x, y = oxide_formula(symbol(z), int(v))
-                o += w * y * a_o / (x * xlines.atomic_weight(z))
+        o = sum(w * oxygen_per_mass(z) for z, w in comp.items())
         if o > 0:
             comp[Z_O] = o
             notes.append("O not quantified: added to the matrix by stoichiometry from the valence table")

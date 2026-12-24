@@ -186,6 +186,15 @@ Venv in `.venv` (Python 3.11, editable install `pip install -e ".[test]"`):
   (`composition_panel.compose_spectrum`, `CompositionPanel.composer`), job `depth:<view>`, recomputed when its
   signature (elements, method, entries, blocks or regions) changes. NaN = no value. Flat homogeneous bulk assumed.
   Tests: `tests/test_depth.py`.
+- Calculated BSE layer of a map (key and kind "bse", Display > Calculated BSE, setting `map/calculated_bse` = pixels
+  per bin 1 / 2 / 4, 0 = off): `maptools.bse_map(an, comp, avoid_z, bin_px)` -> `BseMap`. comp = composition of the
+  whole-map spectrum by the Composition tab's routine (`CompositionPanel.composer`); each measured element's mass
+  fraction (`comp.depth.matrix`) times its net map (`net_layer`) over the map mean, O by stoichiometry per pixel
+  when not quantified (`depth.oxygen_per_mass`), entered elements kept in proportion, normalised, then
+  `matrix.backscatter_coefficient` of the PAP mean atomic number. Composition contrast only; matrix effects
+  between phases neglected. Job `bse:<view>` (returns the map or the reason as text), recomputed when its
+  signature (composer, bins, avoided elements) changes; grey like the electron image; NaN = no value. Tests:
+  `tests/test_calculated_bse.py`.
 - `edspresso/batch.py`: operations shared by CLI and GUI (spectra/quant/ROI exports, series ROIs)
 - `edspresso/data/`: package defaults (`edspresso.mplstyle`, `oxide_valences.json`); user overrides of the same
   name in the config folder (`%APPDATA%\edspresso`, `~/Library/Application Support/edspresso` on macOS,

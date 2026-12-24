@@ -14,6 +14,7 @@ from typing import Callable
 
 import numpy as np
 
+from ..io.elements import symbol
 from ..io.mapline import MapData
 from ..io.model import Analysis
 from . import lines as xlines
@@ -322,3 +323,109 @@ def depth_map_regions(an: Analysis, composer, regions, progress: Progress = None
             progress((i + 1) / len(regions))
     log.info("depth map %s: %s, %d region(s) without a depth", an.h5path, dm.what, len(dm.failed))
     return dm
+
+
+# ------------------------------------------------------------------------------------------------ calculated BSE
+BSE_BINS = {1: "Per pixel", 2: "Pixels binned 2 × 2", 4: "Pixels binned 4 × 4"}
+
+
+@dataclass
+class BseMap:
+    """Backscatter coefficient computed over a map (composition contrast of a backscattered-electron image).
+    NaN where there is no value (no net counts in the pixel)."""
+
+    eta: np.ndarray  # (n_lines, n_points)
+    what: str  # how it was computed, in words: the record
+    eta_whole: float  # of the composition of the whole map
+    scaled: list[str]  # lines whose net map carries their element
+    held: list[str]  # elements without a map of their own: kept in proportion to the others
+    n_empty: int  # pixels (or bins) without a value
+
+
+def _bin_sum(values: np.ndarray, edge_px: int) -> np.ndarray:
+    """Sums over edge x edge bins (the last row and column of bins are smaller when the map is not a multiple)."""
+    v = np.asarray(values, dtype=np.float64)
+    if edge_px == 1:
+        return v
+    by_row = np.add.reduceat(v, np.arange(0, v.shape[0], edge_px), axis=0)
+    return np.add.reduceat(by_row, np.arange(0, v.shape[1], edge_px), axis=1)
+
+
+def bse_map(an: Analysis, comp, avoid_z, bin_px: int = 1, progress: Progress = None,
+            cancelled: Cancel = None) -> BseMap:
+    """Backscatter coefficient at every pixel of a map, from its spectra.
+
+    comp: the composition of the whole-map spectrum (`core.composition.Composition` with its `depth.matrix`: mass
+    fractions of the measured and entered elements, O by stoichiometry when O is not quantified).
+    Per pixel (or bin of pixels), each measured element's mass fraction is the whole-map one times its net map
+    (window minus side-window background, `net_layer`) over that map's mean: intensity taken as proportional to
+    concentration, the whole map being the standard (matrix effects between the phases of the map are neglected).
+    Elements without a map (entered as not measured, line above the pixel spectra) keep their proportion to the
+    measured ones; O by stoichiometry is recomputed per pixel. The fractions are normalised to 1 and the coefficient
+    is that of their PAP mean atomic number (`matrix.backscatter_coefficient`).
+    It holds the composition contrast only: no topography, no channelling, no detector response."""
+    from . import depth as xdepth
+    from . import matrix
+    from .quant import Z_O
+    if bin_px not in BSE_BINS:
+        raise ValueError(f"bins of {bin_px} px")
+    m = an.map_data
+    ref = dict(getattr(getattr(comp, "depth", None), "matrix", None) or {})
+    if not ref:
+        raise ValueError("no composition of the whole map to scale the element maps on")
+    beam_kev = float(an.spectrum.hv_kv)
+    found = {e.z: e for e in comp.elements if e.wt_frac and e.z in ref}
+    layers: dict[int, Layer] = {}
+    held: list[str] = []
+    for z, e in found.items():
+        line = xlines.main_line(z, beam_kev, family=e.family) if (e.family and not e.entered) else None
+        if line is None:
+            held.append(f"{symbol(z)} (entered, not measured)" if e.entered else f"{symbol(z)} (no line)")
+            continue
+        try:
+            layers[z] = net_layer(an, line, avoid_z)
+        except ValueError:
+            held.append(f"{symbol(z)} (line above the pixel spectra)")
+    if not layers:
+        raise ValueError("no element of the composition has a line in the pixel spectra")
+    compute_layers(m, list(layers.values()), progress, cancelled)
+    c: dict[int, np.ndarray] = {}
+    scaled: list[str] = []
+    for z, ly in layers.items():
+        n = _bin_sum(ly.values, bin_px)
+        mean = float(n.mean())
+        if not mean > 0:
+            held.append(f"{symbol(z)} (no net counts in its window)")
+            continue
+        c[z] = ref[z] * n / mean
+        scaled.append(ly.title.removesuffix(" net"))
+    if not c:
+        raise ValueError("no element map holds net counts")
+    share = sum(c.values()) / sum(ref[z] for z in c)  # the measured elements, relative to the whole map
+    o_by_stoichiometry = Z_O in ref and Z_O not in found
+    for z in ref:
+        if z not in c and not (z == Z_O and o_by_stoichiometry):
+            c[z] = ref[z] * share
+    if o_by_stoichiometry:
+        c[Z_O] = sum(c[z] * xdepth.oxygen_per_mass(z) for z in list(c))
+    total = sum(c.values())
+    root = sum(c[z] * np.sqrt(z) for z in c)
+    ok = (total > 0) & (root > 0)
+    eta = np.full(total.shape, np.nan)
+    eta[ok] = matrix.backscatter_coefficient((root[ok] / total[ok]) ** 2)
+    n_empty = int((~ok).sum())
+    if bin_px > 1:
+        eta = np.repeat(np.repeat(eta, bin_px, axis=0), bin_px, axis=1)[:m.n_lines, :m.n_points]
+    eta_whole = float(matrix.backscatter_coefficient(sum(w * np.sqrt(z) for z, w in ref.items()) ** 2))
+    what = (f"backscatter coefficient per {'pixel' if bin_px == 1 else f'bin of {bin_px} × {bin_px} px (net counts summed)'}"
+            f": mass fractions of the whole-map composition, each scaled by its net map over the map mean "
+            f"({', '.join(scaled)})"
+            + (f"; kept in proportion: {', '.join(held)}" if held else "")
+            + ("; O by stoichiometry at each pixel" if o_by_stoichiometry else "")
+            + f"; normalised to 1; coefficient of the PAP mean atomic number ({matrix.ETA_SOURCE}); matrix effects "
+              f"between phases neglected; composition contrast only (no topography, no detector response); whole "
+              f"map: {eta_whole:.3f}"
+            + (f"; {n_empty} {'pixel' if bin_px == 1 else 'bin'}(s) without net counts have no value" if n_empty else ""))
+    log.info("calculated BSE %s: bins of %d px, %d element map(s), %d held, %d without a value", an.h5path, bin_px,
+             len(scaled), len(held), n_empty)
+    return BseMap(eta, what, eta_whole, scaled, held, n_empty)
