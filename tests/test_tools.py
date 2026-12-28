@@ -334,9 +334,17 @@ def test_tools_menu_undoes_marks_and_offers_the_sets(app, win):
     win.act_redo_marks.trigger()
     assert win.elements.zs == [SI, O]
     ep.save_set("Selenide test", [SE, NA])
+    ep.save_set("Settings of the glass run", [SI, O])  # macOS moves an entry that starts like this, unless told not to
     try:
         win.elements.set(before)
         ep.store_file_marks(p.path, [SI, O])  # as left by an earlier session
+        win._fill_sets_menu()
+        from PySide6.QtGui import QAction
+        from edspresso.gui.main_window import menu_actions
+        made = menu_actions(win.sets_menu)
+        assert any(a.text().startswith("Settings of the glass run") for a in made) and len(made) >= 6
+        assert all(a.menuRole() == QAction.MenuRole.NoRole for a in made), [a.text() for a in made]
+        ep.remove_set("Settings of the glass run")
         win._fill_sets_menu()
         texts = [a.text() for a in win.sets_menu.actions() if a.text()]
         assert any(t.startswith(f"Marked last with {p.path.name}: Si O") for t in texts)
@@ -349,6 +357,7 @@ def test_tools_menu_undoes_marks_and_offers_the_sets(app, win):
         assert win.elements.zs == [SI, O]
     finally:
         ep.remove_set("Selenide test")
+        ep.remove_set("Settings of the glass run")
     win._fill_sets_menu()
     assert not any(a.text().startswith("Selenide test") for a in win.sets_menu.actions())
 

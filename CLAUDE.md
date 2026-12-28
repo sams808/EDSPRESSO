@@ -67,7 +67,11 @@ Venv in `.venv` (Python 3.11, editable install `pip install -e ".[test]"`):
   `packaging/third_party_licenses.py`. Icon: `tools/make_icon.py` -> `branding/`.
 - Mac install: `packaging/install_mac.sh` (bash 3.2, local DMG, removes quarantine); guides `docs/INSTALL_MAC.md`,
   `docs/INSTALL_WINDOWS.md`. macOS code paths (QFileOpenEvent, menu roles, ⌘ text, config folder) are tested by
-  faking the platform in `tests/test_selftest.py`.
+  faking the platform in `tests/test_selftest.py`. A menu of the menu bar that is filled when shown gives its entries
+  `NoRole` itself (`MainWindow._fill_sets_menu`): the pass at the end of `_menus` runs before they exist, and macOS
+  moves an entry whose text starts like an application-menu one (a set named "Settings ..."). The self-test's menus
+  check emits `aboutToShow` of every submenu first, so a missing role fails on every system (in 0.3.0 only the
+  macOS 26 job caught it: that system fills the menus at start).
 - CI rule: `ci.yml` stays Linux + Windows on every push (quick).
   `build.yml` (frozen builds, installers, every macOS job, ~15 min a run; free while the repository is public) runs only by hand,
   `gh workflow run build.yml --ref <branch>`, or for a `v*` tag (which also makes a DRAFT release; publishing is

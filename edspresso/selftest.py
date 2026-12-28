@@ -597,6 +597,11 @@ def _gui_checks(r: _Runner, ctx: dict) -> None:
 
         from .gui.main_window import menu_actions
         from .gui.shortcuts import native_text
+        # menus filled when shown are filled here first: macOS 26 shows them at start, the other systems on a click,
+        # and an entry made then must have no role either
+        for a in menu_actions(win.menuBar()):
+            if a.menu() is not None:
+                a.menu().aboutToShow.emit()
         acts = menu_actions(win.menuBar())
         assert win.act_quit.menuRole() == QAction.MenuRole.QuitRole, win.act_quit.menuRole()
         assert win.act_about.menuRole() == QAction.MenuRole.AboutRole, win.act_about.menuRole()

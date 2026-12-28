@@ -911,6 +911,10 @@ class MainWindow(QMainWindow):
             rm = m.addMenu("Remove a set")
             for name in sorted(sets):
                 rm.addAction(name, self._call(remove_set, name))
+        # Filled when shown, so after the pass of `_menus` that gives every entry no role: macOS would move an entry
+        # whose text starts like an application-menu one (a set named "Settings ...") out of this menu.
+        for a in menu_actions(m):
+            a.setMenuRole(QAction.MenuRole.NoRole)
 
     def _save_set(self):
         from PySide6.QtWidgets import QInputDialog
