@@ -66,6 +66,18 @@ def menu_actions(widget) -> list[QAction]:
     return out
 
 
+def show_menus(widget) -> None:
+    """Fill every menu of a menu bar or menu that is filled when shown (`aboutToShow`), each submenu after its
+    parent. A menu that fills itself again deletes the entries it had: its entries are asked for after its fill and
+    nothing is kept across one (a list made before would hold deleted entries where the system has already shown
+    the menu, as macOS 26 does at start)."""
+    for a in list(widget.actions()):
+        m = a.menu()
+        if m is not None:
+            m.aboutToShow.emit()
+            show_menus(m)
+
+
 QUICK_START = """<h3>EDSPRESSO in one minute</h3>
 <p><b>Open</b> one or more .edaxh5 files (File &gt; Open, or drop them on the window). Their data are never modified;
 only Rename (right-click an item of the Project panel, or F2) writes into a file: the new name, with the original

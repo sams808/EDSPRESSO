@@ -340,10 +340,20 @@ def test_tools_menu_undoes_marks_and_offers_the_sets(app, win):
         ep.store_file_marks(p.path, [SI, O])  # as left by an earlier session
         win._fill_sets_menu()
         from PySide6.QtGui import QAction
-        from edspresso.gui.main_window import menu_actions
+        from edspresso.gui.main_window import menu_actions, show_menus
         made = menu_actions(win.sets_menu)
         assert any(a.text().startswith("Settings of the glass run") for a in made) and len(made) >= 6
         assert all(a.menuRole() == QAction.MenuRole.NoRole for a in made), [a.text() for a in made]
+        # the self-test fills the menus before it reads them. Here the menu is already filled, with a submenu, as
+        # where the system shows the menus at start (macOS 26): filling again deletes those entries, and the walk
+        # must not keep any (the first version did, and failed there only)
+        texts_made = [a.text() for a in made]
+        show_menus(win.menuBar())
+        show_menus(win.menuBar())
+        again = menu_actions(win.menuBar())
+        assert [a.text() for a in menu_actions(win.sets_menu)] == texts_made  # the same menu, made anew
+        assert all(a.menuRole() in (QAction.MenuRole.NoRole, QAction.MenuRole.QuitRole, QAction.MenuRole.AboutRole)
+                   for a in again)
         ep.remove_set("Settings of the glass run")
         win._fill_sets_menu()
         texts = [a.text() for a in win.sets_menu.actions() if a.text()]
