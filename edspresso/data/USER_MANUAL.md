@@ -586,6 +586,14 @@ What is computed, at each pixel:
   phases of the map: the contrast is right in sign and order, the values are estimates. A pixel without net counts,
   or where the counting noise gives a composition that the elements of the map cannot make, has no value; the note
   under the maps counts them. Binning leaves fewer of them.
+- An element whose own map is within its counting noise is not scaled by that map: it is kept in proportion to the
+  other elements, like an element typed as not measured, and the note under the maps names it (*kept in proportion:
+  B (its map is within its counting noise)*). This is a light element with few counts per pixel, boron in a glass:
+  it is in the composition of the whole map, and dividing its map by a mean close to zero would give it shares of
+  several times 100 wt % in either direction. The rule: the mean net counts of a pixel (or bin) are below a third
+  of their counting noise, and the map does not vary by more than that noise. Binning brings such an element back
+  when its bins hold enough counts; an element of a rare phase, low on average and high in a few places, is
+  followed.
 - The Line tool draws profiles of count maps only: the calculated BSE and the analysed depth are not in the Profile
   tab.
 - Elements that are not marked are not in it. The data export writes it as a 32-bit TIFF.
@@ -924,6 +932,13 @@ highest peak, and Stack spectra to separate the curves (section 7, Tools).
 **My map only has the secondary-electron image. Can I get a backscattered-electron image?** Not the recorded one, but
 Display ▾ > Calculated BSE computes the composition contrast of one from the spectra of the map (section 7,
 *Calculated BSE*).
+
+**The calculated BSE is noisy.** Three things help, in this order. Choose the coat in the Composition tab
+(Coating ▾): a gold coat left in the composition counts as part of the sample, and its map adds its noise to every
+pixel. Unmark the elements that are not in the sample. Then bin the pixels (Display ▾ > Calculated BSE > Pixels
+binned 2 × 2 or 4 × 4). The note under the maps says which elements were scaled by their map and which were kept in
+proportion. Up to version 0.3.0 an element with a few counts per pixel (boron in a glass) could turn the whole image
+into noise; later versions keep such an element in proportion to the others.
 
 **Is the sample homogeneous?** On a map: Display ▾ > Homogeneity… (section 7, *Homogeneity*). With several spectra
 of one sample: the Mean and SD (n) columns of the Composition tab (section 5) and the Largest difference row of the

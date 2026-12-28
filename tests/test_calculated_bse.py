@@ -8,6 +8,9 @@ Independent checks:
 - the map against the definition written out here pixel by pixel, from net counts obtained in the spectrum domain
   (`integrate_roi` on each pixel's spectrum) and oxygen from the valences and atomic weights;
 - one element alone: its coefficient everywhere, whatever its map;
+- an element whose map is counting noise: a map simulated here from three phases of known composition (Poisson
+  draws), the mean of each phase against the closed form of its composition; the counting variance of a net map
+  against the variance measured on Poisson draws;
 - the layer of the map view against `bse_map` called with a composition computed here.
 """
 import math
@@ -176,6 +179,137 @@ def test_calculated_bse_says_why_it_has_nothing(an):
         maptools.bse_map(an, comp, [])
     with pytest.raises(ValueError, match="bins of 3 px"):
         maptools.bse_map(an, comp, [], 3)
+
+
+# ------------------------------------------------------------------ an element whose map is counting noise
+SI, CA, TI, FE = 14, 20, 22, 26
+
+
+def test_counting_variance_of_a_net_map_is_that_of_poisson_draws():
+    """`net_variance_from_windows` against the variance measured on Poisson draws (no formula in common)."""
+    rng = np.random.default_rng(7)
+    energy = np.arange(400) * 0.01
+    shape = (400, 500)  # 200 000 draws: the measured variance is known to about 0.3 %
+    for windows, rates in (([(100, 125), (60, 72), (150, 170)], (40.0, 9.0, 21.0)),  # two side windows
+                           ([(100, 125), (150, 170)], (40.0, 21.0)),  # one side window
+                           ([(100, 125)], (40.0,))):  # no background window
+        sums = [rng.poisson(r, shape) for r in rates]
+        net = maptools.net_from_windows(energy, windows, sums)
+        var = maptools.net_variance_from_windows(energy, windows, sums)
+        assert var.shape == shape and float(var.mean()) == pytest.approx(float(net.var()), rel=0.015), windows
+        if len(windows) > 1:  # the test can fail: the plain sum of the window counts is another number
+            assert abs(sum(float(s.mean()) for s in sums) / float(net.var()) - 1) > 0.05, windows
+
+
+def _oxide(cations: dict) -> dict:
+    """Mass fractions of the oxides of these cation masses, oxygen included (valence table, atomic weights)."""
+    valences, _ = load_valences()
+    a_o = xlines.atomic_weight(O)
+    o = sum(w * (int(valences[symbol(z)]) / 2.0) * a_o / xlines.atomic_weight(z) for z, w in cations.items())
+    total = sum(cations.values()) + o
+    return {**{z: w / total for z, w in cations.items()}, O: o / total}
+
+
+def _simulated_map(seed: int = 3):
+    """A map of 60 x 80 pixels whose pixel spectra are Poisson draws around known intensities, and the true
+    composition of its three phases. Each line holds counts proportional to the mass fraction of its element (what
+    the calculated BSE assumes), as a Gaussian of the resolution model, on a flat background.
+    Matrix and particles: Si and Ca in two proportions. A rare phase (1 pixel in 50) holds iron. Titanium is a
+    tenth of the cations everywhere, with a weak line: 0.3 net counts per pixel under a background that gives a
+    noise of five (a light element in a glass: several wt %, few counts)."""
+    rng = np.random.default_rng(seed)
+    n_lines, n_points, n_ch, kv = 60, 80, 1024, 15.0
+    energy = np.arange(n_ch) * 0.01
+    spec = SimpleNamespace(hv_kv=kv, resolution_ev=130.0, ev_per_channel=10.0, energy_kev=energy,
+                           z_identified=[SI, CA, TI, FE])
+    phase = np.zeros((n_lines, n_points), dtype=int)  # 0 matrix, 1 particles, 2 rare iron phase
+    phase[10:40, 20:50] = 1
+    phase.flat[rng.choice(phase.size, phase.size // 50, replace=False)] = 2
+    true = [_oxide({SI: 0.63, CA: 0.27, TI: 0.10}), _oxide({SI: 0.27, CA: 0.63, TI: 0.10}),
+            _oxide({SI: 0.25, CA: 0.15, TI: 0.10, FE: 0.50})]
+    counts_per_fraction = {SI: 900.0, CA: 700.0, TI: 0.3 / true[0][TI], FE: 200.0}
+    from edspresso.core.spectrum import fwhm_ev
+    expected = np.full((n_lines, n_points, n_ch), 0.5)  # the background: half a count per channel and pixel
+    for z, k in counts_per_fraction.items():
+        e0 = xlines.main_line(z, kv).energy_kev
+        sig = fwhm_ev(spec, e0) / 1000.0 / 2.3548
+        shape = np.exp(-0.5 * ((energy - e0) / sig) ** 2)
+        w = np.array([t.get(z, 0.0) for t in true])[phase]
+        expected += (k * w)[:, :, None] * (shape / shape.sum())[None, None, :]
+    cube = rng.poisson(expected)
+    assert cube.max() < 256
+    m = SimpleNamespace(n_lines=n_lines, n_points=n_points, n_channels=n_ch, energy_kev=energy,
+                        row_blocks=lambda r0=0, r1=None: iter([(r0, n_lines if r1 is None else r1)]),
+                        read_block=lambda a, b, c0=0, c1=None: cube[a:b, c0:c1])
+    an = SimpleNamespace(map_data=m, spectrum=spec, h5path="simulated")
+    mean = {z: float(np.mean(np.array([t.get(z, 0.0) for t in true])[phase])) for z in (SI, CA, TI, FE)}
+    return an, cube, phase, true, mean
+
+
+def _nets_written_out(an, cube, z):
+    """Net counts per pixel of an element's line and their counting variance, from the cube with the model written
+    out: a straight line through the mean count per channel of the two side windows, taken at each ROI channel."""
+    m = an.map_data
+    roi = maptools.element_roi(an, xlines.main_line(z, float(an.spectrum.hv_kv)), an.spectrum.z_identified)
+    inside = lambda lo, hi: np.flatnonzero((m.energy_kev >= lo - 1e-9) & (m.energy_kev <= hi + 1e-9))  # noqa: E731
+    ch, left, right = inside(roi.lo_kev, roi.hi_kev), inside(*roi.bg_left_kev), inside(*roi.bg_right_kev)
+    el, er = m.energy_kev[left].mean(), m.energy_kev[right].mean()
+    net = np.zeros(cube.shape[:2])
+    for k in ch:
+        t = (m.energy_kev[k] - el) / (er - el)
+        net += cube[:, :, k] - (1 - t) * cube[:, :, left].mean(axis=2) - t * cube[:, :, right].mean(axis=2)
+    wl = sum(1 - (m.energy_kev[k] - el) / (er - el) for k in ch) / left.size
+    wr = sum((m.energy_kev[k] - el) / (er - el) for k in ch) / right.size
+    var = cube[:, :, ch].sum(axis=2) + wl ** 2 * cube[:, :, left].sum(axis=2) + wr ** 2 * cube[:, :, right].sum(axis=2)
+    return net, var
+
+
+def test_an_element_whose_map_is_counting_noise_is_kept_in_proportion():
+    """Titanium is in the composition of the whole map (several wt %) and its map holds 0.3 net counts per pixel
+    under a noise of five: dividing that map by its mean gives shares of about 100 wt % in either direction. It is
+    kept in proportion to the others, and the image is then the truth of each phase (closed form, from the
+    compositions the map was drawn from). Iron has a low mean too, in one pixel of 50: its map is followed."""
+    an, cube, phase, true, mean = _simulated_map()
+    avoid = an.spectrum.z_identified
+    comp, ref = _comp({z: mean[z] for z in (SI, CA, TI, FE)})
+    # what the test is about, measured here on the cube: the titanium map is far inside its noise, the iron map has
+    # a low mean too and varies by more than its noise
+    net_ti, var_ti = _nets_written_out(an, cube, TI)
+    net_fe, var_fe = _nets_written_out(an, cube, FE)
+    assert 0 < net_ti.mean() < math.sqrt(var_ti.mean()) / 3 and net_ti.var() < 2 * var_ti.mean()
+    assert 0 < net_fe.mean() < math.sqrt(var_fe.mean()) / 3 and net_fe.var() > 2 * var_fe.mean()
+    assert maptools.BSE_MIN_MEAN == pytest.approx(1 / 3) and maptools.BSE_STRUCTURE == 2.0
+
+    bm = maptools.bse_map(an, comp, avoid)
+    assert bm.held == ["Ti (its map is within its counting noise)"]
+    assert bm.scaled == ["Si Kα", "Ca Kα", "Fe Kα"] and "kept in proportion: Ti (its map is within" in bm.what
+    assert bm.n_empty < 0.01 * phase.size
+    truth = [_pap(t) for t in true]
+    assert truth[0] < truth[1] < truth[2]
+    # the mean of each phase is its truth, to a tenth of its contrast with the matrix (the matrix: of the particles')
+    for k, contrast in ((0, truth[1] - truth[0]), (1, truth[1] - truth[0]), (2, truth[2] - truth[0])):
+        assert float(np.nanmean(bm.eta[phase == k])) == pytest.approx(truth[k], abs=0.1 * contrast), k
+
+    # the test can fail: with titanium scaled by its own map (the definition written out), a large part of the
+    # pixels has no possible composition
+    nets = {z: _nets_written_out(an, cube, z)[0] for z in (SI, CA, TI, FE)}
+    valences, _ = load_valences()
+    a_o = xlines.atomic_weight(O)
+    c = {z: ref[z] * n / n.mean() for z, n in nets.items()}
+    c[O] = sum(c[z] * (int(valences[symbol(z)]) / 2.0) * a_o / xlines.atomic_weight(z) for z in nets)
+    total = sum(c.values())
+    with np.errstate(divide="ignore", invalid="ignore"):
+        root_z = sum(x * math.sqrt(z) for z, x in c.items()) / total
+    impossible = ~((total > 0) & (root_z >= math.sqrt(O)) & (root_z <= math.sqrt(FE)))
+    assert impossible.mean() > 0.2 > 20 * bm.n_empty / phase.size
+
+    # binned 4 x 4 the titanium map is still within its noise: a bin holds 16 times the mean for 4 times the noise
+    b4 = maptools.bse_map(an, comp, avoid, 4)
+    assert b4.held == bm.held and 16 * net_ti.mean() < math.sqrt(16 * var_ti.mean()) / 3
+    # nothing above its noise: said, with what to do
+    only_ti, _ = _comp({TI: 1.0})
+    with pytest.raises(ValueError, match="no element map stands above its counting noise: bin the pixels"):
+        maptools.bse_map(an, only_ti, avoid)
 
 
 def test_map_view_calculated_bse_layer(monkeypatch, tmp_path):

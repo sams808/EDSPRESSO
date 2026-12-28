@@ -335,8 +335,20 @@ Venv in `.venv` (Python 3.11, editable install `pip install -e ".[test]"`):
   when not quantified (`depth.oxygen_per_mass`), entered elements kept in proportion, normalised, then
   `matrix.backscatter_coefficient` of the PAP mean atomic number. Composition contrast only; matrix effects
   between phases neglected. Job `bse:<view>` (returns the map or the reason as text), recomputed when its
-  signature (composer, bins, avoided elements) changes; grey like the electron image; NaN = no value. Tests:
-  `tests/test_calculated_bse.py`.
+  signature (composer, bins, avoided elements) changes; grey like the electron image; NaN = no value.
+  An element whose map is within its counting noise at the bin size is kept in proportion too (`BseMap.held`, said
+  in the note under the maps): mean net counts per bin below `BSE_MIN_MEAN` (1/3) of the counting noise of a bin
+  (`net_variance_from_windows`, Poisson) and observed variance below `BSE_STRUCTURE` (2) times the counting
+  variance (a rare phase has a low mean and a map that varies: followed). Do not go back to scaling every element
+  with a positive mean: in 0.3.0 a light element found at a few sigma in the sum spectrum of a glass map, with a
+  map mean far below its counting noise, turned the image into noise (a user saw "only noise" until an unrelated
+  unmarking pushed that element under 3 sigma); on the simulated map of the tests 40 % of the pixels then have no
+  value and the means of the phases are off by up to three quarters of their contrast. The significance of the
+  map mean is not the test: a mean many standard errors above zero over tens of thousands of pixels still divides
+  by almost nothing. Thresholds placed on a survey of real maps
+  (ignored `docs/dumps/bse_map_noise_survey_*.txt`). Known, not treated: the window net of F K is negative on
+  every real map surveyed (F is then kept in proportion: its map is not in the image). Tests:
+  `tests/test_calculated_bse.py` (a simulated map of known phases: closed-form truth).
 - `edspresso/batch.py`: operations shared by CLI and GUI (spectra/quant/ROI exports, series ROIs)
 - `edspresso/data/`: package defaults (`edspresso.mplstyle`, `oxide_valences.json`); user overrides of the same
   name in the config folder (`%APPDATA%\edspresso`, `~/Library/Application Support/edspresso` on macOS,

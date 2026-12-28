@@ -174,6 +174,25 @@ def net_from_windows(energy_kev: np.ndarray, windows: list[tuple[int, int]], sum
     return gross - float(np.sum(1 - t)) / nl * sums[1] - float(np.sum(t)) / nr * sums[2]
 
 
+def net_variance_from_windows(energy_kev: np.ndarray, windows: list[tuple[int, int]],
+                              sums: list[np.ndarray]) -> np.ndarray:
+    """Per-pixel counting variance of `net_from_windows`: the counts of each window are Poisson (variance = counts)
+    and the net is the ROI sum minus a weighted sum of the side windows, so the variance is the ROI sum plus the
+    side sums times their weights squared (float64)."""
+    var = sums[0].astype(np.float64)
+    (s, e) = windows[0]
+    if len(windows) == 1:
+        return var
+    if len(windows) == 2:
+        (a, b) = windows[1]
+        return var + ((e - s + 1) / (b - a + 1)) ** 2 * sums[1]
+    (la, lb), (ra, rb) = windows[1], windows[2]
+    nl, nr = lb - la + 1, rb - ra + 1
+    el, er = float(energy_kev[la:lb + 1].mean()), float(energy_kev[ra:rb + 1].mean())
+    t = (energy_kev[s:e + 1] - el) / (er - el)
+    return var + (float(np.sum(1 - t)) / nl) ** 2 * sums[1] + (float(np.sum(t)) / nr) ** 2 * sums[2]
+
+
 def compute_layers(m: MapData, layers: list[Layer], progress: Progress = None, cancelled: Cancel = None) -> None:
     """Fill `values` of window, band and net layers in ONE pass over the cube."""
     todo = [ly for ly in layers if ly.values is None and ly.windows]
@@ -327,6 +346,18 @@ def depth_map_regions(an: Analysis, composer, regions, progress: Progress = None
 
 # ------------------------------------------------------------------------------------------------ calculated BSE
 BSE_BINS = {1: "Per pixel", 2: "Pixels binned 2 × 2", 4: "Pixels binned 4 × 4"}
+# An element's share is scaled by its own net map, n / mean(n), only when that map stands above its counting noise
+# at the size of a bin; otherwise the element is kept in proportion to the others. Two ways to stand above it:
+# - the mean net counts of a bin reach BSE_MIN_MEAN x the counting noise of a bin. Below, the scatter of n / mean
+#   is more than 3 times the share it scales: an element found in the sum spectrum at a few sigma (B K of a glass)
+#   can then leave a large part of the pixels without a possible composition and the rest as noise (40 % on the
+#   simulated map of tests/test_calculated_bse.py);
+# - or the map varies from bin to bin by at least its counting noise (observed variance >= BSE_STRUCTURE x the
+#   counting variance): an element of a rare phase has a low mean over the map and a map worth following.
+# Choices of the method, placed on a survey of the developer's real maps: the maps that carry their element and the
+# maps of noise lie on either side of BSE_MIN_MEAN, with few between (numbers in the ignored docs/dumps).
+BSE_MIN_MEAN = 1.0 / 3.0
+BSE_STRUCTURE = 2.0
 
 
 @dataclass
@@ -361,7 +392,9 @@ def bse_map(an: Analysis, comp, avoid_z, bin_px: int = 1, progress: Progress = N
     (window minus side-window background, `net_layer`) over that map's mean: intensity taken as proportional to
     concentration, the whole map being the standard (matrix effects between the phases of the map are neglected).
     Elements without a map (entered as not measured, line above the pixel spectra) keep their proportion to the
-    measured ones; O by stoichiometry is recomputed per pixel. The fractions are normalised to 1 and the coefficient
+    measured ones, and so does an element whose map is within its counting noise at this bin size (`BSE_MIN_MEAN`,
+    `BSE_STRUCTURE`: dividing such a map by its mean gives noise many times the share); `held` names them.
+    O by stoichiometry is recomputed per pixel. The fractions are normalised to 1 and the coefficient
     is that of their PAP mean atomic number (`matrix.backscatter_coefficient`).
     Net counts of a pixel scatter around zero for an element that is not there: the negative shares are kept (clipping
     them would bias the mean), but a pixel whose mean atomic number then leaves the range of the elements of the
@@ -391,19 +424,29 @@ def bse_map(an: Analysis, comp, avoid_z, bin_px: int = 1, progress: Progress = N
             held.append(f"{symbol(z)} (line above the pixel spectra)")
     if not layers:
         raise ValueError("no element of the composition has a line in the pixel spectra")
-    compute_layers(m, list(layers.values()), progress, cancelled)
+    wins = sorted({w for ly in layers.values() for w in ly.windows})
+    sums = dict(zip(wins, window_maps(m, wins, progress, cancelled)))  # one pass over the cube
     c: dict[int, np.ndarray] = {}
     scaled: list[str] = []
+    in_noise = False
     for z, ly in layers.items():
+        of_layer = [sums[w] for w in ly.windows]
+        ly.values = net_from_windows(m.energy_kev, ly.windows, of_layer)
         n = _bin_sum(ly.values, bin_px)
         mean = float(n.mean())
         if not mean > 0:
             held.append(f"{symbol(z)} (no net counts in its window)")
             continue
+        counting_var = float(_bin_sum(net_variance_from_windows(m.energy_kev, ly.windows, of_layer), bin_px).mean())
+        if mean < BSE_MIN_MEAN * np.sqrt(counting_var) and float(n.var()) < BSE_STRUCTURE * counting_var:
+            held.append(f"{symbol(z)} (its map is within its counting noise)")
+            in_noise = True
+            continue
         c[z] = ref[z] * n / mean
         scaled.append(ly.title.removesuffix(" net"))
     if not c:
-        raise ValueError("no element map holds net counts")
+        raise ValueError("no element map stands above its counting noise" + (": bin the pixels" if bin_px < 4 else "")
+                         if in_noise else "no element map holds net counts")
     share = sum(c.values()) / sum(ref[z] for z in c)  # the measured elements, relative to the whole map
     o_by_stoichiometry = Z_O in ref and Z_O not in found
     for z in ref:
