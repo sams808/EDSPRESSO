@@ -3,8 +3,13 @@ analysis), from `core.composition`: calibrated on EDAX's quantifications in the 
 library (`core.standards`, XPP matrix correction), as the Method menu says.
 
 The calibration of a file and beam energy is computed once in the background and kept for the session. The
-composition of the shown spectra is recomputed when the spectra, the marked elements or "Leave out C" change; the
+composition of the shown spectra is recomputed when the spectra, the marked elements or the coating change; the
 basis menu only changes the display.
+
+Around the table, without recomputing anything: the mean and the scatter of the spectra shown (Mean, SD (n)), the
+atoms per formula unit of N oxygens, the oxygen measured against the oxygen of the oxides (one line of the notes) and
+the distance to a nominal composition typed by the user (Nominal, Δ). What the table shows is what Copy and Export
+give.
 """
 
 from __future__ import annotations
@@ -15,12 +20,12 @@ import threading
 import numpy as np
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QGuiApplication
-from PySide6.QtWidgets import (QCheckBox, QComboBox, QFrame, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QScrollArea,
+from PySide6.QtWidgets import (QComboBox, QFrame, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QScrollArea,
                                QTableWidget, QTableWidgetItem, QToolButton, QVBoxLayout, QWidget)
 
 from ..core import composition as C
-from ..core.quant import quant_table
-from ..io.elements import atomic_number
+from ..core.quant import formula_atoms, oxygen_ratio, oxygen_sentence, quant_table, spread
+from ..io.elements import atomic_number, symbol
 from . import theme
 from .widgets import enable_copy_menu, settings, table_tsv, wrapping_label
 
@@ -31,17 +36,51 @@ BASES = [("wt", "wt % (elements)", "Weight percent of the elements, normalized t
          ("oxwt", "Oxide wt %", "Weight percent of oxides: each cation written as one oxide (valence table), O by "
                                 "stoichiometry, normalized to 100 %"),
          ("oxmol", "Oxide mol %", "Mole percent of oxide formula units (Na2O, SiO2, …), normalized to 100 %"),
+         ("formula", "Atoms per formula (N oxygens)",
+          "Atoms of each cation in a formula unit holding the number of oxygens entered in 'O per formula' (mineral "
+          "or glass formula): cations from the valence table, O by stoichiometry"),
          ("depth", "Analysed depth", "How deep the signal comes from, in the composition found: per line, the depth "
                                      "above which 90 % of the X-rays reaching the detector are produced; and the "
                                      "electron range. Mass depth, and micrometres when a density is entered")]
 DEPTH_ROW = "Electron range"
+UNITS = {"wt": "wt %", "at": "at %", "oxwt": "wt %", "oxmol": "mol %", "depth": "µg/cm²"}  # of the values of a basis
+NO_VALUE = ("", "—", "n.d.")  # cell texts that are not a number
+FORMULA_HINT = "Enter the number of oxygens of the formula (O per formula)"
+FORMULA_TIP = ("Number of oxygens of one formula unit: the Atoms per formula basis writes the composition as atoms "
+               "per that many oxygens (8 for a feldspar, 4 for an olivine, 6 for a pyroxene, 12 for a garnet; for a "
+               "glass, the number wanted). Cations from the valence table, O by stoichiometry. Not remembered when "
+               "the app closes.")
 METHODS = [("file", "EDAX results in this file",
             "Sensitivities fitted to EDAX's own quantifications stored in the same file (no ZAF of its own)"),
            ("standards", "Standards library",
             "Pure-element references measured on standards (edspresso standards build) with the XPP matrix "
             "correction; normalized to 100 %. At a beam energy with no library of its own, the references of the "
             "nearest library are converted by calculation (an estimate, said in the note)")]
-Z_C = 6
+COAT_LIMIT = "Not corrected: the absorption of the sample's X-rays in the coat."
+_IN_FIT = ("when marked, its lines stay in the peak fit (they overlap lines of the sample: left out, their counts "
+           "would go to the neighbours) and it is left out of the composition")
+# (settings value, text, elements of the coat, kept in the peak fit, tooltip). Carbon keeps the route of the former
+# "Leave out C" box, out of the fit as well: fitting C K changes the other light elements (O by up to 1 % on real
+# spectra with a carbon peak), so the two routes are not interchangeable and the numbers of existing work stay.
+# The overlaps named are lines within 1.5 FWHM of each other at xraylib's energies (core.lines.SOURCE).
+COATINGS = [("None", "None", (), False, "No coat: every marked element is part of the sample"),
+            ("C", "C", ("C",), False, "Carbon coat: C is left out of the peak fit and of the composition"),
+            ("Au", "Au", ("Au",), True, f"Gold coat: Au, {_IN_FIT} (Au M overlaps P K, Zr L and S K)"),
+            ("Au-Pd", "Au-Pd", ("Au", "Pd"), True, f"Gold-palladium coat: each of Au and Pd, {_IN_FIT} (Au M overlaps "
+                                                   f"P K, Zr L and S K; Pd L overlaps Cl Kβ)"),
+            ("Pt", "Pt", ("Pt",), True, f"Platinum coat: Pt, {_IN_FIT} (Pt M overlaps P K and Zr L)"),
+            ("Ir", "Ir", ("Ir",), True, f"Iridium coat: Ir, {_IN_FIT} (Ir M overlaps P K and Zr L)"),
+            ("Cr", "Cr", ("Cr",), True, f"Chromium coat: Cr, {_IN_FIT} (Cr L overlaps O K)")]
+
+
+def coating_setting() -> str:
+    """The coat remembered (settings `composition/coating`). Before that key existed there was a box "Leave out C"
+    (`composition/leave_out_c`, ticked by default): ticked reads as C, not ticked as None."""
+    v = settings().value("composition/coating")
+    if v is None:
+        v = "C" if str(settings().value("composition/leave_out_c", "true")).lower() == "true" else "None"
+    return str(v) if str(v) in [k for k, *_ in COATINGS] else "C"
+
 
 _LIBS: dict = {"mtime": None, "libs": [], "error": ""}
 _LIBS_LOCK = threading.Lock()
@@ -77,9 +116,18 @@ def calibration_for(project, kv: float) -> C.Calibration:
     return cal
 
 
-def compose_spectrum(sp, proj, zs, use_standards: bool, not_measured, libs) -> tuple[C.Composition | None, str]:
+def forget_calibrations(project):
+    """Drop a file's calibrations: its analyses were renamed, and a calibration names the analyses it is fitted on."""
+    with _CAL_LOCK:
+        for key in [k for k in _CAL if k[0] == str(project.path)]:
+            del _CAL[key]
+
+
+def compose_spectrum(sp, proj, zs, use_standards: bool, not_measured, libs,
+                     coating=()) -> tuple[C.Composition | None, str]:
     """Composition of one spectrum as the Composition tab computes it, or (None, why not). Thread-safe.
-    libs: the standards libraries (`standards_libraries()`), read with use_standards only."""
+    libs: the standards libraries (`standards_libraries()`), read with use_standards only. coating: the marked
+    elements of a metal coat (in the peak fit, not in the composition: `core.composition.compose`)."""
     if use_standards:
         from ..core import standards as S
         # the library measured at this beam energy, else the nearest one converted by calculation
@@ -89,14 +137,14 @@ def compose_spectrum(sp, proj, zs, use_standards: bool, not_measured, libs) -> t
             return None, _LIBS["error"] or (f"no standards library at {sp.hv_kv:g} kV (libraries: {have}; "
                                             f"build one with 'edspresso standards build')")
         try:
-            return C.compose(sp, zs, S.calibration(lib), not_measured), ""
+            return C.compose(sp, zs, S.calibration(lib), not_measured, coating), ""
         except RuntimeError as exc:  # references or matrix iteration: this spectrum only
             return None, f"no composition: {exc}"
     if proj is None:
         return None, "this spectrum's file is not open: no calibration"
     if not (sp.hv_kv and sp.hv_kv > 0):
         return None, "beam energy not recorded: no calibration at a known kV"
-    return C.compose(sp, zs, calibration_for(proj, sp.hv_kv), not_measured), ""
+    return C.compose(sp, zs, calibration_for(proj, sp.hv_kv), not_measured, coating), ""
 
 
 def project_of(ws, spectrum):
@@ -119,6 +167,21 @@ def _pm(v: float | None, rel: float | None) -> str:
     return _pct(v * rel) if np.isfinite(rel) else "?"
 
 
+def _number(v: float, e, scale: float = 100.0) -> tuple[float, float, float]:
+    """A cell as numbers in the unit shown: (value, 1 sigma, the counting part of that sigma); nan for a sigma that
+    is not known. The counting part is what differs from one spectrum to the next: the calibration spread, the rest
+    of the sigma, is the same for every spectrum of the table."""
+    nan = float("nan")
+    counting = e.sigma / e.net if np.isfinite(e.net) and np.isfinite(e.sigma) and e.net > 0 else nan
+    return scale * v, scale * v * (e.rel_unc if e.rel_unc is not None else nan), scale * v * counting
+
+
+def _two(v: float) -> str:
+    """Two significant digits (a scatter of 0.03 wt % must not read 0.0), without the exponent Python writes from
+    100 on."""
+    return f"{v:.2g}" if abs(v) < 99.5 else f"{v:.0f}"
+
+
 class _Results(list):
     """Results of one computation, with the number of the request they answer."""
 
@@ -130,6 +193,13 @@ class _Results(list):
 NOT_MEASURED_TIP = ("A compound known to be in the sample that the spectrum cannot give (B2O3, Li2O): its formula "
                     "and its wt % of the whole sample, for example B2O3 17.3; several separated by commas. It "
                     "enters the matrix correction and the total. Not remembered when the app closes.")
+NOMINAL_TIP = ("The composition the sample should have (batched, certified, expected): compounds and their wt %, "
+               "for example SiO2 70, Na2O 15, CaO 10, Al2O3 5. Taken as wt % of the compounds as typed and "
+               "normalised to 100. In the wt %, at % and oxide bases the table then shows it next to the measured "
+               "values (Nominal) with the difference (Δ = mean of the spectra shown − nominal), over the rows of "
+               "the table. Nothing is recomputed. Not remembered when the app closes.")
+NOMINAL_BASIS_TEXT = {"wt": "wt % of the elements", "at": "at %", "oxwt": "wt % of the oxides",
+                      "oxmol": "mol % of the oxides"}
 
 
 class CompositionPanel(QWidget):
@@ -174,12 +244,19 @@ class CompositionPanel(QWidget):
         self.method.setToolTip("Where the sensitivities come from; changing it recomputes the composition")
         self.method.currentIndexChanged.connect(self._method_changed)
         row.addWidget(self.method)
-        self.leave_c = QCheckBox("Leave out C (coating)")
-        self.leave_c.setToolTip("Carbon from the conductive coat is not part of the sample: leave it out of the "
-                                "normalization (recorded in the export)")
-        self.leave_c.setChecked(str(settings().value("composition/leave_out_c", "true")).lower() == "true")
-        self.leave_c.toggled.connect(self._leave_c_changed)
-        row.addWidget(self.leave_c)
+        row.addWidget(QLabel("Coating"))
+        self.coating = QComboBox()
+        for k, text, _els, _fit, tip in COATINGS:
+            self.coating.addItem(text, k)
+            self.coating.setItemData(self.coating.count() - 1, f"{tip}. {COAT_LIMIT}" if _els else tip,
+                                     Qt.ItemDataRole.ToolTipRole)
+        self.coating.setCurrentIndex(self.coating.findData(coating_setting()))
+        self.coating.setToolTip("The conductive coat is not part of the sample: its elements are left out of the "
+                                "composition (recorded in the export). C is left out of the peak fit too; the "
+                                "elements of a metal coat stay in the peak fit when they are marked, because their "
+                                "lines overlap lines of the sample. " + COAT_LIMIT)
+        self.coating.currentIndexChanged.connect(self._coating_changed)
+        row.addWidget(self.coating)
         row2 = QHBoxLayout()  # its own line: the first one is as wide as a narrow window allows
         row2.addWidget(QLabel("Not measured"))
         self.not_measured = QLineEdit()
@@ -189,6 +266,21 @@ class CompositionPanel(QWidget):
         self.not_measured.editingFinished.connect(self._not_measured_changed)
         self.not_measured.textChanged.connect(self._not_measured_cleared)  # the clear button ends no edit
         row2.addWidget(self.not_measured)
+        row2.addSpacing(12)
+        self.nominal_label = QLabel("Nominal")  # the two show in the bases a nominal composition is given in
+        row2.addWidget(self.nominal_label)
+        self.nominal = QLineEdit()  # takes the width the row has left: a glass has many oxides
+        self.nominal.setPlaceholderText("e.g. SiO2 70, Na2O 15, CaO 10, Al2O3 5")
+        self.nominal.setClearButtonEnabled(True)
+        self.nominal.setMinimumWidth(self.fontMetrics().horizontalAdvance("SiO2 70, Na2O 15") + 34)
+        self.nominal.setMaximumWidth(self.fontMetrics().horizontalAdvance(8 * "Al2O3 12.5, ") + 34)
+        self.nominal.setToolTip(NOMINAL_TIP)
+        self.nominal.editingFinished.connect(self._nominal_changed)
+        self.nominal.textChanged.connect(lambda text: self._nominal_changed() if not text.strip() else None)
+        self._nominal: list[C.Nominal] = []  # the nominal composition typed (this panel, this session)
+        self._nominal_text = ""
+        self._nominal_error = ""
+        row2.addWidget(self.nominal, 1)
         row2.addSpacing(12)
         row2.addWidget(QLabel("Density"))
         self.density = QLineEdit()
@@ -204,6 +296,20 @@ class CompositionPanel(QWidget):
         self._density_text = ""
         self._density_error = ""
         row2.addWidget(self.density)
+        row2.addSpacing(12)
+        self.formula_label = QLabel("O per formula")  # the two show in the Atoms per formula basis only
+        row2.addWidget(self.formula_label)
+        self.formula_o = QLineEdit()
+        self.formula_o.setPlaceholderText("e.g. 8")
+        self.formula_o.setClearButtonEnabled(True)
+        self.formula_o.setFixedWidth(self.fontMetrics().horizontalAdvance("e.g. 88") + 34)
+        self.formula_o.setToolTip(FORMULA_TIP)
+        self.formula_o.editingFinished.connect(self._formula_o_changed)
+        self.formula_o.textChanged.connect(lambda text: self._formula_o_changed() if not text.strip() else None)
+        self._formula_o: float | None = None  # no default: a formula has the oxygens its user gives it
+        self._formula_text = ""
+        self._formula_error = ""
+        row2.addWidget(self.formula_o)
         row2.addStretch()
         self._sync_not_measured()
         row.addStretch()
@@ -219,6 +325,7 @@ class CompositionPanel(QWidget):
         row.addWidget(self.export_button)
         lay.addLayout(row)
         lay.addLayout(row2)
+        self._sync_formula()  # once the rows are in the panel: a widget shown before that would be a window
         self.table = QTableWidget(0, 0)
         self.table.verticalHeader().setVisible(False)
         self.table.verticalHeader().setDefaultSectionSize(self.fontMetrics().lineSpacing() + 8)  # compact rows
@@ -257,14 +364,26 @@ class CompositionPanel(QWidget):
         if self._dirty:
             self.refresh()
 
+    def coat(self) -> tuple[list[int], bool]:
+        """(elements of the coat chosen, whether they stay in the peak fit when marked)."""
+        _k, _text, els, in_fit, _tip = COATINGS[max(0, self.coating.currentIndex())]
+        return [atomic_number(s) for s in els], in_fit
+
     def used_zs(self) -> list[int]:
-        return [z for z in self.zs if not (self.leave_c.isChecked() and z == Z_C)]
+        """The marked elements of the composition: those of the coat are not."""
+        coat, _ = self.coat()
+        return [z for z in self.zs if z not in coat]
+
+    def coat_zs(self) -> list[int]:
+        """The marked elements of the coat that stay in the peak fit (none for a carbon coat)."""
+        coat, in_fit = self.coat()
+        return [z for z in self.zs if z in coat] if in_fit else []
 
     def refresh(self, wait: bool = False):
         self._dirty = False
         self._gen += 1  # also when nothing is computed below: a computation still running is then out of date
         gen = self._gen
-        zs = self.used_zs()
+        zs, coat = self.used_zs(), self.coat_zs()
         items = [(lab, sp, p) for lab, sp, p in self.items if sp is not None]
         if not items:
             self._empty("No spectrum to quantify")
@@ -280,7 +399,7 @@ class CompositionPanel(QWidget):
             out = _Results(gen)
             libs = standards_libraries() if use_standards else []
             for i, (lab, sp, proj) in enumerate(items):
-                out.append((lab, *compose_spectrum(sp, proj, zs, use_standards, not_measured, libs)))
+                out.append((lab, *compose_spectrum(sp, proj, zs, use_standards, not_measured, libs, coat)))
                 progress((i + 1) / len(items))
             return out
 
@@ -295,7 +414,7 @@ class CompositionPanel(QWidget):
         """(function Spectrum -> (Composition or None, why not), signature): the composition as this tab computes
         it now, for a spectrum of `project`; the signature changes when the function would give another answer.
         The function can run on a worker."""
-        zs = self.used_zs()
+        zs, coat = self.used_zs(), self.coat_zs()
         use_standards = self.method.currentData() == "standards"
         not_measured = list(self._nm)
         libs = standards_libraries() if use_standards else []
@@ -303,9 +422,10 @@ class CompositionPanel(QWidget):
         def compose(sp):
             if not zs:
                 return None, "no element marked"
-            return compose_spectrum(sp, project, zs, use_standards, not_measured, libs)
+            return compose_spectrum(sp, project, zs, use_standards, not_measured, libs, coat)
 
-        return compose, (tuple(zs), use_standards, self._nm_text, _LIBS["mtime"] if use_standards else None)
+        return compose, (tuple(zs), tuple(coat), use_standards, self._nm_text,
+                         _LIBS["mtime"] if use_standards else None)
 
     @property
     def density_g_cm3(self) -> float | None:
@@ -327,6 +447,8 @@ class CompositionPanel(QWidget):
         """Before a copy or an export: apply an entry still being typed and wait for a running computation, so that
         what leaves the tab is what the tab shows."""
         self._density_changed()  # a density typed and not confirmed
+        self._formula_o_changed()  # likewise the oxygens of the formula
+        self._nominal_changed()  # and the nominal composition
         typed = self.not_measured.isEnabled() and self.not_measured.text().strip() != self._nm_text
         if typed:
             self._read_not_measured()
@@ -335,7 +457,47 @@ class CompositionPanel(QWidget):
 
     def _basis_changed(self, *_):
         settings().setValue("composition/basis", self.basis.currentData())
+        self._sync_formula()
         self.render()
+
+    def _sync_formula(self):
+        """Each field of the second row shows in the bases that use it: the oxygens of the formula in the Atoms per
+        formula basis, the nominal composition in the element and oxide bases (the row has no room for both in a
+        narrow tab; what was typed is kept)."""
+        on = self.basis.currentData() == "formula"
+        self.formula_label.setVisible(on)
+        self.formula_o.setVisible(on)
+        self.nominal_label.setVisible(self.basis.currentData() in C.NOMINAL_BASES)
+        self.nominal.setVisible(self.basis.currentData() in C.NOMINAL_BASES)
+
+    def _formula_o_changed(self):
+        text = self.formula_o.text().strip()
+        if text == self._formula_text:
+            return
+        self._formula_text, self._formula_o, self._formula_error = text, None, ""
+        if text:
+            try:
+                v = float(text.replace(",", "."))
+            except ValueError:
+                v = float("nan")
+            if v > 0 and np.isfinite(v):
+                self._formula_o = v
+            else:
+                self._formula_error = f"'{text}' is not a number of oxygens (a number above 0)"
+        if self.results:
+            self.render()
+
+    def _nominal_changed(self):
+        text = self.nominal.text().strip()
+        if text == self._nominal_text:
+            return
+        self._nominal_text = text
+        try:
+            self._nominal, self._nominal_error = C.parse_nominal(text), ""
+        except ValueError as exc:
+            self._nominal, self._nominal_error = [], str(exc)
+        if self.results:  # the measured compositions stay: two columns more, or less
+            self.render()
 
     def _method_changed(self, *_):
         settings().setValue("composition/method", self.method.currentData())
@@ -389,8 +551,8 @@ class CompositionPanel(QWidget):
             self.render()
         self.density_changed.emit()
 
-    def _leave_c_changed(self, on: bool):
-        settings().setValue("composition/leave_out_c", "true" if on else "false")
+    def _coating_changed(self, *_):
+        settings().setValue("composition/coating", self.coating.currentData())
         self.refresh()
         self.inputs_changed.emit()
 
@@ -404,16 +566,33 @@ class CompositionPanel(QWidget):
     # ------------------------------------------------------------------ display
     def rows(self) -> tuple[list[str], list[list[tuple[str, str, str]]]]:
         """(row names, per row: per spectrum (value text, ± text, tooltip)) for the current basis."""
+        names, cells, _nums, _row_z = self._rows()
+        return names, cells
+
+    def _rows(self):
+        """`rows`, the numbers behind its cells: {row name: {spectrum: `_number`}} for the cells that hold a
+        number (not n.d., not —), in the unit shown, and the element of each row: {row name: Z}."""
         basis = self.basis.currentData()
         comps = [(lab, c) for lab, c, _ in self.results if c is not None]
         names: list[str] = []
         cells: dict[str, dict[int, tuple[str, str, str]]] = {}
+        nums: dict[str, dict[int, tuple[float, float, float]]] = {}
+        row_z: dict[str, int] = {}
         if basis == "depth":
-            return self._depth_rows(comps)
+            return (*self._depth_rows(comps), nums, row_z)
+        if basis == "formula" and self._formula_o is None:
+            return names, [], nums, row_z  # no number of oxygens, no formula: the table says what to enter
         for i, (lab, comp) in enumerate(comps):
             qt = {r.z: r for r in quant_table(comp.quant, lab).rows} if comp.quant is not None else {}
+            atoms: dict[int, float] = {}
+            if basis == "formula" and comp.quant is not None:
+                try:
+                    atoms = formula_atoms(comp.quant, self._formula_o)
+                except ValueError:  # no element with a valence: every row says it has none
+                    atoms = {}
             for e in comp.elements:
-                s = e.sens
+                s = None if e.coating else e.sens  # a coat has no calibration to tell about
+                num = None  # the value of the cell as a fraction, when it holds one
                 tip = (f"{e.symbol} {e.family or ''}: net {e.net:.0f} ± {e.sigma:.0f} counts" if np.isfinite(e.net)
                        else f"{e.symbol}: not fitted")
                 if s is not None and comp.record.get("calibration", {}).get("matrix"):
@@ -433,15 +612,32 @@ class CompositionPanel(QWidget):
                 if e.note:
                     tip += f"\n{e.note}"
                 r = qt.get(e.z)
-                if basis in ("wt", "at"):
+                if e.coating:  # of the coat: the same row in every basis, its net counts in the tooltip
+                    name, val, pm = e.symbol, "—", "coating"
+                    tip += f"\n{COAT_LIMIT}"
+                elif basis in ("wt", "at"):
                     name = e.symbol
                     if e.wt_frac is None:
                         val, pm = "—", ""
                     elif not e.detected:
                         val, pm = "n.d.", ""
                     else:
-                        v = e.wt_frac if basis == "wt" else (r.at_frac if r is not None else None)
+                        v = num = e.wt_frac if basis == "wt" else (r.at_frac if r is not None else None)
                         val, pm = _pct(v), _pm(v, e.rel_unc)
+                elif basis == "formula":
+                    if e.z == 8:
+                        continue  # O is the oxygens of the formula unit, by stoichiometry
+                    name = e.symbol
+                    if e.z in atoms:
+                        num = atoms[e.z]
+                        val = f"{num:.3f}"
+                        pm = "" if e.rel_unc is None else f"{num * e.rel_unc:.3f}" if np.isfinite(e.rel_unc) else "?"
+                    elif e.wt_frac is not None and not e.detected:
+                        val, pm = "n.d.", ""
+                    else:
+                        val, pm = "—", ""
+                        if e.wt_frac:
+                            tip += f"\nno valence set: not in the formula; {100 * e.wt_frac:.2f} wt % as element"
                 else:
                     if e.z == 8:
                         continue  # O comes from the stoichiometry of the oxides
@@ -451,7 +647,7 @@ class CompositionPanel(QWidget):
                         tip += f"\nno valence set: not converted; {100 * e.wt_frac:.2f} wt % as element"
                     elif r is not None:
                         name = r.oxide
-                        v = r.oxide_wt_frac if basis == "oxwt" else r.oxide_mol_frac
+                        v = num = r.oxide_wt_frac if basis == "oxwt" else r.oxide_mol_frac
                         val, pm = _pct(v), _pm(v, e.rel_unc)
                     else:
                         from ..core.quant import load_valences, oxide_formula
@@ -463,9 +659,177 @@ class CompositionPanel(QWidget):
                 if name not in cells:
                     names.append(name)
                     cells[name] = {}
+                    row_z[name] = e.z
                 cells[name][i] = (val, pm, tip)
+                if num is not None and np.isfinite(num):
+                    nums.setdefault(name, {})[i] = _number(num, e, 1.0 if basis == "formula" else 100.0)
         n = len(comps)
-        return names, [[cells[nm].get(i, ("", "", "")) for i in range(n)] for nm in names]
+        return names, [[cells[nm].get(i, ("", "", "")) for i in range(n)] for nm in names], nums, row_z
+
+    def _unit(self) -> tuple[str, int]:
+        """(unit of the values of the current basis, decimals shown)."""
+        basis = self.basis.currentData()
+        if basis == "formula":
+            return (f"atoms per {self._formula_o:g} O" if self._formula_o else "atoms"), 3
+        return UNITS[basis], 2
+
+    def repeats(self) -> dict[int, int]:
+        """The columns of the table that repeat counts of another column (`core.stats.shared_with`: a sum next to a
+        spectrum it holds, the whole of a map next to one of its regions): {column: a column that stays}. They are
+        shown, and left out of Mean, SD (n) and Δ: the same counts twice are not two measurements."""
+        from ..core.stats import shared_with
+        comps = [c for _, c, _ in self.results if c is not None]
+        return {i: j for i, j in enumerate(shared_with([c.source for c in comps])) if j is not None}
+
+    def _repeat_words(self) -> str:
+        """The spectra left out of Mean, SD (n) and Δ and why, in words; '' when none is."""
+        labs = [lab for lab, c, _ in self.results if c is not None]
+        return "; ".join(f"{labs[i]} (shares counts with {labs[j]})" for i, j in sorted(self.repeats().items()))
+
+    def summary(self) -> list[tuple[str, str, str]]:
+        """Per row of the table: (mean, "SD (n)", tooltip) over the spectra shown; [] when the table has no such
+        columns (fewer than two spectra that are measurements of their own, or the Analysed depth basis)."""
+        return self._summary(*self._rows()[:3])[0]
+
+    def _summary(self, names, cells, nums) -> tuple[list[tuple[str, str, str]], str]:
+        """`summary`, and the total of the means of the rows (of the means, not of the cells as rounded)."""
+        basis = self.basis.currentData()
+        rep = self.repeats()
+        n_spec = (len(cells[0]) if cells else 0) - len(rep)  # the spectra that are measurements of their own
+        if basis == "depth" or n_spec < 2:
+            return [], ""
+        unit, d = self._unit()
+        twice = f"\nNot in the mean: {self._repeat_words()}" if rep else ""
+        out, means = [], []
+        for nm, row in zip(names, cells):
+            got = [v for i, v in nums.get(nm, {}).items() if i not in rep]
+            nd = sum(1 for i, (val, _, _) in enumerate(row) if val == "n.d." and i not in rep)
+            left = [f"not detected in {nd}"] if nd else []
+            if n_spec - len(got) - nd:
+                left.append(f"no value in {n_spec - len(got) - nd}")
+            left = f"\nLeft out, of the {n_spec} spectra: {', '.join(left)}" if left else ""
+            if nd and got:
+                left += " (the mean of the detected values is above the mean over all the spectra)"
+            left += twice
+            total = spread([v for v, _, _ in got], [s for _, s, _ in got])
+            if total is None:
+                out.append(("", "", f"No value in the {n_spec} spectra: no mean{twice}"))
+                continue
+            means.append(total.mean)
+            if total.n == 1:
+                out.append((f"{total.mean:.{d}f}", "— (1)", f"One spectrum with a value in this row: "
+                                                            f"{total.mean:.{d}f} {unit}, no standard deviation{left}"))
+                continue
+            counting = spread([v for v, _, _ in got], [c for _, _, c in got])
+            tip = (f"Mean of {total.n} spectra: {total.mean:.{d}f} {unit}\n"
+                   f"SD between the spectra {_two(total.sd)} (n − 1); standard error of the mean {_two(total.sem)} "
+                   f"(SD/√n)")
+            if np.isfinite(counting.ratio):
+                # the normalisation to 100 % ties the rows together: a major element scatters less than its own
+                # peak ((1 - w) x its counting noise, plus the share of the others), so spectra that agree read 1
+                # or less, not 1
+                tip += (f"\nScatter between spectra = {_two(counting.ratio)} × the counting noise of one spectrum "
+                        f"(median {_two(counting.median_sigma)} {unit}); about 1 or below: the spectra agree (the "
+                        f"normalisation to 100 % makes a major element scatter less than its own peak)")
+            if np.isfinite(total.ratio):
+                tip += (f"\nScatter between spectra = {_two(total.ratio)} × the uncertainty of one spectrum (median ± "
+                        f"{_two(total.median_sigma)} {unit}): ± also holds the calibration spread, the same for every "
+                        f"spectrum, which does not make them differ")
+            out.append((f"{total.mean:.{d}f}", f"{total.sd:.{d}f} ({total.n})", tip + left))
+        return out, f"{sum(means):.{d}f}"
+
+    def nominal_columns(self) -> list[tuple[str, str, str, str]]:
+        """Per row of the table: (nominal, Δ = mean of the spectra shown − nominal, tooltip of the nominal, tooltip
+        of Δ); [] when the table has no such columns (no nominal composition typed, or a basis it is not given in)."""
+        return self._nominal_columns(*self._rows())[0]
+
+    def _nominal_columns(self, names, cells, nums, row_z) -> tuple[list[tuple[str, str, str, str]], str]:
+        """`nominal_columns`, and the total of the nominal values of the rows (of the values, not of the cells as
+        rounded: a nominal that fills the rows reads 100.00)."""
+        basis = self.basis.currentData()
+        if not self._nominal or basis not in C.NOMINAL_BASES or not names:
+            return [], ""
+        try:
+            nominal, _missing = C.nominal_values(self._nominal, [c for _, c, _ in self.results if c is not None], basis)
+        except ValueError:  # none of the rows is in the nominal: the notes say so
+            return [], ""
+        unit, d = self._unit()
+        rep = self.repeats()
+        n_spec = len(cells[0]) - len(rep)  # the spectra that are measurements of their own
+        out = []
+        for nm, row in zip(names, cells):
+            z = row_z.get(nm)
+            if z not in nominal:
+                why = ("Not written as an oxide: no nominal value in this basis" if nm.endswith("(not an oxide)") else
+                       "Not in the composition (coat, or not quantified): no nominal value")
+                out.append(("", "", why, why))
+                continue
+            nom = 100.0 * nominal[z]
+            nom_tip = f"Nominal: {nom:.{d}f} {unit}" + ("" if nom > 0 else " (not in the nominal composition typed)")
+            got = [v for i, v in nums.get(nm, {}).items() if i not in rep]
+            s = spread([v for v, _, _ in got], [sg for _, sg, _ in got])
+            if s is None:
+                out.append((f"{nom:.{d}f}", "", nom_tip, f"No measured value in this row: no difference with the "
+                                                         f"nominal {nom:.{d}f} {unit}"))
+                continue
+            delta = s.mean - nom
+            what = f"Mean of {s.n} spectra" if s.n > 1 else "Measured"
+            tip = f"{what} − nominal = {delta:+.{d}f} {unit} ({s.mean:.{d}f} − {nom:.{d}f})"
+            side = "Higher" if delta > 0 else "Lower"
+            if any(pm == "entered" for _, pm, _ in row):
+                tip += "\nEntered as not measured: the difference of two entries, no σ"
+            elif delta == 0:
+                tip += "\nEqual to nominal"
+            elif s.n > 1:
+                # A difference with a nominal value is a question of accuracy: the yardstick is the ± of a spectrum,
+                # which holds the calibration spread (it moves every spectrum together, so the SD between the
+                # spectra does not show it). The SD comes second: on a homogeneous sample it is small, and the
+                # difference in SD units is large without meaning that the sample is off.
+                if np.isfinite(s.median_sigma) and s.median_sigma > 0:
+                    tip += (f"\n{side} than nominal by {_two(abs(delta) / s.median_sigma)} × the ± of one spectrum "
+                            f"(median {_two(s.median_sigma)} {unit}: counting noise and calibration spread)")
+                else:
+                    tip += f"\n{side} than nominal; the ± of the spectra is not known"
+                if np.isfinite(s.sd) and s.sd > 0:
+                    tip += (f"\nThe {s.n} spectra agree within SD {_two(s.sd)} {unit}: the difference is "
+                            f"{_two(abs(delta) / s.sd)} × that scatter, the same in every spectrum")
+                else:
+                    tip += f"\nThe {s.n} spectra do not differ: no scatter to compare with"
+            elif np.isfinite(got[0][1]) and got[0][1] > 0:
+                tip += (f"\n{side} than nominal by {_two(abs(delta) / got[0][1])} σ (σ = 1σ of the spectrum, "
+                        f"{_two(got[0][1])} {unit})")
+            else:
+                tip += f"\n{side} than nominal; no σ to compare with (the uncertainty of this row is not known)"
+            if s.n < n_spec:
+                tip += f"\n{n_spec - s.n} of the {n_spec} spectra have no value in this row: not in the mean"
+            if rep:
+                tip += f"\nNot in the mean: {self._repeat_words()}"
+            shown = f"{delta:+.{d}f}"
+            out.append((f"{nom:.{d}f}", shown if float(shown) else f"{0.0:.{d}f}", nom_tip, tip))  # no "-0.00"
+        total = sum(100.0 * nominal[z] for z in {row_z.get(nm) for nm in names} if z in nominal)
+        return out, f"{total:.{d}f}"
+
+    def _nominal_notes(self, comps) -> tuple[str, str]:
+        """What the notes say of the nominal composition typed: (why it shows no column, what was done with it);
+        '' for a line there is nothing to say in."""
+        if self._nominal_error:
+            return self._nominal_error, ""
+        if not self._nominal or not comps:
+            return "", ""
+        basis = self.basis.currentData()
+        if basis not in C.NOMINAL_BASES:
+            return "", "Nominal: shown in the wt %, at % and oxide bases."
+        try:
+            _nominal, missing = C.nominal_values(self._nominal, [c for _, c in comps], basis)
+        except ValueError as exc:
+            return str(exc), ""
+        typed = sum(n.amount for n in self._nominal)
+        text = (f"Nominal: {', '.join(f'{n.formula} {n.amount:g}' for n in self._nominal)} taken as wt % of the "
+                f"compounds, normalised to 100 (typed total {typed:g}); converted to {NOMINAL_BASIS_TEXT[basis]} and "
+                f"normalised over the rows of the table, as the measured values are.")
+        if missing:
+            text += f" Not rows of the table, so left out: {', '.join(symbol(z) for z in missing)}."
+        return "", text
 
     def _depth_rows(self, comps):
         """Rows of the Analysed depth basis: per line (mass depth ug/cm2, depth um or '', tooltip), then the electron
@@ -513,16 +877,53 @@ class CompositionPanel(QWidget):
         errors = [(lab, err) for lab, c, err in self.results if c is None]
         t = self.table
         t.clear()
-        names, cells = self.rows()
-        depth = self.basis.currentData() == "depth"
-        unit = {"wt": "wt %", "at": "at %", "oxwt": "wt %", "oxmol": "mol %", "depth": "µg/cm²"}[self.basis.currentData()]
-        heads = ["Line" if depth else "Element" if self.basis.currentData() in ("wt", "at") else "Oxide"]
+        names, cells, nums, row_z = self._rows()
+        depth, formula = self.basis.currentData() == "depth", self.basis.currentData() == "formula"
+        if formula and self._formula_o is None and comps:  # the table says what it waits for
+            t.setColumnCount(1)
+            t.setRowCount(1)
+            t.setHorizontalHeaderLabels(["Atoms per formula"])
+            it = QTableWidgetItem(FORMULA_HINT)
+            it.setToolTip(FORMULA_TIP)
+            t.setItem(0, 0, it)
+            t.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+            self.notes.setText(self.notes_html(comps, errors))
+            self.filled.emit()
+            return
+        unit, digits = self._unit()
+        heads = ["Line" if depth else "Element" if self.basis.currentData() in ("wt", "at", "formula") else "Oxide"]
         for lab, _ in comps:
             heads += [f"{lab} ({unit})", "µm" if depth else "± (1σ)"]
+        first_extra = len(heads)  # the columns after those of the spectra
+        summ, mean_total = self._summary(names, cells, nums)
+        if summ:
+            heads += ["Mean", "SD (n)"]
+        first_nominal = len(heads)
+        nomi, nominal_total = self._nominal_columns(names, cells, nums, row_z)
+        if nomi:
+            heads += ["Nominal", "Δ"]
         t.setColumnCount(len(heads))
         t.setRowCount(len(names) + (1 if names and not depth else 0))
         t.setHorizontalHeaderLabels(heads)
-        for c in range(1, len(heads), 2):
+        if summ:
+            t.horizontalHeaderItem(first_extra).setToolTip(
+                f"Mean ({unit}) over the spectra shown that have a value in the row; n.d. and — are left out (the "
+                f"tooltip of each cell says how many)")
+            t.horizontalHeaderItem(first_extra + 1).setToolTip(
+                "Standard deviation between the spectra (n − 1), and the number of spectra in it. The tooltip of each "
+                "cell compares it with the uncertainty of one spectrum: a scatter near or below the counting noise "
+                "means the spectra agree, a larger one that they differ (the sample, or the conditions, vary). A sum shown "
+                "with a spectrum it holds, and a whole map or line shown with one of its regions, are left out. "
+                "Regions of one map count as separate measurements: true when they do not overlap")
+        if nomi:
+            t.horizontalHeaderItem(first_nominal).setToolTip(
+                f"The nominal composition typed (Nominal field), in {unit}: taken as wt % of the compounds, normalised "
+                f"to 100, converted to this basis and normalised over the rows of the table")
+            t.horizontalHeaderItem(first_nominal + 1).setToolTip(
+                f"Measured − nominal, in {unit}: the mean of the spectra shown minus the nominal value. The tooltip of "
+                f"each cell compares it with the ± of one spectrum (counting noise and calibration spread) and, with "
+                f"two spectra or more, with the scatter between them")
+        for c in range(1, first_extra, 2):
             t.horizontalHeaderItem(c).setToolTip(heads[c])
             t.horizontalHeaderItem(c + 1).setToolTip(
                 ("Depth in micrometres = mass depth / density: " + (f"{self._density:g} g/cm³ entered" if self._density
@@ -539,17 +940,41 @@ class CompositionPanel(QWidget):
                     it.setToolTip(tip)
                 t.setItem(r, 1 + 2 * i, a)
                 t.setItem(r, 2 + 2 * i, b)
+            if summ:
+                for c, text in enumerate(summ[r][:2]):
+                    it = QTableWidgetItem(text)
+                    it.setTextAlignment(right)
+                    it.setToolTip(summ[r][2])
+                    t.setItem(r, first_extra + c, it)
+            if nomi:
+                for c in range(2):
+                    it = QTableWidgetItem(nomi[r][c])
+                    it.setTextAlignment(right)
+                    it.setToolTip(nomi[r][2 + c])
+                    t.setItem(r, first_nominal + c, it)
         if names and not depth:
             r = len(names)
             t.setItem(r, 0, QTableWidgetItem("Total"))
             for i in range(len(comps)):
-                tot = sum(float(cells[k][i][0]) for k in range(len(names))
-                          if cells[k][i][0] not in ("", "—", "n.d."))
-                it = QTableWidgetItem(f"{tot:.2f}")
+                tot = sum(float(cells[k][i][0]) for k in range(len(names)) if cells[k][i][0] not in NO_VALUE)
+                it = QTableWidgetItem(f"{tot:.{digits}f}")
                 it.setTextAlignment(right)
-                it.setToolTip("Normalized to 100 % over the quantified elements"
+                it.setToolTip(f"Sum of the cations in a formula unit of {self._formula_o:g} oxygens" if formula else
+                              "Normalized to 100 % over the quantified elements"
                               + (" and the compounds entered as not measured" if self._nm else ""))
                 t.setItem(r, 1 + 2 * i, it)
+            if summ:
+                it = QTableWidgetItem(mean_total)
+                it.setTextAlignment(right)
+                it.setToolTip("Sum of the means of the rows. It differs from the totals of the spectra when a row is "
+                              "not detected in some of them: those are left out of its mean")
+                t.setItem(r, first_extra, it)
+            if nomi:
+                it = QTableWidgetItem(nominal_total)
+                it.setTextAlignment(right)
+                it.setToolTip("Sum of the nominal values of the rows: the nominal composition is normalised over the "
+                              "rows of the table")
+                t.setItem(r, first_nominal, it)
         t.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
         self.notes.setText(self.notes_html(comps, errors))
         self.filled.emit()
@@ -564,6 +989,23 @@ class CompositionPanel(QWidget):
                 + lay.spacing() + table + lay.spacing()
                 + self.notes_area.maximumHeight() + m.bottom())
 
+    def _coat_note(self) -> str:
+        """The sentence of the notes for a coat left out of the peak fit (carbon). A metal coat is said by each
+        composition (`core.composition.compose`: a line of its own)."""
+        coat, in_fit = self.coat()
+        out = [symbol(z) for z in self.zs if z in coat]
+        return f" {', '.join(out)} left out (coating)." if out and not in_fit else ""
+
+    def _basis_note(self) -> str:
+        """The sentence of the notes on where the oxygen of the basis shown comes from."""
+        basis = self.basis.currentData()
+        if basis in ("oxwt", "oxmol"):
+            return " Oxides: O by stoichiometry from the valence table."
+        if basis == "formula" and self._formula_o is not None:
+            return (f" Atoms per formula unit of {self._formula_o:g} oxygens: cations from the valence table, O by "
+                    f"stoichiometry (a measured O is not used); an element with no valence is not in the formula.")
+        return ""
+
     def notes_html(self, comps, errors) -> str:
         parts = []
         if self._nm_error:
@@ -572,6 +1014,16 @@ class CompositionPanel(QWidget):
         if self._density_error:
             parts.append(f"<span style='color:{theme.tone_color('warning')}'>! Density: {self._density_error}. "
                          f"No depth in micrometres.</span>")
+        nominal_problem, nominal_fact = self._nominal_notes(comps)
+        if nominal_problem:
+            parts.append(f"<span style='color:{theme.tone_color('warning')}'>! Nominal: {nominal_problem}. "
+                         f"No nominal column.</span>")
+        if self.basis.currentData() == "formula":
+            if self._formula_error:
+                parts.append(f"<span style='color:{theme.tone_color('warning')}'>! O per formula: "
+                             f"{self._formula_error}. No formula.</span>")
+            elif self._formula_o is None:
+                parts.append(f"{FORMULA_HINT}: the table then gives the atoms of each cation in one formula unit.")
         if self.basis.currentData() == "depth":
             from ..core.depth import FRACTION
             made = sorted({n for _, c in comps if c.depth is not None for n in c.depth.notes})
@@ -611,6 +1063,32 @@ class CompositionPanel(QWidget):
                          f"{who}: {text}</span>{link}")
         for lab, err in errors:
             parts.append(f"<span style='color:{theme.tone_color('warning')}'>! {lab}: {err}</span>")
+        coat, in_fit = self.coat()
+        unmarked = [z for z in coat if z not in self.zs] if in_fit and comps else []
+        if unmarked:  # the choice does nothing for them: said, with the way to change it
+            parts.append(f"Coating {self.coating.currentText()}: {', '.join(symbol(z) for z in unmarked)} not marked, "
+                         f"so not in the peak fit. "
+                         + " · ".join(f"<a href='mark:{z}'>Mark {symbol(z)}</a>" for z in unmarked))
+        n_own = len(comps) - len(self.repeats())
+        if self.basis.currentData() != "depth" and self.repeats() and (n_own >= 2 or self._nominal):
+            # the same counts twice are not two measurements: said once, a fact in plain text, and only when the
+            # table shows a mean or a difference (a whole map next to a selection, with nothing typed, shows none)
+            parts.append(f"Not in Mean, SD (n) and Δ: {self._repeat_words()}. "
+                         + ("Δ is that of the one spectrum left." if n_own < 2 else
+                            f"They are taken over the {n_own} other spectra."))
+        if self.basis.currentData() != "depth":
+            # O measured against the O of the oxides, where it can be said (O measured, every valence known): a fact
+            # in plain text, no tone and no verdict
+            checks = [(lab, oxygen_ratio(c.quant)) for lab, c in comps if c.quant is not None]
+            checks = [(lab, k) for lab, k in checks if k is not None]
+            if len(checks) == 1:
+                parts.append(f"{checks[0][0]}: {oxygen_sentence(checks[0][1])}")
+            elif checks:
+                parts.append("O measured / O of the oxides (measured at %, at % from the valences): "
+                             + "; ".join(f"{lab} {k:.2f} ({100 * m:.1f}, {100 * need:.1f})"
+                                         for lab, (k, m, need) in checks))
+        if nominal_fact:
+            parts.append(nominal_fact)
         for (kv, n), cal in cals.items():
             loo = cal.get("sensitivities", {})
             if cal.get("matrix"):
@@ -626,8 +1104,8 @@ class CompositionPanel(QWidget):
                              f"matrix correction, normalized to 100 % (no beam current on the sample). "
                              f"{'Median error on the standards, each predicted from the others' + at + ': ' + errs + '. ' if errs else ''}"
                              f"Elements neither marked nor entered as not measured (B, Li, H) are not in the total."
-                             f"{' C left out (coating).' if self.leave_c.isChecked() and Z_C in self.zs else ''}"
-                             f"{' Oxides: O by stoichiometry from the valence table.' if self.basis.currentData() in ('oxwt', 'oxmol') else ''}</i>")
+                             f"{self._coat_note()}"
+                             f"{self._basis_note()}</i>")
                 continue
             errs = ", ".join(f"{k.split()[0]} {100 * v['leave_one_out_median_rel_err']:.0f} %"
                              for k, v in loo.items() if np.isfinite(v["leave_one_out_median_rel_err"]))
@@ -644,8 +1122,8 @@ class CompositionPanel(QWidget):
                          f"{f' (left out: {left})' if left else ''}. "
                          f"{'Median error against EDAX, each analysis predicted from the others (elements ≥ 0.5 wt % and ≥ 10 σ; minor elements have no such estimate): ' + errs + '. ' if errs else ''}"
                          f"No ZAF of its own: a region far from the calibrated compositions may be off by more."
-                         f"{' C left out (coating).' if self.leave_c.isChecked() and Z_C in self.zs else ''}"
-                         f"{' Oxides: O by stoichiometry from the valence table.' if self.basis.currentData() in ('oxwt', 'oxmol') else ''}</i>")
+                         f"{self._coat_note()}"
+                         f"{self._basis_note()}</i>")
         return "<br>".join(parts)
 
     def _link(self, href: str):
@@ -665,7 +1143,7 @@ class CompositionPanel(QWidget):
         res = [(lab, c) for lab, c, _ in self.results if c is not None]
         if not res:
             return []
-        return write_composition(res, path, self._density)
+        return write_composition(res, path, self._density, self._formula_o, self._nominal)
 
     def export_dialog(self):
         self._settle()

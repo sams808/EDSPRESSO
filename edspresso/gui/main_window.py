@@ -28,10 +28,12 @@ from ..core.metadata import methods_text
 from ..export.metadata import export_metadata, write_analysis_json
 from ..export.paths import default_output_dir, safe_name
 from ..io import open_project
-from ..io.model import Analysis, Field, Project
-from . import theme
+from ..io.elements import symbol
+from ..io.model import Analysis, Field, Project, Specimen
+from . import names, theme
 from .details import DetailsPanel, QtLogHandler
-from .elements_panel import ElementSet, ElementsPanel
+from .elements_panel import (ElementSet, ElementsPanel, file_marks, remove_set, save_set, saved_sets,
+                             store_file_marks)
 from .jobs import Jobs
 from .navigator import Navigator
 from .shortcuts import key_text, native_text
@@ -39,6 +41,14 @@ from .views.base import DocumentView
 from .widgets import copy_menu, install_no_wheel, open_folder, settings
 
 log = logging.getLogger("edspresso.gui")
+
+MANY_FILES = 12  # a folder with more projects than this is opened only after a question
+LINES_MARGIN_KEV = 0.4  # room left on each side of an element's lines by "Show the lines of ..."
+
+
+def xlines_min_overvoltage() -> float:
+    from ..core import lines as xlines
+    return xlines.MIN_OVERVOLTAGE
 MAX_RECENT = 10
 MIN_SIZE = (1200, 760)
 WIDE_PX = 1450  # narrower windows: Elements tabbed with Project (left) by default
@@ -57,7 +67,9 @@ def menu_actions(widget) -> list[QAction]:
 
 
 QUICK_START = """<h3>EDSPRESSO in one minute</h3>
-<p><b>Open</b> one or more .edaxh5 files (File &gt; Open, or drop them on the window). They are never modified.</p>
+<p><b>Open</b> one or more .edaxh5 files (File &gt; Open, or drop them on the window). Their data are never modified;
+only Rename (right-click an item of the Project panel, or F2) writes into a file: the new name, with the original
+one kept.</p>
 <p><b>Click</b> an item on the left to look at it: a field shows its image with every analysis outlined (click an
 outline to open it); a map opens the map explorer; a line scan its profiles; an area or spot its spectrum.
 <b>Ctrl/Shift-click</b> several analyses to overlay their spectra. A click opens a preview tab; working in it, or a
@@ -91,6 +103,8 @@ class MainWindow(QMainWindow):
             theme.apply(app, self._settings.value("scheme", "system"), self._settings.value("text_size", "normal"))
         install_no_wheel(app)
         self._tool_windows: list = []
+        self._auto_results: dict[str, object] = {}  # view key -> the last Auto ID result of that view
+        self._app_only_told: set[Path] = set()  # files whose renames stay in the app: said in a box once each
 
         self.elements = ElementSet(self)
         self.jobs = Jobs(self)
@@ -117,9 +131,13 @@ class MainWindow(QMainWindow):
         self.navigator.open_requested.connect(self.open_node)
         self.navigator.current_changed.connect(self._navigator_current)
         self.navigator.context_requested.connect(self._navigator_menu)
+        self.navigator.rename_requested.connect(self._ask_rename)
         self.nav_dock = self._dock("Project", "nav_dock", self.navigator, Qt.DockWidgetArea.LeftDockWidgetArea)
         self.elements_panel = ElementsPanel(self.elements)
         self.elements_panel.mark_all_requested.connect(self._mark_edax)
+        self.elements_panel.auto_id_requested.connect(self.auto_id)
+        self.elements_panel.auto_report_requested.connect(self._show_auto_report)
+        self.elements_panel.lines_requested.connect(self._show_lines)
         el_scroll = QScrollArea()
         el_scroll.setWidgetResizable(True)
         el_scroll.setWidget(self.elements_panel)
@@ -249,6 +267,9 @@ class MainWindow(QMainWindow):
         m = mb.addMenu("&File")
         m.setToolTipsVisible(True)
         self.act_open = self._act(m, "Open…", self._open_dialog, "Open EDAX APEX projects (.edaxh5), read-only", "Ctrl+O")
+        self._act(m, "Open folder…", self._open_folder_dialog,
+                  "Open every EDAX APEX project (.edaxh5) of a folder (its sub-folders are not searched)",
+                  "Ctrl+Shift+O")
         self.recent_menu = m.addMenu("Open recent")
         self.act_close_file = self._act(m, "Close file", self._close_current_file, "Close the file of the active tab")
         m.addSeparator()
@@ -299,6 +320,10 @@ class MainWindow(QMainWindow):
             v.addAction(a)
         self._act(v, "Reset layout", self._reset_layout, "Default panel sizes and positions")
         v.addSeparator()
+        self._act(v, "Next analysis", self._call(self._step_analysis, 1),
+                  "Open the next analysis of the Project panel", "Alt+Down")
+        self._act(v, "Previous analysis", self._call(self._step_analysis, -1),
+                  "Open the previous analysis of the Project panel", "Alt+Up")
         self.act_close_tab = self._act(v, "Close tab", self._close_current_tab, "Close the active tab", "Ctrl+W")
         self._act(v, "Close all tabs", self._close_all_tabs, "Close every tab")
 
@@ -309,8 +334,26 @@ class MainWindow(QMainWindow):
                                      "net intensities", "Ctrl+K")
         self.act_methods = self._act(t, "Methods text…", self._show_methods,
                                      "A methods paragraph written from the file's values only", "Ctrl+M")
+        self.act_overview = self._act(t, "Project overview…", self._show_overview,
+                                      "Every analysis of the file in one table: beam energy, live time, counts, "
+                                      "count rate; double-click a row to open it")
+        t.addSeparator()
+        self.act_auto_id = self._act(t, "Auto ID: find the elements", self.auto_id,
+                                     "Find the elements whose lines explain the peaks of the active view and mark "
+                                     "them (also the Auto ID button of the Elements panel)", "Ctrl+I")
         self._act(t, "Mark elements by symbol…", self.elements_panel._type_symbols,
                   "Type element symbols to mark (e.g. Si Na O Fe)")
+        self.sets_menu = t.addMenu("Element sets")
+        self.sets_menu.setToolTipsVisible(True)
+        self.sets_menu.aboutToShow.connect(self._fill_sets_menu)
+        self.act_undo_marks = self._act(t, "Undo marking", self.elements.undo,
+                                        "Back to the elements marked before the last change (a click, Auto ID, EDAX "
+                                        "set, Clear)", "Ctrl+Z")
+        self.act_redo_marks = self._act(t, "Redo marking", self.elements.redo, "Forward again", "Ctrl+Shift+Z")
+        self.act_beam = self._act(t, "Beam energy check…", self._show_beam_check,
+                                  "Which lines of the marked elements the beam energy of the active view excites, "
+                                  "and how well (overvoltage)")
+        t.addSeparator()
         self._act(t, "Oxide valences…", self._edit_valences, "Valences used to write elements as oxides")
         t.addSeparator()
         self._act(t, "Open settings folder", self._open_config_dir,
@@ -356,6 +399,13 @@ class MainWindow(QMainWindow):
                            (self.act_export_everything, has_p, "open a file first"),
                            (self.act_export_meta, has_p, "open a file first"),
                            (self.act_methods, has_p, "open a file first"),
+                           (self.act_overview, has_p, "open a file first"),
+                           (self.act_undo_marks, self.elements.can_undo(), "no earlier marking"),
+                           (self.act_redo_marks, self.elements.can_redo(), "nothing undone"),
+                           (self.act_beam, bool(self.elements.zs) and v is not None and bool(v.beam_kev()),
+                            "mark elements and open a view first"),
+                           (self.act_auto_id, v is not None and v.auto_id_source() is not None,
+                            "open a spectrum, a map or a line scan first"),
                            (self.act_close_file, has_p, "no file is open"),
                            (self.act_close_tab, v is not None, "no tab is open")):
             a.setEnabled(ok)
@@ -486,7 +536,7 @@ class MainWindow(QMainWindow):
 
     def dragEnterEvent(self, event):
         urls = event.mimeData().urls() if event.mimeData().hasUrls() else []
-        if any(u.toLocalFile().lower().endswith(".edaxh5") for u in urls):
+        if any(u.toLocalFile().lower().endswith(".edaxh5") or Path(u.toLocalFile()).is_dir() for u in urls):
             event.acceptProposedAction()
 
     def dropEvent(self, event):
@@ -494,6 +544,9 @@ class MainWindow(QMainWindow):
         for u in event.mimeData().urls():
             if u.toLocalFile().lower().endswith(".edaxh5"):
                 self.open_file(Path(u.toLocalFile()))
+                hit = True
+            elif Path(u.toLocalFile()).is_dir():
+                self.open_folder(Path(u.toLocalFile()))
                 hit = True
         if hit:
             event.acceptProposedAction()
@@ -504,6 +557,33 @@ class MainWindow(QMainWindow):
                                                 "EDAX APEX (*.edaxh5);;All files (*)")
         for p in paths:
             self.open_file(Path(p))
+
+    def _open_folder_dialog(self):
+        d = QFileDialog.getExistingDirectory(self, "Open every EDAX APEX project of a folder",
+                                             self._settings.value("last_dir", ""))
+        if d:
+            self.open_folder(Path(d))
+
+    def open_folder(self, folder: Path) -> int:
+        """Open every .edaxh5 file of a folder (not its sub-folders), in name order. Returns how many it holds.
+        Above MANY_FILES the user is asked first: each file adds its tree to the Project panel."""
+        files = sorted(p for p in Path(folder).iterdir() if p.is_file() and p.suffix.lower() == ".edaxh5")
+        if not files:
+            self.statusBar().showMessage(f"no .edaxh5 file in {folder} (sub-folders are not searched)", 8000)
+            return 0
+        if len(files) > MANY_FILES and QMessageBox.question(
+                self, APP_NAME, f"{folder.name} holds {len(files)} EDAX APEX projects. Open them all?"
+        ) != QMessageBox.StandardButton.Yes:
+            return len(files)
+        for p in files:
+            self.open_file(p)
+        self.statusBar().showMessage(f"opened {len(files)} file(s) of {folder}", 8000)
+        return len(files)
+
+    def _step_analysis(self, direction: int):
+        self.nav_dock.show()
+        if not self.navigator.step(direction):
+            self.statusBar().showMessage("no next analysis" if direction > 0 else "no previous analysis", 4000)
 
     @property
     def project(self) -> Project | None:
@@ -526,6 +606,7 @@ class MainWindow(QMainWindow):
             log.error("could not open %s: %s", path, exc)
             QMessageBox.warning(self, APP_NAME, f"Could not open {path.name}.\n\n{exc}\n\n{path}")
             return
+        names.apply(project)  # the names an earlier session kept in the app (the file could not be written)
         self.projects.append(project)
         self.navigator.add_project(project)
         self._add_recent(project.path)
@@ -677,6 +758,8 @@ class MainWindow(QMainWindow):
         i = self.docs.indexOf(view)
         if i >= 0:
             self.docs.removeTab(i)
+        self.jobs.cancel(f"autoid:{view.key()}")
+        self._auto_results.pop(view.key(), None)
         view.shutdown()
         if self._preview is view:
             self._preview = None
@@ -767,7 +850,19 @@ class MainWindow(QMainWindow):
         if v is None:
             self.elements_panel.set_context(None, [], None)
             return
-        self.elements_panel.set_context(v.beam_kev(), v.edax_zs(), v.fwhm_at())
+        self.elements_panel.set_context(v.beam_kev(), v.edax_zs(), v.fwhm_at(),
+                                        auto_id=v.auto_id_source() is not None,
+                                        auto_result=self._auto_result_of(v))
+
+    def _auto_result_of(self, v):
+        """The last Auto ID result of a view, or None: also when the view no longer shows what was searched (a
+        spectrum added to or removed from a list), since "marked, not found" would then speak of spectra that were
+        never searched."""
+        res, sig = self._auto_results.get(v.key(), (None, None))
+        if res is not None and sig is not None and sig != v.auto_id_signature():
+            del self._auto_results[v.key()]
+            return None
+        return res
 
     def _peak_clicked(self, e: float):
         self.el_dock.show()
@@ -781,6 +876,183 @@ class MainWindow(QMainWindow):
                 v.on_elements_changed()
         finally:
             QApplication.restoreOverrideCursor()
+        v = self.current_view()
+        if v is not None and v.project in self.projects:  # Tools > Element sets offers them again for this file
+            store_file_marks(v.project.path, self.elements.zs)
+        self._update_actions()
+
+    def _fill_sets_menu(self):
+        """Tools > Element sets: the set marked last with the file of the active view, the sets saved by name,
+        save the marked elements, remove a set. Choosing a set marks exactly its elements (Undo marking reverts)."""
+        m = self.sets_menu
+        m.clear()
+
+        def names_of(zs):
+            return " ".join(symbol(z) for z in zs)
+
+        p = self.project
+        last = file_marks(p.path) if p is not None else []
+        if last and last != self.elements.zs:
+            a = m.addAction(f"Marked last with {p.path.name}: {names_of(last)}",
+                            self._call(self.elements.set, last))
+            a.setToolTip("The elements that were marked the last time a view of this file was active")
+            m.addSeparator()
+        sets = saved_sets()
+        for name, zs in sorted(sets.items()):
+            a = m.addAction(f"{name}: {names_of(zs)}", self._call(self.elements.set, zs))
+            a.setToolTip("Mark exactly these elements")
+        if sets:
+            m.addSeparator()
+        a = m.addAction("Save the marked elements as…", self._save_set)
+        a.setEnabled(bool(self.elements.zs))
+        a.setToolTip("Keep the marked elements under a name, for the next sample of the same kind"
+                     if self.elements.zs else "Not available: mark elements first")
+        if sets:
+            rm = m.addMenu("Remove a set")
+            for name in sorted(sets):
+                rm.addAction(name, self._call(remove_set, name))
+
+    def _save_set(self):
+        from PySide6.QtWidgets import QInputDialog
+        name, ok = QInputDialog.getText(self, "Save the marked elements",
+                                        "Name of this set (" + " ".join(symbol(z) for z in self.elements.zs) + "):")
+        if ok and name.strip():
+            save_set(name, self.elements.zs)
+            self.statusBar().showMessage(f"saved the element set '{name.strip()}' (Tools > Element sets)", 6000)
+
+    def _show_lines(self, z: int):
+        """Zoom the spectrum plots of the active view on the lines of an element (Elements panel, right-click)."""
+        from ..core import lines as xlines
+        from .plotkit import SpectrumPlot
+        v = self.current_view()
+        beam = v.beam_kev() if v is not None else None
+        plots = [p for p in v.findChildren(SpectrumPlot) if p.isVisible()] if v is not None else []
+        es = [ln.energy_kev for ln in xlines.excited_lines(z, beam)] if beam else []
+        if not plots or not es:
+            self.statusBar().showMessage(f"{symbol(z)}: no spectrum in the active view" if not plots else
+                                         f"{symbol(z)}: no line excited at {beam:g} kV", 6000)
+            return
+        self.elements.add(z)
+        for p in plots:
+            p.set_x_range(max(0.0, min(es) - LINES_MARGIN_KEV), max(es) + LINES_MARGIN_KEV)
+
+    def _table_window(self, title: str, heads, rows, text: str = "", tips=None, on_open=None, size=(900, 480)):
+        """A non-modal window with one read-only table (copy menu) and a line of text under it. rows: lists of cell
+        texts; tips: one tooltip per row or None; on_open(row index): called on a double-click."""
+        from PySide6.QtWidgets import QHeaderView, QTableWidget, QTableWidgetItem
+        from .widgets import enable_copy_menu, wrapping_label
+        dlg = QDialog(self)
+        dlg.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        dlg.setModal(False)
+        dlg.setWindowTitle(title)
+        lay = QVBoxLayout(dlg)
+        t = QTableWidget(len(rows), len(heads))
+        t.setObjectName("tool_table")
+        t.setHorizontalHeaderLabels(list(heads))
+        t.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        t.setAlternatingRowColors(True)
+        t.verticalHeader().setVisible(False)
+        for r, cells in enumerate(rows):
+            for c, cell in enumerate(cells):
+                it = QTableWidgetItem(cell)
+                if tips is not None and tips[r]:
+                    it.setToolTip(tips[r])
+                t.setItem(r, c, it)
+        t.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        enable_copy_menu(t)
+        if on_open is not None:
+            t.cellDoubleClicked.connect(lambda r, _c: on_open(r))
+        lay.addWidget(t, 1)
+        if text:
+            lab = wrapping_label(text, "muted")
+            lab.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            lay.addWidget(lab)
+        bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        bb.rejected.connect(dlg.reject)
+        lay.addWidget(bb)
+        # wide enough for every column, within the screen the main window is on
+        need = t.horizontalHeader().length() + t.verticalScrollBar().sizeHint().width() + 48
+        room = self.screen().availableGeometry().width() - 80
+        dlg.resize(min(max(size[0], need), max(size[0], room)), size[1])
+        self._keep_tool_window(dlg)
+        dlg.show()
+        return dlg
+
+    def _show_beam_check(self):
+        from ..core import beam
+        v = self.current_view()
+        kv = v.beam_kev() if v is not None else None
+        if not kv or not self.elements.zs:
+            return
+        kvs = v.beam_kevs() or [kv]  # a list of spectra can hold several beam energies: one block of rows each
+        u_min = xlines_min_overvoltage()
+        cells, text = [], []
+        for k in kvs:
+            rows = beam.check(self.elements.zs, k)
+            cells += [[f"{k:g}", r.name, f"{r.energy_kev:.3f}", f"{r.edge_kev:.3f}", f"{r.overvoltage:.2f}",
+                       f"{r.kv_for_min:.1f}", ("! " if r.used and r.status == beam.WEAK else "") + r.words]
+                      for r in rows]
+            text += beam.summary(rows, k)
+        self._table_window(
+            "Beam energy check: " + ", ".join(f"{k:g}" for k in kvs) + f" kV ({v.title()})",
+            ["Beam (kV)", "Line", "Energy (keV)", "Edge (keV)", "U", f"kV for U = {u_min:g}", "At this beam energy"],
+            cells,
+            " ".join(text) + f" U = beam energy / edge energy of the line's shell; below 1 the line is not excited, "
+            f"and the app prefers a line with U of {u_min:g} or more.", size=(860, 460))
+
+    def _show_overview(self):
+        from ..core import overview
+        p = self.project
+        if p is None:
+            return
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            rows = overview.rows(p)
+        finally:
+            QApplication.restoreOverrideCursor()
+        log.info("project overview of %s: %d analyses", p.path, len(rows))
+        zs = [z for z in self.elements.zs]
+        n0 = len(overview.COLUMNS)
+        dlg = self._table_window(
+            f"Project overview: {p.path.name}", list(overview.COLUMNS) + [f"{symbol(z)} (cps)" for z in zs],
+            [r.cells() + ["…"] * len(zs) for r in rows],
+            f"{len(rows)} analyses with a spectrum (a map or a line scan: its sum spectrum). Beam energies: "
+            f"{overview.beam_energies(rows) or 'none'}. Values as the file records them; double-click a row to open "
+            "the analysis."
+            + (" Last columns: net count rate of the marked elements, from the peak fit of the Net intensities "
+               "table (± counting uncertainty; — = no line excited or fitted); they compare between analyses only "
+               "at one beam energy and beam current." if zs else
+               " Mark elements before opening this window to add their net count rates."),
+            on_open=lambda r: self.navigator.select(p, rows[r].analysis, open_now=True), size=(1040, 520))
+        if not zs or not rows:
+            return
+        from PySide6.QtWidgets import QTableWidget, QTableWidgetItem
+        table = dlg.findChild(QTableWidget, "tool_table")
+        key = f"overview:{id(dlg)}"
+
+        def fill(res):
+            import shiboken6
+            if not shiboken6.isValid(table):  # the window was closed while the fits ran
+                return
+            for r, vals in enumerate(res):
+                for c, z in enumerate(zs, n0):
+                    v = vals.get(z)
+                    cell = QTableWidgetItem("—" if v is None else f"{v[0]:.4g} ± {v[1]:.2g}")
+                    cell.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+                    table.setItem(r, c, cell)
+
+        def failed(msg):
+            import shiboken6
+            self.statusBar().showMessage(f"Project overview: the net intensities were not computed: {msg}", 12000)
+            if not shiboken6.isValid(table):
+                return
+            for r in range(table.rowCount()):
+                for c in range(n0, table.columnCount()):
+                    table.setItem(r, c, QTableWidgetItem("—"))
+
+        dlg.finished.connect(lambda *_: self.jobs.cancel(key))  # a closed window takes its job with it
+        self.jobs.submit(key, f"Net intensities of {len(rows)} analyses",
+                         lambda progress, cancelled: overview.net_rates(rows, zs, progress, cancelled), fill, failed)
 
     def _preview_changed(self):
         v = self.current_view()
@@ -791,6 +1063,70 @@ class MainWindow(QMainWindow):
         v = self.current_view()
         if v is not None and v.edax_zs():
             self.elements.set(list(self.elements.zs) + [z for z in v.edax_zs() if z not in self.elements])
+
+    def auto_id(self):
+        """Search the elements of the active view (core.autoid) on a worker and mark what is found. The search
+        starts from nothing: the elements marked now are not taken as known (a wrong mark would hide a peak), and
+        none is unmarked."""
+        v = self.current_view()
+        source = v.auto_id_source() if v is not None else None
+        if source is None:
+            self.statusBar().showMessage("Auto ID: open a spectrum, a map or a line scan first", 6000)
+            return
+        key, sig, independent = v.key(), v.auto_id_signature(), v.auto_id_independent
+
+        def work(progress, cancelled):
+            from ..core import autoid
+            spectra = source(lambda f: progress(0.3 * f), cancelled)
+            return autoid.identify_many(spectra, progress=lambda f: progress(0.3 + 0.7 * f), cancelled=cancelled,
+                                        independent=independent)
+
+        def failed(msg):  # the note of an earlier search must not stay as if it were this one's
+            self._auto_results.pop(key, None)
+            self._context_from_view()
+            self.statusBar().showMessage(f"Auto ID did not finish: {msg}", 12000)
+
+        self.jobs.submit(f"autoid:{key}", "Auto ID: searching the elements", work,
+                         lambda res: self._auto_id_done(key, res, sig), failed)
+
+    def _auto_id_done(self, key: str, res, sig=None):
+        if self.find_view(key) is None:  # its tab was closed meanwhile
+            return
+        self._auto_results[key] = (res, sig)
+        new = [z for z in res.zs if z not in self.elements]
+        log.info("Auto ID %s: %s; newly marked %s", key, res.summary(), [symbol(z) for z in new])
+        if new:
+            self.elements.set(list(self.elements.zs) + new)
+        self._context_from_view()
+        self.el_dock.show()
+        self.el_dock.raise_()  # in front when it shares the side with Project: the result is in this panel
+        marked =("; marked " + ", ".join(symbol(z) for z in new)) if new else "; nothing new to mark"
+        self.statusBar().showMessage(f"Auto ID: {res.summary()}{marked}", 15000)
+
+    def _show_auto_report(self):
+        v = self.current_view()
+        res = self._auto_result_of(v) if v is not None else None
+        if res is None:
+            return
+        dlg = QDialog(self)
+        dlg.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        dlg.setModal(False)
+        dlg.setWindowTitle(f"Auto ID report: {v.title()}")
+        lay = QVBoxLayout(dlg)
+        ed = QPlainTextEdit(res.report(marked=self.elements.zs))
+        ed.setReadOnly(True)
+        ed.setFont(theme.mono_font())  # the found lines are a table
+        ed.setObjectName("auto_id_report")
+        lay.addWidget(ed)
+        bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        copy = bb.addButton("Copy", QDialogButtonBox.ButtonRole.ActionRole)
+        copy.setToolTip("Copy the report as text")
+        copy.clicked.connect(lambda: QApplication.clipboard().setText(ed.toPlainText()))
+        bb.rejected.connect(dlg.reject)
+        lay.addWidget(bb)
+        dlg.resize(760, 520)
+        self._keep_tool_window(dlg)
+        dlg.show()
 
     # ================================================================== workspace API (used by the views)
     def compare(self, spectra):
@@ -952,6 +1288,17 @@ class MainWindow(QMainWindow):
             menu.addAction(f"Overlay {len(ans)} spectr{'a' if len(ans) > 1 else 'um'}",
                            lambda: self.open_node(p, ans, pin=True))
             menu.addAction("Add to Compare", lambda: self.compare([a.spectrum for a in ans]))
+        if isinstance(node, (Specimen, Field, Analysis)):
+            a = menu.addAction("Rename…\tF2", lambda: self._ask_rename(item))
+            a.setToolTip("Another name on screen, in exports and in the file (only its Name is written); the file "
+                         "keeps the original name")
+            a = menu.addAction("Original name", lambda: self._original_name(p, node))
+            renamed = node.original_name is not None or node.name != node.stored_name
+            a.setToolTip(f"Back to “{node.original_name}”: written into the file again"
+                         if node.original_name is not None
+                         else f"Back to the name in the file: “{node.stored_name}”" if renamed
+                         else "Not available: the item has its original name")
+            a.setEnabled(renamed)
         if node is not None:
             menu.addAction("Export metadata (JSON)…", lambda: self._export_node_metadata(p, node))
             menu.addSeparator()
@@ -963,6 +1310,91 @@ class MainWindow(QMainWindow):
 
     def _navigator_menu(self, item, gpos):
         self.navigator_menu(item).exec(gpos)
+
+    # ================================================================== names of specimens, fields and analyses
+    def _ask_rename(self, item):
+        from PySide6.QtWidgets import QInputDialog
+        p, node = self.navigator.node_of(item) if item is not None else (None, None)
+        if not isinstance(node, (Specimen, Field, Analysis)):
+            return
+        kind = "specimen" if isinstance(node, Specimen) else "field" if isinstance(node, Field) else "analysis"
+        text = node.name
+        while True:
+            text, ok = QInputDialog.getText(
+                self, f"Rename {kind}", "Name (on screen, in exports, and written into the file, which keeps the "
+                f"original name).\nEmpty: the original name, “{node.original_name or node.stored_name}”.", text=text)
+            if not ok:
+                return
+            why = self.rename_node(p, node, text)
+            if not why:
+                return
+            QMessageBox.information(self, APP_NAME, why)
+
+    def _original_name(self, project: Project, node):
+        why = self.rename_node(project, node, None)
+        if why:
+            QMessageBox.information(self, APP_NAME, why)
+
+    def rename_node(self, project: Project, node, name: str | None) -> str:
+        """Rename a specimen, a field or an analysis (None or empty: its original name again). The name is written
+        into the file (only the Name of the item; the file keeps the original name), or kept in the app when the
+        file cannot be written; Project panel, tabs, spectra already shown and exports follow. No confirmation:
+        the original name puts everything back. Returns "" when done, else why the name cannot be given."""
+        name = (name or "").strip() or node.original_name or node.stored_name
+        if name == node.name == node.stored_name != node.original_name:
+            return ""
+        why = names.problem(project, node, name)
+        if why:
+            return why
+        if not self.jobs.quiet():  # a worker reading the file would fail while its handle is replaced
+            return "A calculation is still reading the file. Rename again when it has finished."
+        held = {id(sp): sp for v in self.views() for sp in v.spectra_held()}
+        before = {i: sp.label for i, sp in held.items()}
+        try:
+            res = names.rename(project, node, name)
+        except names.file_rename.Lost as exc:  # logged by io/rename.py
+            self._close_unreadable(project)
+            QMessageBox.warning(self, APP_NAME, f"{exc}.\n\nIt has been closed here: nothing of it could be read "
+                                                f"any more. Open it again to see the name it holds.")
+            return ""
+        except Exception as exc:  # noqa: BLE001  not foreseen: said, never a traceback
+            log.exception("%s: rename of %s not completed", project.path, node.h5path)
+            QMessageBox.warning(self, APP_NAME, f"The rename could not be completed. Close {project.path.name} and "
+                                                f"open it again to see the name it holds."
+                                                f"\n\n{type(exc).__name__}: {exc}")
+            return ""
+        if res.error:  # said first: the refreshes below read the file
+            QMessageBox.warning(self, APP_NAME, f"{project.path.name} is not as expected after the rename. Check "
+                                                f"the file before relying on it.\n\n{res.error}")
+        for sp in held.values():
+            names.relabel(sp, res.changes)
+        old = {i: lab for i, lab in before.items() if held[i].label != lab}
+        from .composition_panel import forget_calibrations
+        forget_calibrations(project)
+        self.navigator.refresh_names(project)
+        for v in self.views():
+            v.names_changed(old)
+        self._retitle()
+        self.details.show_nodes(self.details.project, self.details.nodes)
+        self.statusBar().showMessage(res.message, 8000)
+        if not res.error and not res.in_file and project.path not in self._app_only_told:
+            self._app_only_told.add(project.path)
+            QMessageBox.information(self, APP_NAME, res.message)
+        return ""
+
+    def _close_unreadable(self, project: Project):
+        """Close a file that a rename could not open again (io/rename.Lost). Nothing of it can be read: its tabs and
+        its items go without the refreshes a tab or selection change starts, which would read it."""
+        self.details.show_nodes(None, [])
+        quiet = (self.docs, self.navigator.tree)
+        for w in quiet:
+            w.blockSignals(True)
+        try:
+            self.close_file(project)
+        finally:
+            for w in quiet:
+                w.blockSignals(False)
+        self._tab_changed(self.docs.currentIndex())
 
     def _activity(self, text: str, f: float):
         busy = bool(text)

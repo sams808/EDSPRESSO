@@ -407,6 +407,7 @@ class ElementResult:
     detected: bool
     note: str = ""  # why not quantified / not detected
     entered: bool = False  # typed by the user as known and not measured: in the matrix and the total, no peak
+    coating: bool = False  # of the conductive coat: in the peak fit, not in the composition (no wt_frac)
 
     @property
     def symbol(self) -> str:
@@ -472,6 +473,81 @@ def fixed_fractions(entries) -> dict[int, float]:
     return out
 
 
+@dataclass(frozen=True)
+class Nominal:
+    """A compound of the nominal composition of the sample (batched, certified, expected), as typed."""
+    formula: str
+    amount: float  # as typed: wt of the compound, on the scale of the entries (normalised to 100 over them)
+    fractions: tuple[tuple[int, float], ...]  # (Z, mass fraction of the compound), from the formula
+
+
+def parse_nominal(text: str) -> list[Nominal]:
+    """'SiO2 70, Na2O 15, CaO 10, Al2O3 5' -> the compounds of a nominal composition with their amounts, taken as
+    wt % of the compounds (the caller normalises them to 100 and says so). Any formula xraylib reads, an element
+    alone included. ValueError with a sentence for the user otherwise."""
+    out: list[Nominal] = []
+    for part in re.split(r"[,;\n]+", text or ""):
+        part = part.strip()
+        if not part:
+            continue
+        m = _NOT_MEASURED.fullmatch(part)
+        if not m:
+            raise ValueError(f"'{part}': write a formula and its wt %, for example SiO2 70")
+        formula, amount = m.group(1), float(m.group(2))
+        try:
+            fr = xlines.compound_mass_fractions(formula)
+        except ValueError as exc:
+            raise ValueError(f"'{formula}' is not a formula that can be read (capital letters matter: SiO2)") from exc
+        if len(fr) == 1 and formula != symbol(next(iter(fr))):  # "Si02": a zero typed for the letter O
+            only = symbol(next(iter(fr)))
+            raise ValueError(f"'{formula}' reads as {only} alone: write {only}, or its oxide with the letter O")
+        if not amount > 0.0:
+            raise ValueError(f"'{part}': the amount must be above 0")
+        out.append(Nominal(formula, amount, tuple(sorted(fr.items()))))
+    twice = sorted({e.formula for e in out if [x.formula for x in out].count(e.formula) > 1})
+    if twice:
+        raise ValueError(f"{', '.join(twice)} is entered twice")
+    return out
+
+
+NOMINAL_BASES = ("wt", "at", "oxwt", "oxmol")  # the bases of the Composition tab a nominal composition is given in
+
+
+def nominal_values(nominal: list[Nominal], comps, basis: str,
+                   valences: dict | None = None) -> tuple[dict[int, float], list[int]]:
+    """A nominal composition in a basis of the Composition tab (NOMINAL_BASES), over the rows the compositions
+    `comps` have in that basis: ({Z: fraction}, the elements of the nominal that are not among those rows).
+
+    The rows are the elements with a weight fraction in at least one composition (quantified, not detected or
+    entered; not the coat, not an element without calibration): the nominal is normalised to 1 over them, as the
+    measured compositions are, so that an element the spectra cannot give (B, Li) does not shift every other row;
+    it is returned in the second list for the caller to name. In the oxide bases the rows are those written as an
+    oxide, each as the oxide of the measured table (valence table, or the compound entered as not measured, as
+    typed), whatever compound the nominal was typed with (`quant.nominal_in_basis`); with an entered compound the
+    oxide wt % are of the whole sample, and the measured elements that are no oxide count in the total as they do
+    in `quant.quant_table`. ValueError when the nominal holds none of the rows."""
+    from .quant import Z_O, load_valences, nominal_in_basis, oxide_units
+    if valences is None:
+        valences, _ = load_valences()
+    zs: list[int] = []
+    entered: dict[int, tuple[str, float]] = {}
+    for comp in comps:
+        zs += [e.z for e in comp.elements if e.wt_frac is not None and not e.coating and e.z not in zs]
+        if comp.quant is not None:
+            entered.update(comp.quant.entered)
+    units, in_total = None, []
+    if basis in ("oxwt", "oxmol"):
+        units = oxide_units(zs, valences, entered)
+        if basis == "oxwt" and entered:
+            in_total = [z for z in zs if z != Z_O and z not in units]
+        zs = [z for z in zs if z in units]
+    compounds = [(n.formula, n.amount) for n in nominal]
+    held = {z for n in nominal for z, _ in n.fractions}
+    # the oxygen of the nominal is in its oxides: not a missing row of an oxide basis
+    missing = sorted(z for z in held if z not in zs and not (units is not None and z == Z_O))
+    return nominal_in_basis(compounds, basis, zs, units, in_total), missing
+
+
 @dataclass
 class Composition:
     """wt fractions of the chosen elements in one spectrum; `quant` (detected elements only) goes to
@@ -512,22 +588,38 @@ def _matrix_corrected(use: list[ElementResult], cal: Calibration, flags: list[Fl
     return np.array([c[r.z] for r in use]), {z: w for z, w in c.items() if z not in mine}
 
 
-def compose(spec: Spectrum, zs, cal: Calibration, not_measured: list[NotMeasured] | None = None) -> Composition:
+def compose(spec: Spectrum, zs, cal: Calibration, not_measured: list[NotMeasured] | None = None,
+            coating=()) -> Composition:
     """Composition of a spectrum over the elements zs, with the sensitivities of `cal` (same beam energy).
     not_measured: compounds known to be in the sample that the spectrum cannot give (`parse_not_measured`); used
-    with a calibration that has a matrix correction (standards), where they enter the matrix and the total."""
+    with a calibration that has a matrix correction (standards), where they enter the matrix and the total.
+    coating: elements of the conductive coat (Au, Pd, Pt ...). Their lines stay in the peak fit, because they
+    overlap lines of the sample (Au M with P K, Zr L and S K: left out, their counts would go to the neighbours),
+    and they are left out of the composition: not in the matrix correction, not in the normalisation, no weight
+    fraction. Every excited family of a coat element is fitted, not its main one alone: the family that sits on a
+    line of the sample is often another one (Cr L on O K when Cr K is the main line; Au M on P K from 25 kV on,
+    where Au L is the main line). A second family is held at or above 0 and fitted whether or not the main one is
+    detected (`fitnet.fit(..., known=)`): the coat is stated, not searched for. The absorption of the sample's
+    X-rays in the coat is not corrected."""
     beam = spec.hv_kv if spec.hv_kv and spec.hv_kv > 0 else float(spec.energy_kev[-1])
-    zs = sorted({int(z) for z in zs})
+    coat = {int(z) for z in coating or ()}
+    zs = sorted({int(z) for z in zs} | coat)
     fams, results = [], {}
+    coat_more: dict[int, list[str]] = {}  # the other families of a coat element: in the fit, no row of their own
     for z in zs:
         s = cal.of(z)
         fam = s.family if s is not None else fitnet.default_family(z, beam)
         if fam is None:
             results[z] = ElementResult(z, None, float("nan"), float("nan"), None, None, None, False,
-                                       f"no line excited at {beam:g} kV")
+                                       f"no line excited at {beam:g} kV", coating=z in coat)
             continue
         fams.append((z, fam))
-    fit = fitnet.fit(spec, fams)
+        if z in coat:
+            for other in ("K", "L", "M"):  # as for the companion families of the fit: the alpha line must be tabulated
+                if other != fam and any(lab == other + "α" for lab, _, _ in fitnet.family_lines(z, other, float(beam))):
+                    fams.append((z, other))
+                    coat_more.setdefault(z, []).append(other)
+    fit = fitnet.fit(spec, fams, known=tuple(sorted(coat_more)))
     where = spec.label
     flags: list[Flag] = []
     not_measured = list(not_measured or [])
@@ -539,7 +631,15 @@ def compose(spec: Spectrum, zs, cal: Calibration, not_measured: list[NotMeasured
     if clash:
         raise RuntimeError(f"{', '.join(clash)} is entered as not measured and marked: unmark it or remove the entry")
     total = float(np.sum(spec.counts))
+    coat_fitted: dict[int, list[str]] = {}  # per coat element, the families the fit holds, in words
     for f in fit.families:
+        if f.z in coat:
+            held = [h for h in fit.held_at_zero if h.startswith(f"{f.name} (")]
+            coat_fitted.setdefault(f.z, []).append(
+                f"{f.name} not fitted{held[0][len(f.name):]}" if held else f"{f.name} lines outside the fitted range"
+                if not np.isfinite(f.net) else f"{f.name} {f.net:.0f} ± {f.sigma:.0f} counts")
+            if f.family in coat_more.get(f.z, ()):
+                continue  # in the fit so that its counts go to no neighbour; the row of the element is its main family
         s = cal.sens.get((f.z, f.family))
         detected = bool(np.isfinite(f.net) and np.isfinite(f.sigma) and f.sigma > 0
                         and f.net >= DETECT_SIGMA * f.sigma)
@@ -547,17 +647,30 @@ def compose(spec: Spectrum, zs, cal: Calibration, not_measured: list[NotMeasured
             note = f"{f.family} lines outside the fitted range"
         elif not (np.isfinite(f.sigma) and f.sigma > 0):
             note = "net counts undetermined (peak fit problem)"
+        elif f.z in coat:
+            note = "coating: in the peak fit, left out of the composition"  # completed below with every family
         elif s is None and cal.matrix is not None:
             note = f"no standard for {symbol(f.z)} {f.family} at {cal.kv:g} kV in the standards library"
         elif s is None:
             note = (f"no EDAX quantification with {symbol(f.z)} {f.family} at {cal.kv:g} kV in this file to "
                     f"calibrate on")
+        elif not detected and (f.z, f.family) in fit.no_peak:
+            note = f"not detected: no peak at the line (not fitted; a peak under {f.sigma:.0f} counts would not show)"
         elif not detected:
             note = f"not detected: net {f.net:.0f} ± {f.sigma:.0f} counts (< {DETECT_SIGMA:g} sigma)"
         else:
             note = ""
-        results[f.z] = ElementResult(f.z, f.family, f.net, f.sigma, s, None, None, detected, note)
-    use = [r for r in results.values() if r.sens is not None and r.detected]
+        results[f.z] = ElementResult(f.z, f.family, f.net, f.sigma, s, None, None, detected, note,
+                                     coating=f.z in coat)
+    for z, words in coat_fitted.items():  # the row of a coat element says what each of its families holds
+        r = results.get(z)
+        if r is not None and r.note.startswith("coating:"):
+            # the coat is seen when any of its families is: at 25 kV a thin gold coat shows its M lines, not its L
+            r.detected = any(np.isfinite(f.net) and np.isfinite(f.sigma) and f.sigma > 0
+                             and f.net >= DETECT_SIGMA * f.sigma for f in fit.families if f.z == z)
+            r.note = (f"coating: in the peak fit ({'; '.join(words)}), left out of the composition"
+                      + ("" if r.detected else " (no peak found)"))
+    use = [r for r in results.values() if r.sens is not None and r.detected and not r.coating]
     q = None
     entered: dict[int, float] = {}
     if use:
@@ -569,7 +682,7 @@ def compose(spec: Spectrum, zs, cal: Calibration, not_measured: list[NotMeasured
             # one calibration analysis: its spread is unknown, so is the uncertainty (nan, shown as unknown)
             r.wt_frac, r.rel_unc = float(w), float(np.hypot(r.sigma / r.net, r.sens.log_sd))
         for r in results.values():
-            if r.sens is not None and not r.detected and np.isfinite(r.net):
+            if r.sens is not None and not r.detected and np.isfinite(r.net) and not r.coating:
                 r.wt_frac = 0.0
         live = spec.live_time_s if spec.live_time_s > 0 else float("nan")
         for e in not_measured:  # the entered elements: rows of the tables, no peak, no uncertainty of ours
@@ -611,10 +724,14 @@ def compose(spec: Spectrum, zs, cal: Calibration, not_measured: list[NotMeasured
     if total < FEW_COUNTS:
         flags.append(Flag("warning", where, f"{int(total):,} counts in this spectrum: the composition is dominated "
                                             f"by counting noise (see ±)"))
-    nq = [r for r in results.values() if r.sens is None and not r.entered]
+    if coat:
+        flags.append(Flag("info", where, f"{', '.join(symbol(z) for z in sorted(coat))} left out as coating: in the "
+                                         f"peak fit, not in the composition; the absorption of the sample's X-rays "
+                                         f"in the coat is not corrected"))
+    nq = [r for r in results.values() if r.sens is None and not r.entered and not r.coating]
     for r in nq:
         flags.append(Flag("warning", where, f"{r.symbol} not quantified: {r.note}"))
-    nd = [r.symbol for r in results.values() if r.sens is not None and not r.detected]
+    nd = [r.symbol for r in results.values() if r.sens is not None and not r.detected and not r.coating]
     if nd:
         flags.append(Flag("info", where, f"not detected (peak below {DETECT_SIGMA:g} sigma): {', '.join(nd)}; "
                                          f"counted as 0"))
@@ -638,6 +755,11 @@ def compose(spec: Spectrum, zs, cal: Calibration, not_measured: list[NotMeasured
     shown = [e for e in not_measured if e.z in results and results[e.z].entered]
     if shown:
         rec["not_measured"] = [{"formula": e.formula, "wt_pct_of_sample": e.wt_pct} for e in shown]
+    if coat:
+        rec["coating"] = {"elements": [symbol(z) for z in sorted(coat)],
+                          "families_in_the_fit": {symbol(z): v for z, v in sorted(coat_fitted.items())},
+                          "treatment": "every excited family in the peak fit, left out of the composition; "
+                                       "absorption in the coat not corrected"}
     out = Composition(spec.label, spec.source, total,
                       [results[z] for z in zs if z in results] + [results[e.z] for e in shown], q, up, flags, rec)
     # analysed depth, in the matrix just found (measured and entered elements; O by stoichiometry when not measured)
@@ -645,7 +767,8 @@ def compose(spec: Spectrum, zs, cal: Calibration, not_measured: list[NotMeasured
     if wt_found:
         from . import depth as _depth
         try:
-            out.depth = _depth.analysed(wt_found, [(e.z, e.family) for e in out.elements if e.family],
+            # no depth for a line of the coat: it is not made in the sample
+            out.depth = _depth.analysed(wt_found, [(e.z, e.family) for e in out.elements if e.family and not e.coating],
                                         float(spec.hv_kv or 0.0), float(spec.takeoff_deg))
             rec["analysed_depth"] = out.depth.record()
         except ValueError as exc:

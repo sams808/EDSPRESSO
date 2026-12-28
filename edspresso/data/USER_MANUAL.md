@@ -6,8 +6,10 @@ and export figures for papers and slides.
 
 Three rules hold everywhere in the program:
 
-- **Raw files are only read.** A `.edaxh5` file is opened read-only and never changed. Exports go to a separate
-  folder (by default a `processed` or `figures` folder next to the `raw` folder).
+- **Measured data are never changed.** A `.edaxh5` file is opened read-only. The only thing ever written into it
+  is a name, when a specimen, a field or an analysis is renamed in the Project panel (section 3, *Renaming*): images,
+  spectra, maps and every other value stay as APEX wrote them. Exports go to a separate folder (by default a
+  `processed` or `figures` folder next to the `raw` folder).
 - **Nothing is changed silently.** Normalizations, background subtraction, sums over pixels and colour scales are
   display choices or explicit steps. Each one is written in the JSON record saved with every export.
 - **Missing values stay missing.** A value that APEX left at zero because it was not measured (beam current, spot
@@ -46,10 +48,55 @@ its panels, the colour scheme and the text size.
 ## 3. Opening files
 
 - File > Open (Ctrl+O), File > Open recent, the start page, or drag one or more `.edaxh5` files onto the window.
+- File > **Open folder…** (Ctrl+Shift+O), or a folder dropped onto the window, opens every `.edaxh5` file of that
+  folder in name order. Its sub-folders are not searched. A folder with more than 12 projects is opened only after a
+  question.
+- **Alt+Down** and **Alt+Up** (View > Next analysis, Previous analysis) open the next or the previous analysis of the
+  Project panel, as it is listed there (filter applied, every open file): a quick way to look through a session.
 - Several files can be open at once. Spectra from different files can be compared in the Compare tab.
 - File > Close file closes the file of the active tab and its tabs.
 
 When a file opens, its first field with an image is shown.
+
+### Renaming
+
+A specimen, a field or an analysis can be given another name: right-click it in the Project panel > **Rename…**, or
+select it and press **F2**. On a Mac, the menu opens with a Control-click or a two-finger click, and F2 may need the
+fn key (fn + F2).
+
+- **The new name is used everywhere**: the Project panel, tab titles, legends, export titles, and the names of
+  exported files and folders. Spectra already shown or summed follow.
+- **The name is written into the file.** Only the name of that item changes (its `Name`). Images, spectra, maps,
+  quant results and every other value are not touched, and the item keeps its place in the file. After each rename
+  the file is read again and compared with what it held before: any other difference is reported.
+- **The original name is kept in the file**, next to the new one, the first time an item is renamed; later renames
+  do not replace it. The tooltip of a renamed item and the Details panel show it. Right-click > **Original name**, or
+  Rename with an empty name, writes the original name back and removes the kept copy.
+- **When the file cannot be written** (a read-only file or folder, a file open in another program, some network
+  drives), it is left exactly as it was and the name is kept in this app only, on this computer. A message says
+  so, and the tooltip of the item then gives its name in the file. To put the name into the file later, rename the
+  item again (F2, then Enter) once the file can be written.
+- A name cannot hold " / " or ", " (with their spaces): they separate the parts of a spectrum's name. Two items
+  whose exports would go to the same folder or file cannot have the same name.
+- A rename waits for background work on the file to finish; when that takes more than a few seconds, a message asks
+  to rename again later.
+- The name is written into the file itself, with no copy made: a write cut short (power, a drive that disconnects)
+  can damage a file. If the file cannot be opened again after a rename, it is closed and a message says so.
+- How APEX shows a file renamed this way has not been verified. Keep an untouched copy of a file that matters, or
+  that has to be opened in APEX again.
+
+### Project overview
+
+Tools > **Project overview…** lists every analysis of the file of the active tab in one table: specimen, field,
+analysis, kind (spectrum, map, line scan), beam energy, live time, total counts, count rate, dead time and the
+elements EDAX identified, as the file records them (a value the file does not hold reads "not recorded"). The line
+under the table gives the beam energies used in the file. Double-click a row to open that analysis.
+
+When elements are marked, the table has one more column per element: its net count rate in every analysis (for a
+map or a line scan, in its sum spectrum), ± the counting uncertainty, from the same peak fit as the Net intensities
+tab. It shows at a glance where an element is in a whole session. "—" means no line is excited or fitted. Count
+rates compare between analyses only at one beam energy and beam current. The columns are those of the elements
+marked when the window opens. Right-click the table to copy it (tab-separated or Markdown).
 
 ## 4. Fields (the electron image)
 
@@ -125,6 +172,23 @@ on the overlapping peaks, so it hugs the peak you see. The continuum under it is
 fitted net is not shaded; its number is in the Net intensities tab. Hover a band to read its net counts. The figure
 export has the same option, and its JSON record lists every family, its lines and its net counts.
 
+Two things the fit does on its own:
+
+- **The other families of a marked element.** An element is quantified on one family (Cu K at 20 kV), but its other
+  lines are in the spectrum too (Cu L near 0.93 keV). When such a family stands out of what the first fit leaves, it is
+  fitted and shaded in the element's colour; its counts are in the tooltip of the band and of the element's cell in
+  the Net intensities tab ("also fitted"), and the export record names it. The counts of the family the element is
+  quantified on do not change by one digit. The split between overlapping families found this way (Cu L, Zn L
+  and Na K share 0.9 to 1.1 keV) is indicative: mark every element you expect there.
+- **A light-element line with no peak.** The K lines of B, C, N, O and F sit on a curved part of the spectrum. A marked
+  light element whose line shows no peak (under 3 σ above its neighbours) is not fitted: its net is 0 with the
+  uncertainty it would have had, nothing is shaded, and the tooltip of its cell and the note of the Composition tab
+  say "no peak at the line". Carbon marked on an uncoated, clean region reads 0 instead of a number made of the
+  curvature.
+
+A light-element peak often sits a few tens of eV below its tabulated energy (incomplete charge collection); the fit
+follows it down to 50 eV below and says so when it reaches that limit.
+
 **Background** (right-click > Background, remembered for every plot) chooses the continuum drawn under the spectra and
 the peak areas, as a dashed curve in each spectrum's colour:
 
@@ -185,15 +249,53 @@ limit (often overlapping L or M lines). The fits run in the background ("…" un
 method (line ± 1 FWHM, background from line-free side windows) is still available from the command line (`--roi`). The **Composition** tab gives the
 composition of every shown spectrum side by side (next section).
 
+With two or more spectra, the last row of the Net intensities tab, **Largest difference**, gives for each element
+the two shown spectra whose net count rates differ most, in units of the counting uncertainty of their difference,
+|a − b| / √(σa² + σb²). Hover the cell for the pair and its values. A value around 1 means the spectra do not differ
+beyond counting statistics; a large one, that they do (composition, or beam current: count rates compare only at one
+beam energy and beam current). The formula is that of two separate measurements, so the row leaves out what is not
+one: unticked spectra, a line with no peak (the cell then reads "no peak", with the ± a net would have had there),
+a sum made from the spectra of the list, and a whole map or line scan against one of its own regions. Two regions
+of one map are compared as separate measurements: if they share pixels, their difference reads smaller than it is. The tooltip of each net also gives its relative counting uncertainty and, when it is
+above 1 %, by how much the live time would have to grow to reach 1 % (the uncertainty falls as 1/√time at a
+constant count rate).
+
+**Add up the spectra shown** (right-click the Series table or the plot) adds one more spectrum to the view: the
+counts and the live times of the shown spectra, added. It is meant for several acquisitions of one material, to
+gain statistics. Only spectra on the same energy axis, at the same beam energy and detector resolution, each
+with a live time, are added (nothing is ever resampled), and never two spectra of one map or line scan (the whole
+and a region hold the same counts; select one region that covers both instead). The status bar says why when a sum
+is refused. When the take-off angles differ, the sum keeps that of the first spectrum and its record says so. The sum behaves like any spectrum (peak fit, Composition tab,
+exports, whose record names its parts). A sum already in the list is left out of the next one, and the file is not
+changed. Add up spectra of one material only: a sum of unlike spectra has peaks of mixed position and width, which
+the peak fit describes less well (on a sum of eight different fields the nets of the main lines stayed within about
+1 % of the summed nets, but the split between B K and C K did not hold; the "!" of the Net intensities tab said so).
+
+When the spectra of a view were acquired at different beam energies, the note under the plot says so: line
+intensities change with the beam energy, so compare compositions, not peak heights.
+
 ### Composition of a region
 
 The **Composition** tab (map view, line-scan view, and Compare/spectra tabs) is a table of the composition of the
 marked elements.
 
 - **Basis ▾**: wt % or at % of the elements, oxide wt % or oxide mol % (each cation written as its oxide with the
-  valences of Tools > Oxide valences…, O by stoichiometry), or **Analysed depth** (how deep the X-rays of each
-  line come from, see *Analysed depth* below). Changing the basis recomputes nothing.
-- **Leave out C (coating)**: carbon from the conductive coat is left out of the normalization (on by default).
+  valences of Tools > Oxide valences…, O by stoichiometry), **Atoms per formula (N oxygens)** (below), or
+  **Analysed depth** (how deep the X-rays of each line come from, see *Analysed depth* below). Changing the basis
+  recomputes nothing.
+- **Coating ▾**: the conductive coat on the sample: None, C, Au, Au-Pd, Pt, Ir or Cr. The elements of the coat are
+  not part of the sample and are left out of the composition (not in the matrix correction, not in the 100 %).
+  **C** (the default, the former "Leave out C" box): carbon is left out of the peak fit and of the composition.
+  **Au, Au-Pd, Pt, Ir, Cr**: mark the elements of the coat as well. Their peaks are then fitted with the others,
+  because they sit on lines of the sample (Au M on P K, Zr L and S K; Pt M and Ir M on P K and Zr L; Cr L on O K;
+  Pd L on Cl Kβ): left out of the fit, their counts would be given to those neighbours. Every line family of a
+  coat element that the beam excites is fitted (Au L and Au M, Cr K and Cr L), also when its main line is too weak
+  to show: at 25 kV a thin gold coat shows its M lines next to P K and no L line. The row of a coat element
+  reads "—" and "coating", with the net counts of each family in the tooltip. When an element of the coat is not marked, the
+  note says so and offers a Mark link. **None**: every marked element is part of the sample. The note and the
+  export say which elements were left out as coating. Limits: the coat also absorbs a little of the sample's
+  X-rays, most for the light elements, and this is not corrected; with a Cr coat, chromium is left out even when
+  the sample holds some. The choice is remembered.
 - **Not measured**: a compound the detector cannot measure but whose content is known, written as its formula and
   its wt % of the whole sample (boron in a borosilicate glass: `B2O3 17.3`; several entries separated by commas).
   It is included in the matrix correction and in the total, and its row reads "entered". In the oxide bases the
@@ -204,6 +306,47 @@ marked elements.
 - **Density**: the density of the sample in g/cm³ (it is not in the file). It is used by the Analysed depth basis
   and by the depth map only, to write depths in micrometres; nothing is recomputed. Not remembered between
   sessions.
+- **Mean** and **SD (n)**: with two spectra or more in the tab, two columns at the right give, for each row, the
+  mean of the spectra shown and the standard deviation between them (n − 1), with the number of spectra in
+  brackets. A spectrum where the element is not detected (n.d.) or has no value (—) is left out of the row; the
+  tooltip says how many. The tooltip also gives the standard error of the mean (SD/√n) and compares the scatter
+  with what one spectrum can do: "scatter between spectra = k × the counting noise of one spectrum". k about 1 or
+  below: the spectra agree as well as their counts allow (the normalisation to 100 % makes a major element scatter
+  less than its own peak, so k of spectra that agree is often under 1). k well above 1: they differ (the sample, or
+  the conditions, vary).
+  A second line gives the same ratio against the ± of one spectrum; that ± also holds the calibration spread,
+  which is the same for every spectrum, so this ratio stays small even when the spectra differ. Not shown in the
+  Analysed depth basis.
+  A spectrum that repeats counts of another one in the table keeps its column and is left out of Mean, SD (n) and
+  Δ; the notes say which: a sum (Add up) next to a spectrum it holds, the whole of a map or line scan next to one
+  of its regions or points. The same counts twice are not two measurements. Regions of one map count as separate
+  measurements, which is true when they do not overlap.
+- **Atoms per formula (N oxygens)** (Basis ▾): the composition written as a formula, the way mineral and glass
+  formulas are calculated: atoms of each cation for a chosen number of oxygens. Type that number in **O per
+  formula** (8 for a feldspar, 4 for an olivine, 6 for a pyroxene, 12 for a garnet). The field shows in this basis
+  only and has no default: until it is filled, the table says "Enter the number of oxygens of the formula". Each
+  cation brings the oxygen of its oxide (valences of Tools > Oxide valences…; a compound entered as Not measured
+  counts as typed). Oxygen is taken by stoichiometry: a measured O is not used and has no row. An element with no
+  valence set is shown as "—" and is not in the formula. ± follows the relative uncertainty of the element; Total
+  is the sum of the cations (5.00 for an ideal feldspar on 8 oxygens). Not remembered between sessions.
+- **O measured / O of the oxides**: when O is marked and quantified and every other quantified element has a
+  valence, one line of the note compares the oxygen measured with the oxygen the cations need as oxides, for
+  example "O measured / O of the oxides = 1.08 (measured 61.2 at %, 56.7 at % from the valences)". The second
+  number is the sum over the cations of at % × valence / 2. A ratio of 1 is a stoichiometric oxide. The line gives
+  no verdict: water, carbonate, a valence other than the table's (FeO against Fe2O3) and the calibration of the
+  O K line all move it. Nothing is written when O is not measured or when a valence is missing.
+- **Nominal**: the composition the sample should have (batched, certified, expected), typed as compounds and their
+  wt %: `SiO2 70, Na2O 15, CaO 10, Al2O3 5`. The numbers are taken as wt % of the compounds as typed and
+  normalised to 100 (the note gives the typed total). In the wt %, at % and oxide bases the table then shows two
+  more columns: **Nominal**, converted to the basis shown, and **Δ** = mean of the spectra shown − nominal, in the
+  unit of the basis. The nominal is normalised over the rows of the table, as the measured values are: an element
+  of the nominal with no row in the table (B when it is neither marked nor entered as Not measured; O in the
+  element bases when O is not marked) is left out, and the note names it. A compound entered as Not measured
+  must therefore be in the nominal as well. The tooltip of Δ compares the difference with the ± of one spectrum
+  (counting noise and calibration spread: the yardstick for a comparison with a nominal value) and, with two
+  spectra or more, with the SD between them. Spectra of a homogeneous sample agree closely, so Δ can be many SDs
+  and still lie within the accuracy of the calibration. Nothing is recomputed. The field shows in the bases that
+  use it; it is not remembered between sessions.
 - **Copy** pastes into Excel; **Export…** writes every basis as CSV with a JSON record of the method and the
   calibration.
 
@@ -316,14 +459,67 @@ Other ways to mark or unmark elements:
   of the active view; bold underlined cells are the elements EDAX identified.
 - **Right-click a cell** (or a row of the marked list): Mark / Unmark, **Mark only this element**, **Colour of …**
   (any colour, kept between sessions, used on screen and in every figure), Default colour, Unmark all.
+- **Right-click a cell > Show the lines of … in the spectrum** zooms the spectrum of the active view on the lines of
+  that element, and marks it.
 - **Click a row** of the marked list to unmark that element. **Clear** unmarks everything.
+- **Tools > Undo marking** (Ctrl+Z) and **Redo marking** (Ctrl+Shift+Z) step back and forward through the last 50
+  changes of the marked elements (a click, Auto ID, EDAX set, Clear, a saved set).
+- **Tools > Element sets**: *Save the marked elements as…* keeps the marked elements under a name (a glass family,
+  an alloy), and choosing a saved set marks exactly its elements. The entry *Marked last with (file)* brings back
+  the elements that were marked the last time a view of that file was active; nothing is marked by itself when a
+  file opens. *Remove a set* deletes one.
+- **Tools > Beam energy check…** lists, for each marked element and each of its line families (K, L, M), the line
+  energy, the edge energy, the overvoltage U = beam energy / edge energy at the beam energy of the active view, and
+  the beam energy that would give U = 2. U below 1: the line is not excited. The app quantifies an element on its
+  first family with U of 2 or more; a family used below that gives a weak peak on a high continuum and is marked
+  "!". Use it before a session to choose the beam energy, or after it to see why a line is missing. A list of
+  spectra acquired at several beam energies gets one block of rows per beam energy.
 - **EDAX set** marks the elements EDAX identified in the active view. In a map or line scan it also marks every
   element with a stored map or profile.
+- **Auto ID** finds the elements itself (below).
 - **Lines ▾**: draw all lines (default: the α line of each family, with the β line shorter), escape peaks, sum peaks,
   or type symbols (Tools > Mark elements by symbol…).
 
 The marked list warns (amber "!") when two marked lines are closer than the detector FWHM. Those lines are not
 resolved, so their intensities should not be read separately.
+
+### Auto ID
+
+**Auto ID** (Elements panel, next to EDAX set; Tools > Auto ID, Ctrl+I) searches the active view for the elements
+whose lines explain its peaks and marks them. It does not use EDAX's list and it never unmarks anything.
+
+- In a **spectra** view it searches the spectra shown. In a **map** it searches the whole-map spectrum, then your
+  selection and kept regions, then about 16 blocks of pixels: an element held by a few pixels is diluted in the sum
+  and shows in its block. In a **line scan** it searches the line sum, the clicked point and 8 stretches of the line.
+  The report says in which part an element was found.
+- The result is written under the buttons: the elements found, those that are only **possible**, the peaks nothing
+  explains, and the elements you had marked that the search did not find, with a link to unmark them. **Report** opens
+  the full text (line, net counts and σ of each element, the doubts, the method), which you can copy. The elements
+  of the possible list are links: a click marks one.
+- In a view with several spectra (a list of analyses, the Compare tab), each spectrum shown is searched on its own,
+  from nothing: what one sample holds says nothing about the next. The report says in which spectra each element was
+  found. The note is removed when the list of shown spectra changes: run Auto ID again.
+
+How it decides. It takes the strongest peak left, tries every element with an α or β line there, and keeps the one
+whose whole line family fits best. An element counts only when its main line at this beam energy is detected (a peak
+at Fe Lα is not iron when Fe Kα is excited and absent). When two elements fit one peak equally well, the K line is
+kept before an L line and an L line before an M line (Al Kα before Br Lα), and the other reading is listed as a
+doubt. An element is named as possible, and not marked, when one peak cannot decide:
+
+- the peak can also be a line of an element already found (N Kα on Ti Ll, V Kα on a weak Ba L line, P Kα on an Au M
+  line) and no other line of the candidate is seen;
+- its only line lies below 0.25 keV, where the L and M lines of many elements crowd (B Kα);
+- a small peak at 1.74 keV when no silicon is found otherwise: the detector's own silicon gives one.
+
+An element is also only named as possible when its main line lies outside the acquired energy range (bromine at
+30 kV on a spectrum that stops at 10 keV: Br Kα is not there to confirm it), and when only its β line is at a peak
+while its α line would lie under a line of an element already found (W Mβ beside Si Kα). When the file does not
+record the beam energy, the report says so: lines are then chosen as if it were the end of the energy axis.
+
+What it does not do. It marks what is clearly there (a peak 8 σ out and at least 0.05 % of the counts): a trace
+element can be missed. On mineral and metal standards it found every element above 1 wt% except two that share a
+peak with a major line (Hf next to Si and Zr, Sr next to Si). Noble gases and the short-lived elements are never
+proposed. Read the possible list, and check the result against what the sample can hold.
 
 Line energies come from xraylib, and the detector resolution model is Fiori & Newbury (1978) with the Mn Kα FWHM
 stored in the file.
@@ -360,8 +556,8 @@ Maps recomputed from the cube are made in the background, all in one pass, with 
 
 The colour table (element colour, viridis, inferno, cividis, grey), the contrast (0.5–99.5 % or min–max), the reset
 of dragged levels, background subtraction, in Single mode the map over the electron image, the **Calculated BSE**
-layer (per pixel, or pixels binned 2 × 2 or 4 × 4) and the **Analysed depth** layer (a line or the electron range;
-by blocks of pixels or by kept region).
+layer (per pixel, or pixels binned 2 × 2 or 4 × 4), the **Analysed depth** layer (a line or the electron range;
+by blocks of pixels or by kept region) and the **Homogeneity** test (below).
 
 ### Calculated BSE
 
@@ -393,6 +589,47 @@ What is computed, at each pixel:
 - The Line tool draws profiles of count maps only: the calculated BSE and the analysed depth are not in the Profile
   tab.
 - Elements that are not marked are not in it. The data export writes it as a 32-bit TIFF.
+
+### Homogeneity
+
+Display ▾ > **Homogeneity…** (also in the right-click menu of a map) answers one question: is the map uniform, or
+does an element change from place to place (phase separation, zoning, a layer)? The test runs in the background for
+the elements marked at that moment and opens a window that stays next to the app; run it again after changing the
+marks.
+
+For each marked element the map is cut into blocks of pixels, at three block sizes (about 4, 8 and 16 blocks along
+the longer side). In every block, the counts in the element's line window are compared with all the other counts of
+the same block (chi-square test of homogeneity). One row per element and block size:
+
+- **Block (µm)**: the edge of a block (**Block (px)**, in pixels, when the file holds no pixel size). **χ²**,
+  **dof**, **p**: the test. **Scatter ÷ counting**: √(χ²/dof), 1 when the blocks differ only by counting statistics.
+- **Result**: *uniform at this scale (scatter = counting statistics)* when p ≥ 0.01; otherwise *varies: 3.2 × the
+  counting scatter*, with **Spread (%)**, the block-to-block variation of the element's share that is left once
+  counting statistics are removed. **Spread (%)** reads "< x" when the line varies by less than the map can put a
+  number on (below **Sees from**): an estimate there reads about the same whatever the true spread.
+- **Sees from (%)**: the smallest spread the test would have found nine times in ten with these counts. "Uniform"
+  means "no variation above this value", never "no variation at all".
+- *too few counts*: a block would hold fewer than 5 expected counts in the window, so the test is not computed at
+  that block size. Read the larger blocks, or acquire a longer map.
+
+Reading the result. "Varies" says that a variation is real, not that it is large: **Spread (%)** says how large.
+A map with many counts resolves a spread of a percent or less, and on such a map the strong lines of a sample that
+looks uniform often read "varies" with a spread of that order (slow drift during the map, a slight tilt or
+relief that changes the soft lines more than the hard ones, a faint gradient). Separate phases or a layer give
+spreads of tens of percent, growing as the blocks get smaller.
+
+What the test cannot see, and what it does not say:
+
+- A variation smaller than a block averages out inside the block.
+- The test compares shares of each block's own spectrum: a change of every channel together (less signal in a
+  shadowed place) is not a variation. For the same reason a change of the whole spectrum by one factor is not seen.
+- A line window holds the continuum under the peak and any overlapping line (windows that share channels are named
+  under the table). "Varies" says that the share of the spectrum in that window changes, not which contribution
+  changes. Shares sum to one: one element that varies moves the others.
+- With many rows, a few "varies" just under p = 0.01 are expected by chance; the note under the table gives the
+  number.
+
+Right-click the table to copy it; **Copy** takes the sentence, the table and the notes.
 
 ### Tools
 
@@ -457,8 +694,8 @@ unmarking one hides its profile.
 - **Click** a point of a profile: its spectrum appears below and a cross marks it on the image. **Line sum** (Esc)
   returns to the stored sum spectrum.
 - **Composition** tab (next to Spectrum, under the profiles): the composition of the clicked point, or of the line
-  sum when no point is chosen, with the same Basis, Method, Not measured and Density as on a map (section 5,
-  *Composition of a region*). One point holds few counts: check its ± column before reading a trend.
+  sum when no point is chosen, with the same Basis, Coating, Method, Not measured, Density and Nominal as on a map
+  (section 5, *Composition of a region*). One point holds few counts: check its ± column before reading a trend.
 - Right-click the spectrum > **Scale** and **Stack spectra**: the point and the line sum in counts, counts per
   second, each to its highest peak or to its total counts, overlaid or offset (section 7, Tools).
 
@@ -467,6 +704,49 @@ otherwise its main line ± 1 FWHM is summed from the stored point spectra. All p
 included), as APEX's are. Every profile has its own colour and its own symbol, so two similar colours can still be
 told apart; past twelve profiles the colours repeat, and the later profiles get a dashed line and another symbol.
 Symbols are drawn on about thirty points of a long profile; the line goes through every point.
+
+### Fitting a step (interface)
+
+Right-click a profile > **Fit a step (interface): *name*…** fits a step between two levels (a corrosion front, a
+diffusion profile, a phase boundary) to the profile under the cursor (the first profile when the cursor is on none),
+over the distance range in view: zoom on one interface first. The fitted curve is drawn dashed over the profile
+until **Clear the fit**; the numbers go to a window that stays open (right-click to copy) and to the note under the
+view.
+
+- **Position x0**, **10–90 % width** (the distance over which the profile goes from 10 % to 90 % of the step), the
+  **low** and **high levels** and the **step height**, each with its ± (1 σ, counting statistics only); the reduced
+  chi-square; and the residual of every point in units of its σ.
+- *not resolved: a step with no width fits these points as well*: the transition is narrower than the points can
+  show (it falls between two points, or one point alone lies on it, which fixes no width). The window then gives an
+  upper bound for the width (95 %) and the interval that holds x0, not a width. A width is given only when the
+  points are clearly better fitted with one than by a sharp step.
+- *no step detected*: the best step is not above the noise (3 σ, allowing for every place it could sit at). Nothing
+  is drawn.
+- *too few points* (fewer than 8 in view) and *not converged* (for example a step cut by the edge of the range: both
+  levels must be in view): nothing is drawn.
+- *not one clean step*, next to the reduced chi-square: the points do not follow a single step within their counting
+  statistics (two interfaces in view, a gradient, a bump). The ± are then too small: on a real interface the
+  positions fitted on different elements can differ by more than their ±. With two interfaces in view the fit can
+  also read *not resolved* with a bound far below a width that is plain to see: zoom on one interface.
+
+The width is that of the measured profile: the true interface widened by the volume the X-rays come from (section 5,
+Analysed depth). The levels are gross counts: the continuum under the peak is in both. An element profile is fitted
+as counts. A ratio profile is fitted from the counts of its two elements: the σ of each point comes from the fitted
+ratio and the counts of the denominator, and a point with no count in the numerator is kept (a ratio of 0); the
+window says when points hold fewer than 20 counts in the denominator, where a ratio of counts reads high. The fit is
+on screen and in the window; it is not drawn in the exported profile figure.
+
+### Statistics of a stretch
+
+Right-click a profile > **Statistics of this stretch…** gives, for every profile shown and the distance range in
+view: the number of points, the mean ± its standard error, the standard deviation (SD), the counting σ (what counting
+statistics alone would give) and **SD ÷ counting σ**. A value near 1 means the stretch is flat within counting
+statistics; the Result column says *flat within counting statistics* or *varies: 2.4 × the counting scatter*
+(chi-square test, p < 0.01). Zoom on a plateau to read the mean of a layer and its error. For a ratio profile every
+point with counts in the denominator is used, with the counting σ of a ratio of counts. The window stays open and
+its table copies with a right-click.
+
+Both entries are in the line-scan view; the Profile tab of a map (Line tool) does not have them.
 
 ## 9. Exporting figures
 
@@ -561,6 +841,10 @@ The map profile figure has the same choices, plus which map is drawn beside the 
   with the analysed depth of each line and the electron range as mass depths (µg/cm²), and in micrometres when a
   Density is entered (the density is written in the file). A depth layer shown on a map is written by Export data
   of the view as a TIFF of decimal numbers (NaN where there is no value).
+  The CSV also has a `coating` column, the atoms per formula when O per formula is entered, and, after the rows of
+  the spectra, rows named Mean and SD (two spectra or more) and Nominal and Delta (mean - nominal) (when a nominal
+  composition is typed): a script that reads the file must skip those names. What the table shows is what Copy and
+  Export give.
 - **Tools > Methods text…**: a methods paragraph written from the file's values only. Values that are not in the file
   are left as bracketed blanks for you to fill in.
 
@@ -597,17 +881,22 @@ The settings folder is `%APPDATA%\edspresso` on Windows, `~/Library/Application 
 | Keys | Action |
 |---|---|
 | Ctrl+O | open files |
+| Ctrl+Shift+O | open every file of a folder |
+| Alt+Down / Alt+Up | next / previous analysis of the Project panel |
+| Ctrl+Z / Ctrl+Shift+Z | undo / redo the last change of the marked elements |
 | Ctrl+E | export the active view as a figure |
 | Ctrl+Shift+E | export everything of the file |
 | Ctrl+K | the Compare tab |
+| Ctrl+I | Auto ID: find and mark the elements of the active view |
 | Ctrl+M | methods text |
 | Ctrl+W | close the tab |
 | Ctrl+1 / Ctrl+2 / Ctrl+3 | show or hide the Project / Elements / Details panel |
 | Esc | back to the whole-map or line-sum spectrum |
+| F2 | rename the selected specimen, field or analysis (Project panel) |
 | F1 | this manual |
 | Ctrl+Q | quit |
 
-On macOS, Ctrl is ⌘.
+On macOS, Ctrl is ⌘, a right-click is a Control-click or a two-finger click, and F1 and F2 may need the fn key.
 
 | Where | Mouse |
 |---|---|
@@ -617,6 +906,9 @@ On macOS, Ctrl is ⌘.
 | everywhere | right-click = the menu of what is under the mouse |
 
 The mouse wheel never changes the value of a field in a panel: it scrolls the panel.
+
+Every table copies from its right-click menu: the selection or the whole table as tab-separated text (pastes into
+Excel), or the whole table as a Markdown table (for a notebook or an electronic lab book).
 
 ## 14. Questions
 
@@ -632,6 +924,19 @@ highest peak, and Stack spectra to separate the curves (section 7, Tools).
 **My map only has the secondary-electron image. Can I get a backscattered-electron image?** Not the recorded one, but
 Display ▾ > Calculated BSE computes the composition contrast of one from the spectra of the map (section 7,
 *Calculated BSE*).
+
+**Is the sample homogeneous?** On a map: Display ▾ > Homogeneity… (section 7, *Homogeneity*). With several spectra
+of one sample: the Mean and SD (n) columns of the Composition tab (section 5) and the Largest difference row of the
+Net intensities table. On a line scan: right-click a profile > Statistics of this stretch… (section 8).
+
+**How wide is an interface on a line scan?** Zoom on it, then right-click the profile > Fit a step (interface)
+(section 8). The width is the measured one: the interface widened by the volume the X-rays come from.
+
+**How does the result compare with the batched composition?** Type it in the Nominal field of the Composition tab
+(section 5): the table shows it in the basis chosen, with the difference.
+
+**The sample is coated with gold (or Au-Pd, Pt, Ir, Cr).** Composition tab > Coating ▾, and mark the elements of
+the coat: their peaks are fitted and left out of the composition (section 5).
 
 **How deep does my analysis go?** Composition tab > Basis ▾ > Analysed depth, with the Density of the sample for
 micrometres; on a map, Display ▾ > Analysed depth (section 5, *Analysed depth*).
@@ -654,7 +959,9 @@ Profiles also differ by symbol.
 × frames), as APEX stores it. Compare them with "Counts" or "Fraction of total" rather than per second across
 different acquisitions.
 
-**Can EDSPRESSO change my file?** No. Files are opened read-only, and every output goes to another folder.
+**Can EDSPRESSO change my file?** Only the names in it. Files are opened read-only and every output goes to another
+folder. The one exception is Rename in the Project panel: it writes the new name of the item into the file and keeps
+the original name there, so that it can be put back (section 3, *Renaming*). No measured value is ever changed.
 
 ---
 

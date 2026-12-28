@@ -91,14 +91,18 @@ def test_negative_families_are_not_drawn_and_snip_sits_under_the_peaks(template)
     e_o = xrl.LineEnergy(O, xrl.KA_LINE)
     sp = _spectrum(template, [(e_o, 2.0e6)], "O only")
     counts = sp.counts.astype(np.int64)
-    # carve a dip at F Kα: the fitted F net is negative
+    # carve a dip at Si Kα: the fitted Si net is negative. The same dip at F Kα (a light-element line, below 1 keV):
+    # no peak stands at the line, so F K is not fitted at all and reported with net 0
     e = sp.energy_kev
-    near = np.abs(e - xrl.LineEnergy(F, xrl.KA_LINE)) < 0.03
-    counts[near] = (counts[near] * 0.7).astype(np.int64)
+    for z in (F, SI):
+        near = np.abs(e - xrl.LineEnergy(z, xrl.KA_LINE)) < 0.03
+        counts[near] = (counts[near] * 0.7).astype(np.int64)
     sp = dataclasses.replace(sp, counts=counts)
-    dec = fitnet.decompose(sp, [O, F])
-    assert dec.fit.net_of(F).net < 0
-    assert all(c.family.z != F for c, _, _ in fitnet.drawn_segments(dec))
+    dec = fitnet.decompose(sp, [O, F, SI])
+    assert dec.fit.net_of(SI).net < 0
+    f = dec.fit.net_of(F)
+    assert f.net == 0 and f.sigma > 0 and dec.fit.no_peak == [(F, "K")]
+    assert all(c.family.z == O for c, _, _ in fitnet.drawn_segments(dec))
     # the display continuum stays under the data everywhere, and on the true straight line under the O peak
     bg = fitnet.snip_background(sp)
     assert np.all(bg <= sp.counts + 1e-6)

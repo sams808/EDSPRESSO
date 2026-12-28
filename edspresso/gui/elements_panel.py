@@ -7,6 +7,8 @@
   with overlap checks, and the peak
   identification list filled when a spectrum is clicked (candidates within the detector FWHM, escape and sum peaks of
   the marked elements). Line energies: xraylib (core.lines.SOURCE).
+  Auto ID (button next to EDAX set) asks the main window for the search of `core.autoid` on the active view; the
+  result is shown under the buttons (`set_auto_result`) against the elements marked now.
 """
 
 from __future__ import annotations
@@ -24,7 +26,57 @@ from .periodic_table import table_position
 
 ROLE_Z = Qt.ItemDataRole.UserRole
 ROLE_KIND = Qt.ItemDataRole.UserRole + 1
+AUTO_TIP = ("Find the elements whose lines explain the peaks of the active view and mark them. A map or a line scan "
+            "is searched as its sum, then in parts (a phase held by a few pixels). Nothing is unmarked; what one "
+            "peak cannot decide is listed as possible, not marked")
+AUTO_OFF_TIP = "Not available: open a spectrum, a map or a line scan"
 Z_TABLE_MAX = 94  # Pu: the last element with tabulated lines in core.lines
+HISTORY = 50  # states of the marked set kept for Undo
+SETS_KEY = "element_sets"  # settings: {name: [Z, ...]} as JSON, the sets saved by the user
+FILE_MARKS_KEY = "file_marks"  # settings group: sha1(file path) -> "Z Z Z", the set marked last with that file
+
+
+def saved_sets() -> dict[str, list[int]]:
+    """The element sets the user saved (Tools > Element sets), by name."""
+    import json
+    from .widgets import settings
+    try:
+        raw = json.loads(str(settings().value(SETS_KEY, "") or "{}"))
+    except ValueError:
+        return {}
+    return {str(k): [int(z) for z in v] for k, v in raw.items() if isinstance(v, list)} if isinstance(raw, dict) else {}
+
+
+def save_set(name: str, zs) -> None:
+    import json
+    from .widgets import settings
+    sets = saved_sets()
+    sets[name.strip()] = [int(z) for z in zs]
+    settings().setValue(SETS_KEY, json.dumps(sets))
+
+
+def remove_set(name: str) -> None:
+    import json
+    from .widgets import settings
+    sets = saved_sets()
+    sets.pop(name, None)
+    settings().setValue(SETS_KEY, json.dumps(sets))
+
+
+def _file_key(path) -> str:
+    import hashlib
+    return f"{FILE_MARKS_KEY}/{hashlib.sha1(str(path).encode('utf-8')).hexdigest()}"
+
+
+def file_marks(path) -> list[int]:
+    """The elements marked last while a view of this file was active ([] when never)."""
+    from .widgets import settings
+    return [int(t) for t in str(settings().value(_file_key(path), "") or "").split() if t.isdigit()]
+
+
+def store_file_marks(path, zs) -> None:
+    from .widgets import settings
+    settings().setValue(_file_key(path), " ".join(str(int(z)) for z in zs))
 
 
 class ElementSet(QObject):
@@ -37,6 +89,8 @@ class ElementSet(QObject):
         super().__init__(parent)
         self._zs: list[int] = []
         self._slot: dict[int, int] = {}  # z -> colour slot, kept while marked
+        self._undo: list[list[int]] = []  # earlier marked sets, oldest first
+        self._redo: list[list[int]] = []
         self.all_lines = False  # False: alpha lines only (with their beta partner markers shorter)
         self.escape = False
         self.sums = False
@@ -96,8 +150,11 @@ class ElementSet(QObject):
         used = set(self._slot.values())
         return next(i for i in range(len(used) + 1) if i not in used)
 
-    def set(self, zs, emit: bool = True):
+    def set(self, zs, emit: bool = True, history: bool = True):
         zs = [int(z) for z in dict.fromkeys(zs) if xlines.has_lines(int(z))]
+        if history and zs != self._zs:  # every change of the set can be undone (Tools > Undo marking)
+            self._undo = (self._undo + [list(self._zs)])[-HISTORY:]
+            self._redo = []
         keep = {z: s for z, s in self._slot.items() if z in zs}
         self._slot = keep
         self._zs = []
@@ -125,6 +182,23 @@ class ElementSet(QObject):
     def clear(self):
         self.set([])
 
+    def can_undo(self) -> bool:
+        return bool(self._undo)
+
+    def can_redo(self) -> bool:
+        return bool(self._redo)
+
+    def undo(self):
+        """Back to the marked set before the last change (a click, Auto ID, EDAX set, Clear, a saved set)."""
+        if self._undo:
+            self._redo.append(list(self._zs))
+            self.set(self._undo.pop(), history=False)
+
+    def redo(self):
+        if self._redo:
+            self._undo.append(list(self._zs))
+            self.set(self._redo.pop(), history=False)
+
     def set_option(self, name: str, value: bool):
         setattr(self, name, bool(value))
         self.changed.emit()
@@ -150,10 +224,14 @@ class ElementsPanel(QWidget):
     """Right-hand dock content. The main window feeds it the active view's context with `set_context`."""
 
     mark_all_requested = Signal()
+    auto_id_requested = Signal()
+    auto_report_requested = Signal()
+    lines_requested = Signal(int)  # Z: show this element's lines in the spectrum of the active view
 
     def __init__(self, elements: ElementSet, parent=None):
         super().__init__(parent)
         self.elements = elements
+        self._auto = None  # core.autoid.AutoId of the active view, or None
         self._beam_kev: float | None = None
         self._edax: set[int] = set()
         self._fwhm_at = None  # energy keV -> FWHM eV of the active spectrum
@@ -206,6 +284,12 @@ class ElementsPanel(QWidget):
         lab.setObjectName("section")
         mh.addWidget(lab)
         mh.addStretch(1)
+        self.auto_button = QToolButton()
+        self.auto_button.setText("Auto ID")
+        self.auto_button.setToolTip(AUTO_OFF_TIP)
+        self.auto_button.setEnabled(False)
+        self.auto_button.clicked.connect(self.auto_id_requested.emit)
+        mh.addWidget(self.auto_button)
         self.edax_button = QToolButton()
         self.edax_button.setText("EDAX set")
         self.edax_button.setToolTip("Mark the elements EDAX identified in the spectra of the active view")
@@ -217,6 +301,17 @@ class ElementsPanel(QWidget):
         self.clear_button.clicked.connect(self.elements.clear)
         mh.addWidget(self.clear_button)
         lay.addLayout(mh)
+        self.auto_note = QLabel("")
+        self.auto_note.setObjectName("muted")
+        self.auto_note.setWordWrap(True)
+        self.auto_note.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.auto_note.setTextFormat(Qt.TextFormat.RichText)
+        self.auto_note.setTextInteractionFlags(Qt.TextInteractionFlag.TextBrowserInteraction)
+        self.auto_note.setOpenExternalLinks(False)
+        self.auto_note.linkActivated.connect(self._auto_link)
+        self.auto_note.setToolTip("Result of the last Auto ID on the active view, against the elements marked now")
+        self.auto_note.hide()
+        lay.addWidget(self.auto_note)
         self.marked = QListWidget()
         self.marked.setToolTip("Marked elements: their main line and any line of another marked element closer than "
                                "the detector FWHM (not resolved). Click a row to unmark it; right-click for its colour")
@@ -245,14 +340,57 @@ class ElementsPanel(QWidget):
         self.refresh()
 
     # ------------------------------------------------------------------ context from the active view
-    def set_context(self, beam_kev: float | None, edax_zs, fwhm_at=None):
+    def set_context(self, beam_kev: float | None, edax_zs, fwhm_at=None, auto_id: bool = False, auto_result=None):
+        """auto_id: the active view has something to search; auto_result: its last Auto ID result, or None."""
         self._beam_kev = beam_kev
         self._edax = set(edax_zs or [])
         self._fwhm_at = fwhm_at
+        self._auto = auto_result
+        self.auto_button.setEnabled(bool(auto_id))
+        self.auto_button.setToolTip(AUTO_TIP if auto_id else AUTO_OFF_TIP)
         self.edax_button.setEnabled(bool(self._edax))
         self.edax_button.setToolTip("Mark the elements EDAX identified in the spectra of the active view" if self._edax
                                     else "Not available: the active view has no EDAX element list")
         self.refresh()
+
+    # ------------------------------------------------------------------ Auto ID result
+    def set_auto_result(self, result):
+        """Show the result of an Auto ID (core.autoid.AutoId) under the buttons; None hides it."""
+        self._auto = result
+        self._show_auto()
+
+    def auto_not_found(self) -> list[int]:
+        """Elements marked now that the last Auto ID of the active view did not find."""
+        return self._auto.not_found(self.elements.zs) if self._auto is not None else []
+
+    def _show_auto(self):
+        r = self._auto
+        if r is None:
+            self.auto_note.hide()
+            return
+        names = ", ".join(symbol(z) for z in r.zs)
+        parts = [f"Auto ID found {names}." if names else "Auto ID found no element above its thresholds."]
+        if r.possible_zs:  # a click marks one: the user knows what the sample can hold
+            parts.append("Possible, not marked: " + ", ".join(
+                symbol(z) if z in self.elements else f"<a href='mark:{z}'>{symbol(z)}</a>" for z in r.possible_zs) + ".")
+        if r.left:
+            parts.append(f"{len(r.left)} peak{'s' if len(r.left) > 1 else ''} not explained.")
+        missing = self.auto_not_found()
+        if missing:
+            parts.append("Marked, not found: " + ", ".join(symbol(z) for z in missing)
+                         + f" (<a href='unmark'>unmark {'them' if len(missing) > 1 else 'it'}</a>).")
+        parts.append("<a href='report'>Report</a>")
+        self.auto_note.setText(" ".join(parts))
+        self.auto_note.show()
+
+    def _auto_link(self, href: str):
+        if href == "report":
+            self.auto_report_requested.emit()
+        elif href == "unmark":
+            gone = set(self.auto_not_found())
+            self.elements.set([z for z in self.elements.zs if z not in gone])
+        elif href.startswith("mark:"):
+            self.elements.add(int(href.split(":", 1)[1]))
 
     # ------------------------------------------------------------------ periodic table
     def _cell_clicked(self, z):
@@ -275,6 +413,9 @@ class ElementsPanel(QWidget):
         else:
             menu.addAction(f"Mark {sym}", lambda: self.elements.add(z)).setEnabled(xlines.has_lines(z))
         menu.addAction(f"Mark only {sym}", lambda: self.elements.only(z)).setEnabled(xlines.has_lines(z))
+        a = menu.addAction(f"Show the lines of {sym} in the spectrum", lambda: self.lines_requested.emit(z))
+        a.setEnabled(xlines.has_lines(z))
+        a.setToolTip("Zoom the spectrum of the active view on the lines of this element (marks it if needed)")
         menu.addSeparator()
         menu.addAction(f"Colour of {sym}…", lambda: self.choose_color(z)).setEnabled(xlines.has_lines(z))
         a = menu.addAction("Default colour", lambda: self.elements.set_color(z, None))
@@ -354,6 +495,7 @@ class ElementsPanel(QWidget):
     # ------------------------------------------------------------------ marked list
     def refresh(self):
         self._style_cells()
+        self._show_auto()
         self.legend.setText(("Bold underlined = identified by EDAX. " if self._edax else "")
                             + ("Dimmed = no line excited at " + f"{self._beam_kev:g} kV. " if self._beam_kev else "")
                             + "Click to mark or unmark; right-click for colours.")

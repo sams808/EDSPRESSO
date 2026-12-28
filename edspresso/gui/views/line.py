@@ -20,6 +20,7 @@ from PySide6.QtWidgets import (QHBoxLayout, QLabel, QMenu, QSizePolicy, QSplitte
                                QWidget)
 
 from ...core import lines as xlines
+from ...core import profilefit
 from ...core.mapline import line_point_spectrum
 from ...core.maptools import channels_of
 from ...core.spectrum import default_roi, fwhm_ev
@@ -28,10 +29,80 @@ from ...plot.mapline import line_point_um
 from .. import theme
 from ..imagekit import TileCanvas, TileSpec, auto_levels, colormap
 from ..plotkit import Curve, SpectrumPlot, edges_of, element_markers
-from ..profiles import ProfileLine, ProfilePanel
+from ..profiles import ProfileLine, ProfileOverlay, ProfilePanel, ResidualPlot, ResultRow, ResultWindow
 from .base import DocumentView, ExportOption, FigureRequest
 
 PARTS = ("Image with the line", "Profiles", "Spectrum (picked point or line sum)")
+
+# ---------------------------------------------------------------------------------------------- result windows
+STEP_HEADERS = [("Quantity", "What the row gives"),
+                ("Value", "The fitted value"),
+                ("± (1 σ)", "One standard deviation from the counting statistics of the points (nothing else)"),
+                ("Unit", "Unit of the value"),
+                ("Note", "What to look at, if anything")]
+STEP_NOTES = ("Model: a level before x0 and a level after it, joined by a normal cumulative curve (erfc). The "
+              "10–90 % width is the distance over which the profile goes from 10 % to 90 % of the step. Fitted over "
+              "the distance range in view, each point weighted by its counting statistics; the ± are 1 sigma from "
+              "counting statistics only. The width is that of the measured profile: the true interface widened by "
+              "the size of the volume the X-rays come from (of the order of the analysed depth, Composition tab). "
+              "Gross counts: the continuum under the peak is in both levels.")
+STATS_HEADERS = [("Profile", "The profile, as named in the panel"),
+                 ("Points", "Points of the profile in the distance range in view"),
+                 ("Mean", "Mean of the points"),
+                 ("± (standard error)", "Standard error of the mean: SD / √n"),
+                 ("SD", "Standard deviation of the points (n − 1)"),
+                 ("Counting σ", "What counting statistics alone would give: root mean square of the points' "
+                                "counting sigma"),
+                 ("SD ÷ counting σ", "1 = flat within counting statistics; above 1 = the profile changes over this "
+                                     "stretch"),
+                 ("Result", f"flat when the chance of such a scatter from counting statistics alone is "
+                            f"{profilefit.P_CHECK:g} or more; varies otherwise")]
+STATS_NOTES = ("Statistics of the points in the distance range in view. SD ÷ counting σ compares the scatter of the "
+               "points with what counting statistics alone would give: 1 = flat within counting statistics. Gross "
+               "counts: the continuum under the peak is included. A ratio profile: every point with counts in the "
+               "denominator, its counting σ from the ratio of the summed counts of the stretch; where the "
+               "denominator holds few counts the mean of the point ratios reads high.")
+
+
+def step_rows(fit: profilefit.StepFit, unit: str) -> list[ResultRow]:
+    """The rows of a step fit's window: what the status has, and nothing else."""
+    rows = [ResultRow(["Points fitted", str(fit.n_points), "", "",
+                       f"{fit.x_range_um[0]:.4g}–{fit.x_range_um[1]:.4g} µm"
+                       + (f", one every {fit.spacing_um:.3g} µm" if np.isfinite(fit.spacing_um) else "")
+                       + (f"; {fit.n_dropped} left out (no value)" if fit.n_dropped else "")])]
+    if fit.significance is not None and not fit.drawn:
+        rows.append(ResultRow(["Height of the best step", f"{fit.significance:.1f}", "", "σ",
+                               f"{fit.threshold:.1f} σ needed for a step"]))
+    if not fit.drawn:
+        return rows
+    if fit.status == profilefit.FITTED:
+        rows.append(ResultRow(["Position x0", *profilefit.with_sigma(fit.x0_um, fit.x0_sigma_um), "µm", ""]))
+        rows.append(ResultRow(["10–90 % width", *profilefit.with_sigma(fit.width_um, fit.width_sigma_um), "µm", ""]))
+    else:  # not resolved: an interval and a bound in place of the two values
+        rows.append(ResultRow(["Position x0", f"{fit.x0_bounds_um[0]:.4g} – {fit.x0_bounds_um[1]:.4g}", "", "µm",
+                               "1 σ interval"]))
+        rows.append(ResultRow(["10–90 % width", f"< {fit.width_bound_um:.2g}", "", "µm",
+                               f"! {fit.checks[0]}; {100 * profilefit.BOUND_LEVEL:.0f} % upper bound"], "check"))
+    lo_first = fit.left <= fit.right
+    lo = (fit.left, fit.left_sigma) if lo_first else (fit.right, fit.right_sigma)
+    hi = (fit.right, fit.right_sigma) if lo_first else (fit.left, fit.left_sigma)
+    rows.append(ResultRow(["Low level", *profilefit.with_sigma(*lo), unit,
+                           "before the step" if lo_first else "after the step"]))
+    rows.append(ResultRow(["High level", *profilefit.with_sigma(*hi), unit,
+                           "after the step" if lo_first else "before the step"]))
+    rows.append(ResultRow(["Step height", *profilefit.with_sigma(abs(fit.height), fit.height_sigma), unit,
+                           "rising" if lo_first else "falling"]))
+    misfit = [c for c in fit.checks if "does not describe" in c]
+    rows.append(ResultRow([f"Reduced chi-square ({fit.dof} degrees of freedom)", f"{fit.chi2_reduced:.2f}", "", "",
+                           ("! not one clean step: the ± hold counting statistics only"
+                            + ("; do not rely on the bound of the width" if fit.status == profilefit.NOT_RESOLVED
+                               else "")) if misfit
+                           else "1 = the step describes the points within their sigma"],
+                          "check" if misfit else "", tip=misfit[0] if misfit else ""))
+    for c in fit.checks:  # any other check of the fit, in its own row
+        if not c.startswith("not resolved") and c not in misfit:
+            rows.append(ResultRow(["Check", "", "", "", f"! {c}"], "check"))
+    return rows
 
 
 @dataclass
@@ -66,6 +137,8 @@ class LineView(DocumentView):
         self.d = np.asarray(self.ln.distance_um, dtype=np.float64)
         self.spec_point = analysis.spectrum
         self._hidden_stored: list[str] = []
+        self.step: dict | None = None  # the step fit shown: label, fit (StepFit), k (unit scale it was fitted in)
+        self._result_windows: list[ResultWindow] = []  # step fits and statistics shown (snapshots; closed = deleted)
         from ..plotkit import region_display
         self.spec_norm, self.spec_offset = region_display()  # how the point and the line sum are drawn together
         self._spec_scales: dict[str, tuple[float, float]] = {}  # curve key -> (scale, offset) of what is drawn
@@ -278,8 +351,14 @@ class LineView(DocumentView):
 
     def redraw(self):
         lines = [ProfileLine(label, y, sig, col, note) for label, y, sig, col, note in self.series()]
+        if self.step is not None and self.step["label"] not in [p.label for p in lines]:
+            self.step = None  # its profile is gone (element unmarked, ratio changed)
+        self.profiles_panel.overlays = self._step_overlays()  # drawn by set_data
         self.profiles_panel.set_data(self.d, lines, self.y_label())
         self._place_point()
+        self._write_note()
+
+    def _write_note(self):
         parts = [f"{self.ln.n_points} points over {self.ln.length_um:.4g} µm (step {self.ln.step_um:.4g} µm)",
                  f"dwell {self.ln.dwell_s:g} s per point", f"y: {self.profiles_panel.shown_y_label().lower()}"]
         n_comp = sum(1 for p in self.profiles if p.key.startswith("win:"))
@@ -288,7 +367,10 @@ class LineView(DocumentView):
         if self._hidden_stored:
             parts.append(f"{len(self._hidden_stored)} stored profile(s) of unmarked elements hidden "
                          f"({', '.join(self._hidden_stored)}): mark them, or EDAX set")
-        self.note.setText(". ".join(parts) + ". Gross counts (background included), as stored.")
+        text = ". ".join(parts) + ". Gross counts (background included), as stored."
+        if self.step is not None:
+            text += f" {self.step['words']}."
+        self.note.setText(text)
 
     def _place_point(self):
         self.profiles_panel.set_point(self.point)
@@ -411,15 +493,181 @@ class LineView(DocumentView):
         menu.addAction("Copy view as image", lambda: self.ws.copy_image(self.canvas.grab_image()))
         menu.exec(gpos)
 
-    def _profiles_menu(self, gpos):
+    def profiles_menu(self, gpos) -> QMenu:
+        """The context menu of the profiles, built for a right-click at the screen position `gpos`."""
         menu = QMenu(self)
+        menu.setToolTipsVisible(True)
         self._common(menu)
+        menu.addSeparator()
+        ser = self.series()
+        i = self.profiles_panel.line_at_global(gpos)
+        i = i if (i is not None and i < len(ser)) else 0  # no profile under the cursor: the first one shown
+        a = menu.addAction(f"Fit a step (interface): {ser[i][0]}…" if ser else "Fit a step (interface)…",
+                           lambda: self.fit_step(i))
+        a.setToolTip("Fit a step between two levels to the profile under the cursor (the first one when there is "
+                     "none), over the distance range in view: position, 10–90 % width, levels, each with its ±")
+        a.setEnabled(bool(ser))
+        a = menu.addAction("Clear the fit", self.clear_fit)
+        a.setToolTip("Remove the fitted curve from the profile and its sentence from the note")
+        a.setEnabled(self.step is not None)
+        a = menu.addAction("Statistics of this stretch…", self.stretch_statistics)
+        a.setToolTip("Mean, standard error and scatter of every profile shown over the distance range in view, "
+                     "compared with counting statistics")
+        a.setEnabled(bool(ser))
         menu.addSeparator()
         menu.addAction("Export profiles figure…", self._export_profiles)
         menu.addAction("Export figure (image, profiles, spectrum)…", self._export)
         menu.addAction("Export line data (CSV)…", self.export_data_dialog)
         menu.addAction("Copy profiles as image", lambda: self.ws.copy_image(self.profiles_panel.grab_image()))
-        menu.exec(gpos)
+        return menu
+
+    def _profiles_menu(self, gpos):
+        self.profiles_menu(gpos).exec(gpos)
+
+    # ------------------------------------------------------------------ step fit, statistics of a stretch
+    def _unit_scale(self) -> float:
+        """What the counts are multiplied by to give the profiles as shown (before ÷ max)."""
+        return 1.0 / self.ln.dwell_s if self.per_second else 1.0
+
+    def _unit(self) -> str:
+        return "counts/s" if self.per_second else "counts"
+
+    def _in_view(self) -> tuple[np.ndarray, float, float]:
+        """(which points lie in the distance range in view, its two ends in µm)."""
+        lo, hi = self.profiles_panel.x_range()
+        if not (np.isfinite(lo) and np.isfinite(hi)):
+            return np.ones(self.d.shape, dtype=bool), float("nan"), float("nan")
+        return (self.d >= lo) & (self.d <= hi), lo, hi
+
+    def _step_overlays(self) -> list[ProfileOverlay]:
+        """The fitted step as a curve over its profile, in the unit shown now."""
+        st = self.step
+        if st is None or not st["fit"].drawn:
+            return []
+        fit = st["fit"]
+        lo, hi = fit.x_range_um
+        x = np.concatenate([np.linspace(lo, hi, 400), fit.x0_um + fit.s_um * np.linspace(-4.0, 4.0, 81)])
+        x = np.unique(x[(x >= lo) & (x <= hi)])  # the transition drawn smooth, however narrow
+        k = 1.0 if st["k"] is None else self._unit_scale() / st["k"]  # a ratio has no unit to follow
+        return [ProfileOverlay(st["label"], x, fit.curve(x) * k, st["words"])]
+
+    def fit_step(self, index: int = 0) -> profilefit.StepFit | None:
+        """Fit a step to the profile `index` of `series()` over the distance range in view (`core.profilefit`): the
+        curve over the profile when there is one, the numbers in a window and in the note. An element profile is
+        fitted as Poisson counts; a ratio profile with its own 1 sigma."""
+        ser = self.series()
+        if not ser:
+            self.message.emit("Step fit: no profile shown (mark elements)")
+            return None
+        index = index if 0 <= index < len(ser) else 0
+        label, y, sig, _, _ = ser[index]
+        inside, lo, hi = self._in_view()
+        if index < len(self.profiles):
+            k, unit = self._unit_scale(), self._unit()
+            fit = profilefit.fit_step_counts(self.d[inside], self.profiles[index].counts[inside], k)
+        else:  # the ratio: from the counts of its two profiles, weighted by the fitted ratio
+            k, unit = None, ""
+            a, b = self._profile(self.ratio[0]), self._profile(self.ratio[1])
+            fit = profilefit.fit_step_ratio(self.d[inside], a.counts[inside], b.counts[inside])
+        if fit.n_points:
+            lo, hi = fit.x_range_um
+        words = f"Step fit of {label} over {lo:.4g}–{hi:.4g} µm: {fit.words(unit)}"
+        self.step = {"label": label, "fit": fit, "k": k, "unit": unit, "words": words}
+        self.profiles_panel.set_overlays(self._step_overlays())  # not redraw(): the zoom stays where it is
+        self._write_note()
+        self.message.emit(words)
+        self._show_step(label, fit, unit, words)
+        self.touched.emit()
+        return fit
+
+    def clear_fit(self):
+        self.step = None
+        self.profiles_panel.set_overlays([])
+        self._write_note()
+        self.touched.emit()
+
+    def _show_step(self, label: str, fit: profilefit.StepFit, unit: str, words: str) -> ResultWindow:
+        """The window of a step fit: a snapshot (it does not follow the view)."""
+        said = fit.notes + [c for c in fit.checks if "does not describe" in c]  # the check in full, under the table
+        notes = " ".join([STEP_NOTES] + [f"{n[0].upper()}{n[1:]}." for n in said])
+        scan = self.an.label
+
+        def content():
+            return f"{scan}. {words}.", step_rows(fit, unit), notes
+
+        extra = ResidualPlot(fit.x_um, fit.residual_sigma) if fit.drawn else None
+        win = ResultWindow(self.ws, f"Step fit: {label}, {scan} ({self.project.path.name})", STEP_HEADERS, content,
+                           extra)
+        win.resize(700, 640 if fit.drawn else 360)
+        win.fit_width(lowest=640)
+        self._result_windows = self._open_result_windows() + [win]
+        self.ws._keep_tool_window(win)
+        win.show()
+        return win
+
+    def stretch_statistics(self) -> ResultWindow | None:
+        """Statistics of every profile shown over the distance range in view (`profilefit.stretch_stats`), in a
+        window. The counting sigma of an element profile is the square root of its counts (in the unit shown); a
+        ratio profile brings its own."""
+        ser = self.series()
+        if not ser:
+            self.message.emit("Statistics: no profile shown (mark elements)")
+            return None
+        inside, lo, hi = self._in_view()
+        k, unit = self._unit_scale(), self._unit()
+        got = []
+        for i, (label, y, sig, _, _) in enumerate(ser):
+            element = i < len(self.profiles)
+            if element:
+                sigma = np.sqrt(self.profiles[i].counts) * k
+            else:  # the ratio: every point with a denominator (a numerator of 0 is a value), the counting sigma of
+                # a flat stretch from the ratio of its summed counts (`profilefit.ratio_sigma`)
+                a, b = (self._profile(z).counts.astype(np.float64) for z in self.ratio)
+                y = profilefit.point_ratio(a, b)
+                has = inside & (b > 0)
+                pooled = float(a[has].sum() / b[has].sum()) if has.any() else float("nan")
+                sigma = profilefit.ratio_sigma(b, pooled, 1.0 / b[has].sum() if has.any() else 0.0)
+            got.append((label, self.profiles[i].z if element else None, unit if element else "",
+                        profilefit.stretch_stats(y[inside], sigma[inside])))
+        n_in = int(inside.sum())
+        if n_in:
+            lo, hi = float(self.d[inside][0]), float(self.d[inside][-1])
+        els, scan = self.ws.elements, self.an.label
+        with_ratio = " (a ratio profile has no unit)" if len(ser) > len(self.profiles) else ""
+
+        def content():
+            rows = []
+            for label, z, u, s in got:
+                color = els.color(z) if (z and z in els) else ""
+                left_out = f"; {s.n_dropped} point(s) without a value left out" if s.n_dropped else ""
+                if s.n < 2:
+                    rows.append(ResultRow([label, str(s.n)] + ["—"] * 5 + [s.words() + left_out], "muted"))
+                    continue
+                mean, sem = profilefit.with_sigma(s.mean, s.sem)
+                varies = s.p_flat is not None and s.p_flat < profilefit.P_CHECK
+                rows.append(ResultRow(
+                    [label, str(s.n), mean, sem, f"{s.sd:.4g}",
+                     "—" if s.counting_sigma is None else f"{s.counting_sigma:.4g}",
+                     "—" if s.ratio is None else f"{s.ratio:.2f}", ("! " if varies else "") + s.words() + left_out],
+                    "check" if varies else "", color,
+                    f"{label}: mean, standard error, SD and counting σ in {u}" if u else ""))
+            intro = f"{scan}: {n_in} point(s) from {lo:.4g} to {hi:.4g} µm, in {unit}{with_ratio}."
+            return intro, rows, STATS_NOTES
+
+        win = ResultWindow(self.ws, f"Statistics of a stretch: {scan} ({self.project.path.name})", STATS_HEADERS,
+                           content)
+        win.resize(900, 420)
+        win.fit_width()
+        self._result_windows = self._open_result_windows() + [win]
+        self.ws._keep_tool_window(win)
+        win.show()
+        self.message.emit(f"Statistics of {len(got)} profile(s) over {lo:.4g}–{hi:.4g} µm")
+        return win
+
+    def _open_result_windows(self) -> list[ResultWindow]:
+        """The result windows of this view that are still open (a closed one is deleted by Qt)."""
+        import shiboken6
+        return [w for w in self._result_windows if shiboken6.isValid(w) and w.isVisible()]
 
     def _spec_menu(self, gpos, e: float):
         from ..plotkit import add_curve_actions
@@ -539,8 +787,31 @@ class LineView(DocumentView):
         sp = self.an.spectrum
         return (lambda e: fwhm_ev(sp, e)) if sp is not None else None
 
+    def auto_id_source(self):
+        """The line sum, then the clicked point, then stretches of the line (`autoid.line_spectra`)."""
+        an = self.an
+        if an.spectrum is None:
+            return None
+        held = [sp for sp in self.spectra_held() if sp is not an.spectrum]
+
+        def spectra(progress, cancelled):
+            from ...core import autoid
+            return [an.spectrum, *held, *autoid.line_spectra(an)]
+
+        return spectra
+
     def details_nodes(self):
         return [self.an]
+
+    def spectra_held(self):
+        return [self.spec_point]
+
+    def names_changed(self, old_labels):
+        if self.fld is not None and self.fld.image is not None:  # the image tile is titled with the field's name
+            self.canvas.tiles["image"].spec.title = f"{self.fld.name}  ({self.fld.image.detector})"
+            self.canvas.restyle()
+        if old_labels:  # the notes of the Composition tab name the spectrum they are about
+            self._show_spectrum(keep_view=True)
 
     def on_elements_changed(self):
         self.profiles = self._build_profiles()
@@ -560,6 +831,8 @@ class LineView(DocumentView):
         self._draw_image()
         self.redraw()
         self._show_spectrum(keep_view=True)
+        for w in self._open_result_windows():  # their text colours follow the theme
+            w.refresh()
 
     # ------------------------------------------------------------------ export
     def _export(self):

@@ -92,7 +92,7 @@ class Jobs(QObject):
             job.cancel_event.set()
         for t in self._threads:  # replaced jobs were cancelled when replaced; still wait for them
             t.join(wait_s)
-        self._threads = []
+        self._threads = [t for t in self._threads if t.is_alive()]  # one still running may be reading: `quiet`
         self._jobs.clear()
         self._timer.stop()
 
@@ -109,6 +109,17 @@ class Jobs(QObject):
                     job.thread.join(0.05)
             self._drain()
         self._drain()
+
+    def quiet(self, timeout_s: float = 5.0) -> bool:
+        """Wait as `wait` does, then for the workers of cancelled and replaced jobs (they may still be reading a
+        file); False when a worker is still running after the timeout. Asked before a file's handle is replaced
+        (rename, io/rename.py)."""
+        import time
+        end = time.monotonic() + timeout_s
+        self.wait(timeout_s)
+        for t in self._threads:
+            t.join(max(0.0, end - time.monotonic()))
+        return not self._jobs and not any(t.is_alive() for t in self._threads)
 
     def _drain(self):
         while True:

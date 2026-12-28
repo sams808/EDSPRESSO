@@ -239,7 +239,9 @@ class ExportDialog(QDialog):
             w = QListWidget()
             on = None if saved in (None, "") else ([saved] if isinstance(saved, str) else list(saved))
             texts = {t for t, _ in d}
-            use_saved = on is not None and set(on) <= texts  # the same items as last time: keep the user's ticks
+            # the same items as last time: keep the user's ticks. An empty selection is not carried over: a list
+            # that had no item (a field with no region) would untick every item of the next one.
+            use_saved = bool(on) and set(on) <= texts
             for text, checked in d:
                 it = QListWidgetItem(text)
                 it.setFlags(it.flags() | Qt.ItemFlag.ItemIsUserCheckable)

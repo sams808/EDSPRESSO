@@ -328,6 +328,14 @@ class FieldView(DocumentView):
     def details_nodes(self):
         return [self.field]
 
+    def names_changed(self, old_labels):
+        """The outlines are named after their analyses, the image after the field."""
+        self.shapes, self.region_notes = analysis_regions(self.field.analyses, self.img.data.shape)
+        self.by_name = {a.name: a for a in self.field.analyses}
+        self._hover_name = None
+        self._draw()
+        self._update_note()
+
     def restyle(self):
         self.canvas.restyle()
         self._draw()

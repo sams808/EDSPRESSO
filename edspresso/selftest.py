@@ -423,6 +423,31 @@ def _core_checks(r: _Runner, ctx: dict) -> None:
             p.close()
     r.check("spectrum map and line scan (cube read, recomputed, exported)", maps_and_lines)
 
+    def map_and_line_numbers():
+        # scipy.stats and scipy.optimize are imported inside these functions: a build without them fails here
+        from .core import homogeneity, profilefit
+        from .io import open_project
+        from .io.elements import atomic_number
+        p = open_project(ctx["sample_maps"])
+        try:
+            m_an = next(a for _, _, a in p.iter_analyses() if a.is_map)
+            l_an = next(a for _, _, a in p.iter_analyses() if a.is_line)
+            wanted = [(atomic_number(e.element), e.family or None) for e in m_an.map_data.element_maps]
+            res = homogeneity.map_homogeneity(m_an, wanted, [z for z, _ in wanted])
+            assert res.elements and all(e.scales for e in res.elements), "no homogeneity test"
+            ln = l_an.line_data
+            half = ln.n_points // 2  # the sample line holds one sharp edge in each half
+            pr = max(ln.profiles, key=lambda q: int(q.counts.sum()))
+            fit = profilefit.fit_step_counts(ln.distance_um[:half], pr.counts[:half])
+            assert fit.drawn, f"step fit of {pr.label}: {fit.status} {fit.reason}"
+            st = profilefit.stretch_stats(pr.counts[:half], pr.counts[:half] ** 0.5)
+            assert st.n == half and st.p_flat is not None, st
+            return (f"homogeneity: {len(res.elements)} lines, {res.n_tests} tests; step fit of {pr.label}: "
+                    f"{fit.status} at {fit.x0_um:.2f} µm; statistics of {st.n} points")
+        finally:
+            p.close()
+    r.check("map homogeneity, step fit and statistics of a line profile", map_and_line_numbers)
+
     def sample_unchanged():
         assert _sha256(ctx["sample"]) == ctx["sha_before"], "the sample file changed"
         assert _sha256(ctx["sample_maps"]) == ctx["sha_maps_before"], "the map sample file changed"

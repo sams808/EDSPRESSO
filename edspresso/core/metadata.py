@@ -2,7 +2,7 @@
 
 Status values: "V" verified (docs/FORMAT.md), "H" hypothesis, "derived" computed here from
 file values (formula given in the note), "not recorded" (field present but 0/empty),
-"raw" (shown as stored, meaning or unit unknown).
+"raw" (shown as stored, meaning or unit unknown), "user" (given in the app, not in the file).
 """
 
 from __future__ import annotations
@@ -17,7 +17,7 @@ from .. import APP_NAME, __version__
 from ..io import units
 from ..io.elements import symbol
 from ..io.h5util import f32_to_float
-from ..io.model import Analysis, Field, Project, Specimen
+from ..io.model import ORIGINAL_NAME_ATTR, Analysis, Field, Project, Specimen
 
 
 @dataclass
@@ -75,10 +75,26 @@ def project_entries(p: Project) -> list[Entry]:
     ]
 
 
+def _given_name(section: str, node) -> list[Entry]:
+    """After the item's Name (the one now in the file): its original name when it was renamed in the file, and the
+    name kept in the app only when the file could not be written."""
+    out = []
+    if node.original_name is not None:
+        out.append(Entry(section, "Original name", node.original_name,
+                         source=f"@{ORIGINAL_NAME_ATTR} (kept in the file by {APP_NAME})",
+                         note="the name before Project panel > Rename; Original name puts it back"))
+    if node.name != node.stored_name:
+        out.append(Entry(section, "Name given in the app", node.name, source="user (Project panel > Rename)",
+                         status="user", note="not in the file, which could not be written: the Name above is the "
+                                             "stored one"))
+    return out
+
+
 def specimen_entries(s: Specimen) -> list[Entry]:
     a = s.attrs
     return [
         Entry("Specimen", "Name", a.get("Name"), source="@Name"),
+        *_given_name("Specimen", s),
         Entry("Specimen", "Thickness", a.get("Thickness"), "?", "@Thickness", "raw", "unit not stated in the file"),
         Entry("Specimen", "X tilt", a.get("XTilt"), "deg", "@XTilt", "H"),
         Entry("Specimen", "Y tilt", a.get("YTilt"), "deg", "@YTilt", "H"),
@@ -88,7 +104,8 @@ def specimen_entries(s: Specimen) -> list[Entry]:
 
 
 def field_entries(f: Field) -> list[Entry]:
-    out = [Entry("Field", "Name", f.name, source="@Name"),
+    out = [Entry("Field", "Name", f.stored_name, source="@Name"),
+           *_given_name("Field", f),
            Entry("Field", "Image time", f.timestamp, units.CLOCK_UNIT, "@TimeStamp", "V", units.CLOCK_NOTE)]
     ip, ipr, h = f.image_params or {}, f.ipr or {}, f.host or {}
     if f.image_shape is not None:
@@ -135,7 +152,8 @@ def _host_entries(section: str, src: str, h: dict) -> list[Entry]:
 
 def analysis_entries(a: Analysis) -> list[Entry]:
     out = [
-        Entry("Analysis", "Name", a.name, source="@Name"),
+        Entry("Analysis", "Name", a.stored_name, source="@Name"),
+        *_given_name("Analysis", a),
         Entry("Analysis", "Type", a.kind, "", f"@SamplingRegionType = {a.sampling_region_type}",
               "V" if a.sampling_region_type == 4 else "raw"),
         Entry("Analysis", "Scan successful", a.attrs.get("IsScanSuccessful"), "", "@IsScanSuccessful"),

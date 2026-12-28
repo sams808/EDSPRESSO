@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QColorDialog, QHeaderView, QMe
 
 from ...core import lines as xlines
 from ...core.spectrum import NORMALIZATIONS, channel_mask, fwhm_ev, normalize
+from ...core.stats import ADDED_NOTE, largest_difference, shares_counts, time_factor
 from ...io.elements import symbol
 from ...io.model import Spectrum
 from .. import theme
@@ -94,6 +95,7 @@ def keep_look(sp: Spectrum, name: str | None, color: str | None):
         st.remove(key)
 PER_SERIES = 8  # spectra that get their own name and colour fields in the export dialog
 AS_ABOVE = "as chosen above"
+PRECISION_TARGET = 0.01  # relative counting uncertainty the hint of the Net intensities tooltips aims at (a choice)
 GREYS = ("black", "0.45", "0.65", "0.3", "0.55", "0.75")
 LABEL_MODE = {"above the peaks": "above", "top of the plot": "top", "none (lines only)": "none"}
 LABEL_TEXT = {"line names (Si Kα)": "line", "element symbols (Si)": "element"}
@@ -353,6 +355,26 @@ class SpectraView(DocumentView):
     def visible(self) -> list[Entry]:
         return [e for e in self.entries if e.visible]
 
+    def add_sum(self):
+        """Add the sum of the spectra shown as one more spectrum of this view: counts and live times added
+        (`core.stats.add_spectra`), for the statistics of several acquisitions of one material. Returns it, or None
+        when they cannot be added (the reason goes to the status bar)."""
+        from ...core.stats import add_spectra
+        # a sum made here is left out: adding it to its own parts would count them twice
+        vis = [e for e in self.visible() if not str(e.spectrum.header.get("derived", "")).startswith(ADDED_NOTE)]
+        if len(vis) < 2:
+            self.message.emit("Not added up: show at least two spectra (a sum already made is left out)")
+            return None
+        try:
+            sp = add_spectra([e.spectrum for e in vis], f"Sum of {len(vis)} spectra")
+        except ValueError as exc:
+            self.message.emit(f"Not added up: {exc}")
+            return None
+        if not self.add_spectra([sp]):
+            self.message.emit("This sum is already in the list")
+            return None
+        return sp
+
     def _y(self, sp: Spectrum):
         win = self.plot.window() if self.norm == "window" else None
         return normalize(sp, self.norm, win)
@@ -396,9 +418,16 @@ class SpectraView(DocumentView):
             notes.append(f"stacked: +{self.offset:g} × the highest value per series (display only)")
         if problems:
             notes.append("not drawn: " + "; ".join(problems))
-        derived = [e.label for e in self.entries if "derived" in e.spectrum.header]
+        sums = [e for e in self.entries if str(e.spectrum.header.get("derived", "")).startswith(ADDED_NOTE)]
+        derived = [e for e in self.entries if "derived" in e.spectrum.header and e not in sums]
         if derived:
             notes.append(f"{len(derived)} summed from pixels or points (nominal live time)")
+        if sums:
+            notes.append(f"{len(sums)} added up from the spectra of this list")
+        kvs = sorted({float(e.spectrum.hv_kv) for e in self.entries})
+        if len(kvs) > 1:  # facts: peak heights at two beam energies are not a difference of composition
+            notes.append("beam energies differ (" + ", ".join(f"{k:g}" for k in kvs) + " kV): line intensities "
+                         "change with the beam energy, compare compositions, not peak heights")
         self._note_base = ". ".join(notes) + ". Data are never modified."
         self.note.setText(self._note_base)
         self._fill_net()
@@ -547,6 +576,11 @@ class SpectraView(DocumentView):
                 self.entries[r].color is not None)
             menu.addSeparator()
         menu.addAction("Show all", self._show_all)
+        a = menu.addAction("Add up the spectra shown", self.add_sum)
+        a.setEnabled(len(self.visible()) >= 2)
+        a.setToolTip("One more spectrum: the counts and live times of the spectra shown, added (same energy axis "
+                     "and beam energy only)")
+        menu.setToolTipsVisible(True)
         from ..widgets import copy_menu
         copy_menu(self.series, menu)
         menu.exec(self.series.viewport().mapToGlobal(pos))
@@ -634,9 +668,11 @@ class SpectraView(DocumentView):
             return
         rows = self.net_rows()
         t.setColumnCount(1 + len(zs))
-        t.setRowCount(len(rows))
+        t.setRowCount(len(rows) + (1 if len(rows) > 1 else 0))
         t.setHorizontalHeaderLabels(["Spectrum"] + [f"{symbol(z)} (cps)" for z in zs])
         self._refit()
+        if len(rows) > 1:
+            self._fill_differences(rows)
         for r, (e, cells) in enumerate(rows):
             it = QTableWidgetItem(e.label)
             it.setForeground(QColor(e.shown_color()))
@@ -651,13 +687,19 @@ class SpectraView(DocumentView):
                     unknown = not (np.isfinite(f.sigma) and f.sigma > 0)
                     check = bool(dec.fit.problems) or neg or unknown
                     glyph = "! " if check else ""
-                    if live > 0:
+                    nopeak = (f.z, f.family) in dec.fit.no_peak
+                    if nopeak:  # not fitted: said in words, a 0 would read as a measured value
+                        cell = QTableWidgetItem(f"{glyph}no peak" + (f" (± {f.sigma / live:.2g})"
+                                                                    if live > 0 and not unknown else ""))
+                    elif live > 0:
                         sig = f"{f.sigma / live:.2g}" if not unknown else "?"
                         cell = QTableWidgetItem(f"{glyph}{f.net / live:.4g} ± {sig}")
                     else:
                         cell = QTableWidgetItem(f"{glyph}{f.net:.4g} counts")
                     if check:
                         cell.setForeground(QColor(theme.tone_color("warning")))
+                    elif nopeak:
+                        cell.setForeground(QColor(theme.tokens().muted))
                     r_ = dec.fit.refined
                     tip = [f"{f.name} fitted ({', '.join(lab for lab, _, _ in f.lines)}): net {f.net:,.0f} ± "
                            f"{f.sigma:,.0f} counts in {live:g} s",
@@ -668,6 +710,18 @@ class SpectraView(DocumentView):
                                    "or an unmarked element?)")
                     if unknown:
                         tip.append("check: net counts undetermined (references not separable)")
+                    elif f.net > 0:
+                        rel = f.sigma / f.net
+                        k = time_factor(rel, PRECISION_TARGET)
+                        tip.append(f"counting uncertainty {100 * rel:.2g} % of the net"
+                                   + (f"; {100 * PRECISION_TARGET:g} % would take {k:.3g} × the live time "
+                                      f"({k * live:.0f} s) at this count rate" if k > 1 and live > 0 else ""))
+                    if nopeak:
+                        tip.append("no peak at the line: not fitted. The ± is the counting uncertainty a net would "
+                                   "have had there: a peak under about 3 times it would not show")
+                    tip += [f"also fitted: {g.name} net {g.net:,.0f} ± {g.sigma:,.0f} counts (seen in what the fit "
+                            f"of {f.name} left; shaded, not used for the composition)"
+                            for g in dec.fit.families if g.companion and g.z == z]
                     tip += [f"check: {pr}" for pr in dec.fit.problems]
                     cell.setToolTip("\n".join(tip))
                 cell.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
@@ -676,6 +730,46 @@ class SpectraView(DocumentView):
         for c in range(1, t.columnCount()):
             t.horizontalHeader().setSectionResizeMode(c, QHeaderView.ResizeMode.ResizeToContents)
         self.tables.setTabText(1, f"Net intensities ({len(zs)})")
+
+    def _fill_differences(self, rows):
+        """Last row of the Net intensities table: per element, the pair of spectra whose count rates differ most,
+        in units of the counting uncertainty of their difference (`core.stats.largest_difference`)."""
+        t = self.net
+        r = len(rows)
+        head = QTableWidgetItem("Largest difference")
+        head.setForeground(QColor(theme.tokens().muted))
+        head.setToolTip("Per element: the two shown spectra whose net count rates differ most, in units of the "
+                        "counting uncertainty of their difference. Around 1: no difference beyond counting "
+                        "statistics. Count rates compare only at one beam energy and beam current.\n"
+                        "Left out: unticked spectra, lines with no peak, a sum made from the spectra of this list, "
+                        "and a whole map or line scan against one of its own regions (the region's counts are in "
+                        "the whole). Two regions of one map are compared as separate measurements: if they share "
+                        "pixels, their difference reads smaller than it is")
+        t.setItem(r, 0, head)
+        for c in range(1, t.columnCount()):
+            vals, sigs = [], []
+            for e, cells in rows:
+                _, f, dec, _ = cells[c - 1]
+                live = e.spectrum.live_time_s
+                ok = e.visible and f is not None and live > 0 and np.isfinite(f.sigma) and f.sigma > 0 \
+                    and (f.z, f.family) not in dec.fit.no_peak \
+                    and not str(e.spectrum.header.get("derived", "")).startswith(ADDED_NOTE)
+                vals.append(f.net / live if ok else np.nan)
+                sigs.append(f.sigma / live if ok else np.nan)
+            best = largest_difference(vals, sigs, skip=lambda i, j: shares_counts(rows[i][0].spectrum.source,
+                                                                                  rows[j][0].spectrum.source))
+            if best is None:
+                cell = QTableWidgetItem("—")
+                cell.setToolTip("No two independent shown spectra with a fitted net for this element")
+            else:
+                d, i, j = best
+                cell = QTableWidgetItem(f"{d:.1f} σ")
+                cell.setToolTip(f"{rows[i][0].label}: {vals[i]:.4g} ± {sigs[i]:.2g} cps\n"
+                                f"{rows[j][0].label}: {vals[j]:.4g} ± {sigs[j]:.2g} cps\n"
+                                f"difference {abs(vals[i] - vals[j]):.3g} cps = {d:.1f} × its counting uncertainty")
+            cell.setForeground(QColor(theme.tokens().muted))
+            cell.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            t.setItem(r, c, cell)
 
     # ------------------------------------------------------------------ mouse
     def _hover(self, e: float):
@@ -755,6 +849,10 @@ class SpectraView(DocumentView):
         else:
             a = menu.addAction("Energy window: Shift + drag")
             a.setEnabled(False)
+        a = menu.addAction("Add up the spectra shown", self.add_sum)
+        a.setEnabled(len(self.visible()) >= 2)
+        a.setToolTip("One more spectrum: the counts and live times of the spectra shown, added (same energy axis "
+                     "and beam energy only)")
         st = menu.addMenu("Stack spectra")
         for v, text in ((0.0, "Overlaid"), (0.1, "Offset 10 %"), (0.25, "Offset 25 %"), (0.5, "Offset 50 %")):
             a = st.addAction(text, self._offset_setter(v))
@@ -803,6 +901,18 @@ class SpectraView(DocumentView):
         sp = self.entries[0].spectrum
         return lambda ekev: fwhm_ev(sp, ekev)
 
+    auto_id_independent = True  # a list of spectra: each is searched on its own (core.autoid.identify_many)
+
+    def auto_id_signature(self):
+        return tuple((e.spectrum.source, e.spectrum.label) for e in self.visible())
+
+    def beam_kevs(self):
+        return sorted({float(e.spectrum.hv_kv) for e in self.visible() if e.spectrum.hv_kv and e.spectrum.hv_kv > 0})
+
+    def auto_id_source(self):
+        spectra = [e.spectrum for e in self.visible()]  # the spectra shown, in the order of the list
+        return (lambda progress, cancelled: spectra) if spectra else None
+
     def details_nodes(self):
         """The analyses whose spectra are shown (stored spectra only; derived ones have no analysis of their own)."""
         shown = [e.spectrum for e in self.entries]
@@ -812,6 +922,17 @@ class SpectraView(DocumentView):
                 if "spectrum" in a.__dict__ and any(a.spectrum is sp for sp in shown):  # cached: no file read
                     out.append(a)
         return out
+
+    def spectra_held(self):
+        return [e.spectrum for e in self.entries]
+
+    def names_changed(self, old_labels):
+        for e in self.entries:  # a name the user gave the spectrum itself stays; the default one follows
+            if e.label == old_labels.get(id(e.spectrum)):
+                e.label = e.spectrum.label
+        self._fill_series()
+        self.redraw(keep_view=True)
+        self.title_changed.emit()
 
     def restyle(self):
         self.plot.restyle()

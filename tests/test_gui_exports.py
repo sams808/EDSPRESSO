@@ -275,6 +275,34 @@ def test_field_export_label_modes_and_which(app, win):
     assert rec["regions"] == []
 
 
+def test_field_with_no_region_does_not_untick_the_next_export(app, win):
+    """A field whose only analysis covers it has an empty Which list; remembering it must not untick the
+    regions of the next field (seen as outlines missing from the next export of the session)."""
+    from edspresso.gui.export_dialog import ExportDialog
+    win.open_file(SPECTRA)
+    settle(app)
+    fv = win.current_view()
+    req = fv.figure_request()
+    assert next(o for o in req.options if o.key == "which").default == []
+    dlg = ExportDialog(req, win)
+    settle(app)
+    dlg._remember()
+    dlg.deleteLater()
+    settle(app)
+    win.open_file(MAPS)
+    settle(app)
+    p = win.projects[-1]
+    fld = next(f for _, f in p.iter_fields() if f.name == "Area 5")
+    fv = win.open_node(p, fld, pin=True)
+    settle(app)
+    names = [s.analysis for s in fv.shapes if not s.covers_field]
+    dlg = ExportDialog(fv.figure_request(), win)
+    settle(app)
+    assert names and dlg._option_value("which") == names
+    dlg.deleteLater()
+    settle(app)
+
+
 def test_crowded_spectrum_labels_do_not_overlap(app):
     import matplotlib as mpl
     from matplotlib.figure import Figure

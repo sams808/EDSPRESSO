@@ -149,7 +149,8 @@ def test_gui_spectra_net_and_quant(synth):
     win._mark_edax()
     app.processEvents()
     assert win.elements.zs == [8, 11, 14, 34]
-    assert v.net.rowCount() == 2 and v.net.columnCount() == 5
+    assert v.net.rowCount() == 2 + 1 and v.net.columnCount() == 5  # two spectra and the "Largest difference" row
+    assert v.net.item(2, 0).text() == "Largest difference"
     assert win.details.quant.table.rowCount() == 8
     v.set_norm("live_time")
     app.processEvents()

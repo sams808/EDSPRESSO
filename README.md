@@ -3,7 +3,8 @@
 Desktop app and command line for EDAX APEX `.edaxh5` SEM-EDS projects: explore electron images with every analysis
 outlined, overlay and compare spectra, identify elements, explore spectrum maps and line scans, and export
 publication figures (PNG, PDF, SVG, TIFF) with a JSON record of every source and setting.
-Raw files are opened read-only and never modified.
+Raw files are opened read-only and their data are never modified; the only write is the name of an item renamed in
+the Project panel, with the original name kept in the file.
 
 - **User manual**: [edspresso/data/USER_MANUAL.md](edspresso/data/USER_MANUAL.md) (also in the app: Help > User
   manual, F1)

@@ -8,16 +8,38 @@ from __future__ import annotations
 
 import numpy as np
 from PySide6.QtCore import QPointF, QRect, QRectF, QSize, QTimer, Qt, Signal
-from PySide6.QtGui import QColor, QFont, QFontMetrics, QIcon, QImage, QPainter, QPalette, QPen, QPixmap
+from PySide6.QtGui import (QAction, QColor, QFont, QFontMetrics, QIcon, QImage, QKeySequence, QPainter, QPalette,
+                           QPen, QPixmap)
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QLineEdit, QStyle, QStyledItemDelegate,
                                QStyleOptionViewItem, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
 
-from ..io.model import Analysis, Field, Project
+from ..io.model import Analysis, Field, Project, Specimen
 from . import theme
 
 ROLE_NODE = Qt.ItemDataRole.UserRole  # h5 path
 ROLE_FILE = Qt.ItemDataRole.UserRole + 1  # project path (str)
 THUMB = 44
+
+
+def _stored_note(node) -> str:
+    """Tooltip lines for a renamed item: its original name (the file keeps it), and the name in the file when the
+    one shown is kept in the app only."""
+    return ((f"\noriginal name: {node.original_name}" if node.original_name is not None else "")
+            + (f"\nname in the file: {node.stored_name}" if node.name != node.stored_name else ""))
+
+
+def _field_tip(fld: Field) -> str:
+    return (f"Field {fld.name}: {len(fld.analyses)} analyses"
+            + (f"\n{fld.timestamp:%Y-%m-%d %H:%M} (instrument clock)" if fld.timestamp else "") + _stored_note(fld))
+
+
+def _analysis_tip(a: Analysis) -> str:
+    sp = a.spectrum
+    tip = f"{a.label} ({a.kind})"
+    if sp is not None:
+        tip += f"\n{sp.hv_kv:g} kV, live time {sp.live_time_s:.4g} s" + (
+            " (nominal)" if a.is_map else "") + (f"\nEDAX elements: {' '.join(sp.elements)}" if sp.elements else "")
+    return tip + _stored_note(a)
 
 
 def thumbnail(values: np.ndarray, size: int = THUMB) -> QPixmap:
@@ -115,6 +137,7 @@ class Navigator(QWidget):
     open_requested = Signal(object, object, bool)  # project, node or list of analyses, pin
     current_changed = Signal(object, object)  # project, node (Details dock)
     context_requested = Signal(object, object)  # QTreeWidgetItem, global pos
+    rename_requested = Signal(object)  # QTreeWidgetItem (F2)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -138,7 +161,12 @@ class Navigator(QWidget):
         self.tree.setIconSize(QSize(THUMB, THUMB))
         self.tree.setUniformRowHeights(False)
         self.tree.setToolTip("Click to open; double-click to keep the tab; Ctrl/Shift-click analyses to overlay "
-                             "their spectra; right-click for more")
+                             "their spectra; F2 to rename; right-click for more")
+        self.rename_action = QAction("Rename…", self.tree)
+        self.rename_action.setShortcut(QKeySequence(Qt.Key.Key_F2))
+        self.rename_action.setShortcutContext(Qt.ShortcutContext.WidgetShortcut)
+        self.rename_action.triggered.connect(lambda *_: self.rename_requested.emit(self.tree.currentItem()))
+        self.tree.addAction(self.rename_action)
         self.tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.tree.customContextMenuRequested.connect(
             lambda pos: self.context_requested.emit(self.tree.itemAt(pos), self.tree.viewport().mapToGlobal(pos)))
@@ -170,6 +198,7 @@ class Navigator(QWidget):
                 si = QTreeWidgetItem([s.name, f"{len(s.fields)} fields"])
                 si.setData(0, ROLE_NODE, s.h5path)
                 si.setData(0, ROLE_FILE, str(p.path))
+                si.setToolTip(0, _stored_note(s).strip())
                 root.addChild(si)
                 parent = si
             for fld in s.fields:
@@ -180,8 +209,7 @@ class Navigator(QWidget):
                 fi = QTreeWidgetItem([fld.name, " · ".join(x for x in (det, kv) if x)])
                 fi.setData(0, ROLE_NODE, fld.h5path)
                 fi.setData(0, ROLE_FILE, str(p.path))
-                fi.setToolTip(0, f"Field {fld.name}: {len(fld.analyses)} analyses"
-                                 + (f"\n{fld.timestamp:%Y-%m-%d %H:%M} (instrument clock)" if fld.timestamp else ""))
+                fi.setToolTip(0, _field_tip(fld))
                 try:
                     if fld.image_shape is not None:
                         fi.setIcon(0, QIcon(thumbnail(fld.image.data)))
@@ -211,11 +239,7 @@ class Navigator(QWidget):
         it = QTreeWidgetItem([a.name, info])
         it.setData(0, ROLE_NODE, a.h5path)
         it.setData(0, ROLE_FILE, str(p.path))
-        tip = f"{a.label} ({kind})"
-        if sp is not None:
-            tip += f"\n{sp.hv_kv:g} kV, live time {sp.live_time_s:.4g} s" + (
-                " (nominal)" if a.is_map else "") + (f"\nEDAX elements: {' '.join(sp.elements)}" if sp.elements else "")
-        it.setToolTip(0, tip)
+        it.setToolTip(0, _analysis_tip(a))
         if a.is_map and a.map_data is not None:
             m = a.map_data
             src = m.electron_image if m.electron_image is not None else m.total_counts
@@ -234,6 +258,18 @@ class Navigator(QWidget):
                 self.tree.takeTopLevelItem(i)
                 break
         self.projects = [x for x in self.projects if x is not p]
+
+    def refresh_names(self, p: Project):
+        """Names and tooltips of a file's items again from its tree (after a rename)."""
+        for it in self.items():
+            if it.data(0, ROLE_FILE) != str(p.path):
+                continue
+            node = p.find(it.data(0, ROLE_NODE))
+            if isinstance(node, (Specimen, Field, Analysis)):
+                it.setText(0, node.name)
+                it.setToolTip(0, _field_tip(node) if isinstance(node, Field) else
+                              _analysis_tip(node) if isinstance(node, Analysis) else _stored_note(node).strip())
+        self._apply_filter()
 
     def restyle(self):
         """Icons follow the scheme (kind symbols are drawn in theme colours)."""
@@ -289,6 +325,30 @@ class Navigator(QWidget):
         if open_now:
             self._timer.stop()
             self._open_selection()
+
+    def step(self, direction: int) -> bool:
+        """Go to the next (+1) or previous (-1) analysis of the tree, as it is shown (filter applied, every file),
+        and open it like a click does. False at the end of the list or when there is none."""
+        ans = [it for it in self.items() if not it.isHidden() and isinstance(self.node_of(it)[1], Analysis)]
+        if not ans:
+            return False
+        cur = self.tree.currentItem()
+        if cur in ans:
+            i = ans.index(cur) + (1 if direction > 0 else -1)
+        else:  # from a field or a specimen: its first analysis below, or the last one above
+            order = list(self.items())
+            at = order.index(cur) if cur in order else -1
+            later = [k for k, it in enumerate(ans) if order.index(it) > at]
+            i = (later[0] if later else len(ans)) if direction > 0 else ((later[0] if later else len(ans)) - 1)
+        if not 0 <= i < len(ans):
+            return False
+        self.tree.clearSelection()
+        self.tree.setCurrentItem(ans[i])
+        ans[i].setSelected(True)
+        self.tree.scrollToItem(ans[i])
+        self._timer.stop()
+        self._open_selection()
+        return True
 
     def selected_analyses(self) -> tuple[Project | None, list[Analysis]]:
         """Analyses with a spectrum under the selection (one file: the current item's)."""

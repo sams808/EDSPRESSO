@@ -20,6 +20,7 @@ Sections 7-9 below. Not verified yet: BSE images, multi-detector data (read by n
 | Plain HDF5, opens with `h5py.File(path, "r")`; no user block; libver `('earliest', 'v114')` | V | dump header |
 | Group/dataset attributes are 1-element arrays (`int32 (1,)`, `object (1,)` strings); read `attr[0]` | V | every attribute in the dump |
 | String attributes are variable-length (`object`), read back as Python `str` | V | `@Name`, `@Id`, `@PRODUCT_VERSION` |
+| `Name` of every project, specimen, field and analysis group: variable-length UTF-8 string, space-padded type (`H5T_STR_SPACEPAD`), shape `(1,)` | V | low-level type of the 166 `Name` attributes of five files (2026-12-27). The synthetic fixtures have the same type except the padding flag (`H5T_STR_NULLTERM`, the h5py default) |
 | Metadata datasets are compound with shape `(1,)`; read `ds[0]` | V | all compound datasets in the file |
 
 ## 2. Hierarchy (`GroupType` attribute)
@@ -42,10 +43,27 @@ Sections 7-9 below. Not verified yet: BSE images, multi-detector data (read by n
 - A field named `ReferenceSpectra` holds analyses (GroupType 3, `SPC`/`SPCXML` like any spectrum) named like
   `Cu_1nA_20kV_<yyyymmddhhmmssfff>`: the reference spectra taken on a Cu standard to rescale for beam current (H).
 
-- The group `Name` attribute equals the HDF5 group key in all 18 named groups (V). Display names come from `Name`.
+- The group `Name` attribute equals the HDF5 group key in all 18 named groups (V), and in every named group of the
+  five files examined on 2026-12-27 (166 groups of GroupType 0, 1, 2, 3, 15 and 16; V). Display names come from
+  `Name`. A file renamed by EDSPRESSO is the exception (next section).
 - `Thickness` = 50.0 on the specimen: unit **?** (nothing in the file says).
 - `Provenance` / `ProvenanceLine`: 103 `|`-separated integers (0/1/2): meaning **?**. Shown raw only.
 - `QuantMethod` = 10 (specimen attr, `SPC.QuantMethod`, `SPCXML.QuantMethod`): meaning **?**. Shown raw only.
+
+### 2.1 Names written by EDSPRESSO (`EDSPRESSO_OriginalName`)
+
+Project panel > Rename is the only operation of the application that writes into a `.edaxh5` file
+(`edspresso/io/rename.py`). It is not part of the APEX format.
+
+| Item | Status | Evidence |
+|---|---|---|
+| A rename writes the attribute `Name` of the group of a specimen, a field or an analysis (`H5Awrite` on the existing attribute: same HDF5 type, same shape). Group keys (HDF5 paths), datasets and every other attribute are unchanged | V on copies of the synthetic fixtures | `tests/test_rename.py` reads the copy and the fixture with h5py alone and compares every object (shape, type, bytes) and every attribute |
+| The first rename of an item adds one attribute to the same group, `EDSPRESSO_OriginalName`: a copy of `Name` as it was stored (same type, same shape). Later renames leave it alone; giving the item its original name again removes it | V (same tests) | |
+| After a rename the group key no longer equals `Name`. The application shows `Name`; the label of a spectrum starts with the `Name` of its field | V | `Analysis.parent_name` |
+| An item without a `Name` attribute is not written (none is created), and a `Name` that is not one string is left alone | V (same tests) | no such item in the files seen |
+| The write is made in place (the read-only handle is closed, the file opened `r+`, written, closed, opened read-only again); no copy of the file is made. After each write the application compares, before and after, every object path with dataset shapes and types and every attribute of every object (dataset values are not read) | V for the comparison (a test adds a dataset during a rename and expects the report); an interrupted write is **not tested** | `io/rename._snapshot` |
+| **How APEX reads a file renamed this way** (a `Name` different from its group key, one attribute APEX did not write) | **not verified** | no renamed file has been opened in APEX |
+| A renamed file is not byte-identical to its former self even after the original names are restored: the modified time changes, and HDF5 may keep the space it allocated | V on the fixtures (HDF5 2.0.0, h5py 3.16.0) | at the first rename the two fixtures grew by 128 and 6144 bytes; after the original name was restored the first was back to its size, the second was not |
 
 ## 3. Timestamps
 

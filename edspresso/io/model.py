@@ -28,6 +28,19 @@ SAMPLING_REGION_TYPES = {1: "Spot", 2: "Line scan", 4: "Area", 5: "Map"}
 FULL_REGION = (0.0, 0.0, 1.0, 1.0)
 # A quant record whose weight values sum to 100 within this is in percent (FORMAT.md 5); fractions sum to 1.
 PERCENT_SUM_TOLERANCE = 1e-3
+# Group attribute written by a rename (io/rename.py): the name the item had before. A fixed name of the files
+# written so far (docs/FORMAT.md 2): never derive it from the application name.
+ORIGINAL_NAME_ATTR = "EDSPRESSO_OriginalName"
+
+
+def name_text(value: Any) -> str:
+    """A name attribute as text (a fixed-length string attribute is read as bytes)."""
+    if isinstance(value, bytes):
+        try:
+            return value.decode("utf-8")
+        except UnicodeDecodeError:
+            return value.decode("latin-1")
+    return str(value)
 
 
 def _ts(attrs: dict[str, Any], key: str = "TimeStamp") -> datetime | None:
@@ -42,6 +55,20 @@ class Node:
     attrs: dict[str, Any]
     _file: h5py.File = field(repr=False)
     extras: list[str] = field(default_factory=list)
+
+    @property
+    def stored_name(self) -> str:
+        """The name now in the file (attribute Name, else the group's own name). `name` is the same, unless the
+        file could not be written when the user renamed the item (Project panel > Rename): that name is kept in
+        the app only (gui/names.py)."""
+        return name_text(self.attrs.get("Name", self.h5path.rsplit("/", 1)[-1]))
+
+    @property
+    def original_name(self) -> str | None:
+        """The name the item had before it was first renamed in the file (attribute EDSPRESSO_OriginalName, written
+        by io/rename.py); None when the file never was renamed."""
+        v = self.attrs.get(ORIGINAL_NAME_ATTR)
+        return None if v is None else name_text(v)
 
     @property
     def group_type(self) -> int | None:
@@ -134,6 +161,7 @@ class Analysis(Node):
              "PHASEOVRLAYIMGCOLLECTIONPARAMS",
              # line scans (FORMAT.md 9)
              "LSD", "CSV", "IPR", "LINEIMAGE", "LINEMAPIMAGECOLLECTIONPARAMS")
+    field_name: str | None = None  # the field's name when it is not its group's key (renamed); None = the key
 
     @property
     def sampling_region_type(self) -> int | None:
@@ -280,10 +308,15 @@ class Analysis(Node):
         return q
 
     @property
+    def parent_name(self) -> str:
+        """Name of the analysis's field: the one it was renamed to (in the file or in the app), else the key of
+        the field group (the same as its Name in every file seen that was not renamed, docs/FORMAT.md 2)."""
+        return self.field_name or self.h5path.rsplit("/", 2)[-2]
+
+    @property
     def label(self) -> str:
         """Display label: '<field> / <analysis>' from group Name attributes (SPC strings are truncated)."""
-        parent = self.h5path.rsplit("/", 2)[-2]
-        return f"{parent} / {self.name}"
+        return f"{self.parent_name} / {self.name}"
 
 
 @dataclass(eq=False)

@@ -21,9 +21,10 @@ from PySide6.QtGui import QActionGroup, QColor
 from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QHBoxLayout, QHeaderView, QLabel, QMenu, QSizePolicy, QSplitter,
                                QTableWidget, QTableWidgetItem, QTabWidget, QToolButton, QVBoxLayout, QWidget)
 
-from ..profiles import ProfileLine, ProfilePanel
+from ..profiles import ProfileLine, ProfilePanel, ResultRow, ResultWindow
 
 from ...core import depth as xdepth
+from ...core import homogeneity as xhomog
 from ...core import lines as xlines
 from ...core import maptools
 from ...core.mapline import map_region_spectrum
@@ -80,6 +81,82 @@ def _z_of(sym: str) -> int | None:
         return None
 
 
+# ---------------------------------------------------------------------------------------------- homogeneity window
+HOMOGENEITY_TIP = ("Is the map uniform, or phase-separated / zoned? For each marked element, tests whether its share "
+                   "of the counts is the same in every block of pixels, at three block sizes, within counting "
+                   "statistics. The result opens in its own window")
+HOMOGENEITY_HEADERS = [
+    ("Line", "The element's line: the counts in its window (line ± 1 FWHM, as on the map tiles) are what is tested"),
+    ("Blocks", "Blocks of pixels the map is cut into (columns × rows); every pixel is in one block"),
+    ("Block (µm)", "Edge of a block: the scale this row is about"),
+    ("χ²", "Chi-square of the table blocks × [counts in the window, counts in all the other channels]"),
+    ("dof", "Degrees of freedom: blocks − 1"),
+    ("p", "Chance of a chi-square this large when the blocks differ by counting statistics only"),
+    ("Scatter ÷ counting", "sqrt(χ² / dof): the scatter between blocks over the scatter counting statistics alone "
+                           "would give. 1 = uniform"),
+    ("Spread (%)", "How much the window's share of the counts changes from block to block beyond counting "
+                   "statistics (relative, 1 standard deviation). Given when the line varies. '< x': it varies by "
+                   "less than this map can put a number on (below 'Sees from')"),
+    ("Sees from (%)", f"The spread this map would have shown as 'varies' {10 * xhomog.POWER:.0f} times out of 10: "
+                      f"'uniform' means uniform down to this number, not below"),
+    ("Result", f"uniform when p ≥ {xhomog.P_UNIFORM:g}, varies otherwise; too few counts when a block expects fewer "
+               f"than {xhomog.MIN_EXPECTED:g} counts in the window (the chi-square law does not hold)"),
+]
+
+
+def homogeneity_headers(length_unit: str = "µm") -> list[tuple[str, str]]:
+    """HOMOGENEITY_HEADERS with the block edge in the unit of the result (px for a map with no pixel size)."""
+    if length_unit == "µm":
+        return HOMOGENEITY_HEADERS
+    return [(f"Block ({length_unit})", tip + ", in pixels: the file holds no pixel size") if head == "Block (µm)"
+            else (head, tip) for head, tip in HOMOGENEITY_HEADERS]
+
+
+def homogeneity_rows(res: xhomog.Homogeneity, color_of=None) -> list[ResultRow]:
+    """One row per element line and block size of a homogeneity result, as the window shows them."""
+    rows = []
+    for e in res.elements:
+        tip = (f"{e.line}: channels {e.channels[0]}–{e.channels[1]} ({e.window_kev[0]:.3f}–{e.window_kev[1]:.3f} keV)"
+               + (f"; {e.note}" if e.note else ""))
+        color = color_of(e.z) if color_of is not None else ""
+        for s in e.scales:
+            same = abs(s.edge_x_um - s.edge_y_um) <= 0.02 * max(s.edge_x_um, s.edge_y_um)
+            head = [e.line, f"{s.n_bx} × {s.n_by}",
+                    f"{s.edge_x_um:.3g}" if same else f"{s.edge_x_um:.3g} × {s.edge_y_um:.3g}"]
+            counts = f"; {s.window_counts:,} counts in the window, {s.total_counts:,} in the pixel spectra"
+            if s.status != xhomog.TESTED:  # no number: nothing is raised, the reason is said
+                rows.append(ResultRow(head + ["—"] * 6 + [s.words()], "muted", tip=tip + counts))
+                continue
+            varies = not s.uniform
+            rows.append(ResultRow(
+                head + [f"{s.chi2:.4g}", str(s.dof), f"{s.p_value:.2g}" if s.p_value >= 1e-99 else "< 1e-99",
+                        f"{s.index:.2f}", s.spread_words(),
+                        f"{100 * s.detectable_rel:.2g}", ("! " if varies else "") + s.words()],
+                "check" if varies else "", color, tip + counts))
+    return rows
+
+
+def homogeneity_notes(res: xhomog.Homogeneity) -> str:
+    """What the test does and what it cannot see, in the words of the window."""
+    text = ("For each marked element, the counts in its line window are compared with all the other counts of the "
+            "same block of pixels, block by block (chi-square test of homogeneity). The window's share of the "
+            "block's own counts is what is tested, so topography and shadowing, which change every channel together, "
+            "are not a variation. "
+            "The test cannot see a variation smaller than a block (it averages out inside the block), nor a change "
+            "of the whole spectrum together, a gradient of the continuum with it (removed on purpose). "
+            "A line window also holds the continuum under the peak and any overlapping line: 'varies' says that the "
+            "share of the spectrum in this window changes, not which of them changes. Shares sum to one: an element "
+            "that varies moves the others. On a rough surface the absorption of soft X-rays changes with the local "
+            "tilt, and light-element lines can vary for that reason.")
+    if res.n_tests:
+        text += (f" {res.n_tests} tests in this table: on a uniform sample about "
+                 f"{res.n_tests * xhomog.P_UNIFORM:.1g} of them would say 'varies' by chance.")
+    shared = [f"{e.line} ({e.note})" for e in res.elements if e.note]
+    if shared:
+        text += " Windows that share channels cannot be told apart here: " + "; ".join(shared) + "."
+    return text
+
+
 class MapView(DocumentView):
     kind = "map"
 
@@ -88,6 +165,8 @@ class MapView(DocumentView):
         self.an = analysis
         self.m = analysis.map_data
         m = self.m
+        # False when the file holds neither a pixel size nor a field width: px and py are then 1, lengths are pixels
+        self.px_known = bool((np.isfinite(m.pixel_um_x) and m.pixel_um_x > 0) or np.isfinite(m.field_width_um))
         self.px = m.pixel_um_x if np.isfinite(m.pixel_um_x) and m.pixel_um_x > 0 else (
             m.field_width_um / m.n_points if np.isfinite(m.field_width_um) else 1.0)
         self.py = m.pixel_um_y if np.isfinite(m.pixel_um_y) and m.pixel_um_y > 0 else (
@@ -138,6 +217,7 @@ class MapView(DocumentView):
         self._sel_shape: tuple | None = None  # (kind, geometry, pixels) of the temporary selection
         self.profile_width = 1
         self._hidden_stored: list[str] = []
+        self._result_windows: list[ResultWindow] = []  # homogeneity results shown (snapshots; closed = deleted)
         # opening the view marks the elements of its stored maps (added to the marked set, nothing unmarked);
         # unmarking one afterwards hides its map here and in every other view
         new = [z for z in self.stored_zs() if z not in self.ws.elements.zs]
@@ -266,7 +346,8 @@ class MapView(DocumentView):
         self.toolbar.addSeparator()
         self.display_menu = QMenu(self)
         self.display_menu.setToolTipsVisible(True)
-        self.tb_menu_button("Display ▾", "Colour table, contrast, background subtraction, overlay", self.display_menu)
+        self.tb_menu_button("Display ▾", "Colour table, contrast, background subtraction, overlay, calculated layers, "
+                            "homogeneity test", self.display_menu)
         self.display_menu.aboutToShow.connect(self._fill_display_menu)
         self.toolbar.addSeparator()
         self.tool_group = self.tb_choice(TOOLS, "pick", self._set_tool)
@@ -351,6 +432,8 @@ class MapView(DocumentView):
             a.setChecked(self.depth_by == key)
             a.setToolTip(tip)
             g4.addAction(a)
+        menu.addSeparator()
+        menu.addAction("Homogeneity…", self.run_homogeneity).setToolTip(HOMOGENEITY_TIP)
 
     def _setter(self, name, value):
         def slot(*_):
@@ -588,6 +671,56 @@ class MapView(DocumentView):
         self.layers = [self._bse_layer() if ly.kind == "bse" else ly for ly in self.layers]
         self.redraw(keep_view=True)
         self._note()
+
+    # ================================================================== homogeneity
+    def run_homogeneity(self):
+        """Homogeneity test of the map (`core.homogeneity`) for the elements marked at this moment: one pass over
+        the cube on a worker (job homogeneity:<view>), then a window that stays open next to the app."""
+        an = self.an
+        if an.spectrum is None:
+            self.message.emit("Homogeneity: this map stores no sum spectrum (no beam energy for the line windows)")
+            return
+        stored = {z: e.family for e in self.m.element_maps if (z := _z_of(e.element))}
+        wanted = [(z, stored.get(z) or None) for z in self.ws.elements.zs]  # the line of the stored map, if any
+        if not wanted:
+            self.message.emit("Homogeneity: mark elements first (Elements panel, or EDAX set)")
+            return
+        avoid, pixel_um, unit = self._avoid(), (self.px, self.py), "µm" if self.px_known else "px"
+
+        def work(progress, cancelled):
+            return xhomog.map_homogeneity(an, wanted, avoid, pixel_um, progress, cancelled, unit)
+
+        self.ws.jobs.submit(f"homogeneity:{self.key()}", f"Homogeneity of {an.label}", work, self.show_homogeneity,
+                            self._job_error)
+
+    def show_homogeneity(self, res: xhomog.Homogeneity) -> ResultWindow:
+        """The window of a homogeneity result: a snapshot (it does not follow later marks)."""
+        els = self.ws.elements
+
+        def content():
+            size = (f"px of {res.pixel_um[0]:.3g} × {res.pixel_um[1]:.3g} µm" if res.length_unit == "µm" else
+                    "px (no pixel size in the file: block sizes are in pixels)")
+            intro = (f"{res.label}: {res.n_points} × {res.n_lines} {size}, {res.total_counts:,} counts in the pixel "
+                     f"spectra. {res.summary()}")
+            return intro, homogeneity_rows(res, lambda z: els.color(z) if z in els else ""), homogeneity_notes(res)
+
+        win = ResultWindow(self.ws, f"Homogeneity: {res.label} ({self.project.path.name})",
+                           homogeneity_headers(res.length_unit), content)
+        win.resize(1000, 600)
+        win.fit_width()
+        self._result_windows = self._open_result_windows() + [win]
+        self.ws._keep_tool_window(win)
+        win.show()
+        n = sum(1 for e in res.elements if any(s.uniform is False for s in e.scales))
+        self.message.emit(f"Homogeneity of {res.label}: {n} of {len(res.elements)} line(s) vary at one scale or more"
+                          if res.elements else f"Homogeneity of {res.label}: no marked element has a line in the "
+                                               f"pixel spectra")
+        return win
+
+    def _open_result_windows(self) -> list[ResultWindow]:
+        """The result windows of this view that are still open (a closed one is deleted by Qt)."""
+        import shiboken6
+        return [w for w in self._result_windows if shiboken6.isValid(w) and w.isVisible()]
 
     def set_mode(self, mode: str):
         self.mode = mode
@@ -870,6 +1003,8 @@ class MapView(DocumentView):
         self.spec.restyle()
         self.redraw(keep_view=True)
         self._show_spectrum(keep_view=True)
+        for w in self._open_result_windows():  # their text colours follow the theme
+            w.refresh()
 
     # ================================================================== mouse on the maps
     def pixel_at(self, x_um: float, y_um: float) -> tuple[int, int] | None:
@@ -1520,6 +1655,7 @@ class MapView(DocumentView):
         menu.addSeparator()
         menu.addAction("Whole-map spectrum", self.whole_map).setEnabled(self.sel_spec is not self.an.spectrum)
         menu.addAction("Spectrum → Compare", self.send_to_compare)
+        menu.addAction("Homogeneity…", self.run_homogeneity).setToolTip(HOMOGENEITY_TIP)
         menu.addAction("View all", self.canvas.view_all)
         menu.addSeparator()
         menu.addAction("Export figure…", self._export)
@@ -1637,13 +1773,34 @@ class MapView(DocumentView):
         sp = self.an.spectrum
         return (lambda e: fwhm_ev(sp, e)) if sp is not None else None
 
+    def auto_id_source(self):
+        """The whole map, then the selection and the kept regions, then blocks of pixels (`autoid.map_spectra`)."""
+        an = self.an
+        if an.spectrum is None:
+            return None
+        held = [sp for sp in self.spectra_held() if sp is not an.spectrum]
+
+        def spectra(progress, cancelled):
+            from ...core import autoid
+            return [an.spectrum, *held, *autoid.map_spectra(an, progress, cancelled)]
+
+        return spectra
+
     def details_nodes(self):
         return [self.an]
+
+    def spectra_held(self):
+        return [sp for sp in (self.sel_spec, *(k.spec for k in self.kept)) if sp is not None]
+
+    def names_changed(self, old_labels):
+        if old_labels:  # the notes of the Composition tab name the spectrum they are about
+            self._update_composition()
 
     def shutdown(self):
         self.ws.jobs.cancel(f"layers:{self.key()}")
         self.ws.jobs.cancel(f"depth:{self.key()}")
         self.ws.jobs.cancel(f"bse:{self.key()}")
+        self.ws.jobs.cancel(f"homogeneity:{self.key()}")
         self.ws.jobs.cancel(f"sel:{self.key()}")
         self.ws.jobs.cancel(f"fit:areas:{id(self)}")
         for r in self.kept:

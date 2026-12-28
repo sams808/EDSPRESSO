@@ -35,8 +35,8 @@ def export_spectra(project: Project, out: Path, overlay: bool = True) -> list[Pa
     ans = analyses(project)
     for a in ans:
         sp = a.spectrum
-        d = Path(out) / safe_name(a.h5path.rsplit("/", 2)[-2])
-        base = d / f"{safe_name(a.h5path.rsplit('/', 2)[-2])}__{safe_name(a.name)}"
+        d = Path(out) / safe_name(a.parent_name)
+        base = d / f"{safe_name(a.parent_name)}__{safe_name(a.name)}"
         written.append(write_spectrum_csv(sp, base.with_name(base.name + ".csv")))
         written.append(write_msa(sp, base.with_name(base.name + ".msa")))
         fig = new_figure(160, 90)

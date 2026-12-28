@@ -26,5 +26,6 @@ Or by hand:
    again and compare it with SHA256SUMS.txt (shasum -a 256 <file>).
 
 Double-click an .edaxh5 file in Finder, or drop it on EDSPRESSO in the Dock, to open it. Raw .edaxh5 files are
-opened read-only, never changed. Settings live in ~/Library/Application Support/edspresso (Tools > Open settings
-folder). LICENSE and THIRD_PARTY_LICENSES.txt next to this note hold the licences.
+opened read-only and their data are never changed (only Rename writes a name into a file, and keeps the original
+one). Settings live in ~/Library/Application Support/edspresso (Tools > Open settings folder). LICENSE and
+THIRD_PARTY_LICENSES.txt next to this note hold the licences.

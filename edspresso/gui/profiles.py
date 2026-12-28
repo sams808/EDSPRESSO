@@ -1,5 +1,7 @@
 """Profile panel shared by the line-scan view and the map view's line tool: element profiles along a line, stacked
-(one row each, names on the left in their colour) or overlaid (one axis, the legend outside the plot, right).
+(one row each, names on the left in their colour) or overlaid (one axis, the legend outside the plot, right); a fit
+can be drawn over its profile (`ProfileOverlay`). Also the read-only window the tools of these views put their
+numbers in (`ResultWindow`).
 
 Profiles never differ by colour alone: each has its own symbol too. "Each ÷ its maximum" scales every profile to its
 own highest value so profiles of very different intensity can be compared on one axis (display only; the readout
@@ -9,18 +11,22 @@ and the data exports keep the counts).
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Callable
 
 import numpy as np
 import pyqtgraph as pg
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QColor
-from PySide6.QtWidgets import QFrame, QScrollArea, QVBoxLayout, QWidget
+from PySide6.QtWidgets import (QAbstractItemView, QApplication, QDialog, QDialogButtonBox, QFrame, QHeaderView,
+                               QScrollArea, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
 
 from . import theme
 from .plotkit import finite_span, pen, style_plot
+from .widgets import enable_copy_menu, table_tsv, wrapping_label
 
 ROW_PX = 70  # height of one stacked profile; with many profiles the stack scrolls
 LABEL_PX = 64  # width of the profile names column
+PICK_PX = 14  # a right-click this near a curve of the overlaid layout is a click on that profile
 SYMBOLS = ("o", "s", "t", "d", "+", "x", "star", "p", "h", "t1", "t2", "t3")  # pyqtgraph symbol codes
 MPL_SYMBOLS = ("o", "s", "^", "D", "P", "X", "*", "p", "h", "v", "<", ">")  # the same order in matplotlib
 
@@ -31,6 +37,15 @@ class ProfileLine:
     y: np.ndarray  # one value per point (display units)
     sigma: np.ndarray | None  # 1 sigma band, or None
     color: str
+    note: str = ""
+
+
+@dataclass
+class ProfileOverlay:
+    """A curve drawn over one profile (a fit): dashed, in the text colour, in the units of the profile's `y`."""
+    label: str  # the ProfileLine it belongs to
+    x: np.ndarray
+    y: np.ndarray
     note: str = ""
 
 
@@ -49,12 +64,17 @@ class _ProfileBox(pg.ViewBox):
         super().wheelEvent(ev, axis)
 
 
+def max_factor(p: ProfileLine) -> float:
+    """1 / the profile's maximum; 1 for a profile with no positive value."""
+    top = np.nanmax(p.y) if np.isfinite(p.y).any() else np.nan
+    return 1.0 / top if np.isfinite(top) and top > 0 else 1.0
+
+
 def normalized(lines: list[ProfileLine]) -> list[ProfileLine]:
     """Each profile divided by its own maximum (sigma too); a profile with no positive value is left as is."""
     out = []
     for p in lines:
-        top = np.nanmax(p.y) if np.isfinite(p.y).any() else np.nan
-        k = 1.0 / top if np.isfinite(top) and top > 0 else 1.0
+        k = max_factor(p)
         out.append(ProfileLine(p.label, p.y * k, None if p.sigma is None else p.sigma * k, p.color,
                                p.note + ("; divided by its maximum (display)" if k != 1.0 else "")))
     return out
@@ -91,6 +111,8 @@ class ProfilePanel(QWidget):
         self.plots: list[pg.PlotItem] = []
         self._vlines: list[pg.InfiniteLine] = []
         self.legend: pg.LegendItem | None = None
+        self.overlays: list[ProfileOverlay] = []
+        self._overlay_items: list[tuple[pg.PlotItem, pg.PlotDataItem]] = []
         self.redraw()
 
     # ------------------------------------------------------------------ data
@@ -117,6 +139,20 @@ class ProfilePanel(QWidget):
         self.per_max = bool(on)
         self.redraw()
 
+    def set_overlays(self, overlays: list[ProfileOverlay]):
+        """Curves drawn over their profiles (fits). The plots are not rebuilt: the zoom stays where it is."""
+        self.overlays = list(overlays)
+        self._draw_overlays()
+
+    def x_range(self) -> tuple[float, float]:
+        """The distance range in view (the whole profile when nothing is drawn)."""
+        if self.plots:
+            lo, hi = self.plots[0].vb.viewRange()[0]
+            return float(lo), float(hi)
+        if self.d.size:
+            return float(np.nanmin(self.d)), float(np.nanmax(self.d))
+        return float("nan"), float("nan")
+
     @property
     def scrolling(self) -> bool:
         return self.gw.minimumHeight() > self.scroll.viewport().height()
@@ -128,6 +164,7 @@ class ProfilePanel(QWidget):
         t = theme.tokens()
         gw.setBackground(t.card)
         self.plots, self._vlines, self.legend = [], [], None
+        self._overlay_items = []  # cleared with the rest
         lines = self.shown()
         if not lines or self.d.size == 0:
             gw.setMinimumHeight(0)
@@ -194,7 +231,26 @@ class ProfilePanel(QWidget):
         self.plots[-1].setLabel("bottom", self.x_label)
         if not self.stacked:
             self.plots[0].setLabel("left", self.shown_y_label())
+        self._draw_overlays()
         self._place_point()
+
+    def _draw_overlays(self):
+        for pi, item in self._overlay_items:
+            pi.removeItem(item)
+        self._overlay_items = []
+        if not self.plots:
+            return
+        labels = [p.label for p in self.lines]
+        for o in self.overlays:
+            if o.label not in labels:
+                continue
+            i = labels.index(o.label)
+            k = max_factor(self.lines[i]) if self.per_max else 1.0  # scaled as its profile is
+            pi = self.plots[i if self.stacked else 0]
+            item = pi.plot(*finite_span(o.x, np.asarray(o.y, dtype=np.float64) * k),
+                           pen=pen(theme.tokens().ink, 1.8, "dash"), connect="finite")
+            item.setZValue(10)  # over the profile and its symbols
+            self._overlay_items.append((pi, item))
 
     def set_point(self, i: int | None):
         self.point = i
@@ -224,6 +280,30 @@ class ProfilePanel(QWidget):
                 return int(np.argmin(np.abs(self.d - x)))
         return None
 
+    def line_at_global(self, gpos) -> int | None:
+        """Index of the profile at a screen position (the place of a right-click): its row in the stacked layout; on
+        one shared axis, the curve nearest to it within PICK_PX pixels. None when there is none."""
+        if not self.plots:
+            return None
+        pos = self.gw.mapToScene(self.gw.mapFromGlobal(gpos))
+        if self.stacked:
+            for i, pi in enumerate(self.plots):
+                r = pi.sceneBoundingRect()
+                if r.top() <= pos.y() <= r.bottom():
+                    return i
+            return None
+        i = self.point_at_scene(pos)
+        if i is None:
+            return None
+        vb = self.plots[0].vb
+        best, best_px = None, float(PICK_PX)
+        for j, p in enumerate(self.shown()):
+            if np.isfinite(p.y[i]):
+                px = abs(vb.mapViewToScene(pg.Point(float(self.d[i]), float(p.y[i]))).y() - pos.y())
+                if px <= best_px:
+                    best, best_px = j, px
+        return best
+
     def _moved(self, pos):
         i = self.point_at_scene(pos)
         self.hovered.emit(-1 if i is None else i)
@@ -234,3 +314,119 @@ class ProfilePanel(QWidget):
         i = self.point_at_scene(ev.scenePos())
         if i is not None:
             self.clicked.emit(i)
+
+
+# ------------------------------------------------------------------------------------------------ result windows
+class ResidualPlot(pg.PlotWidget):
+    """Residuals of a fit in units of the sigma of each point, against distance: what the fit leaves, to judge it."""
+
+    def __init__(self, x_um: np.ndarray, residual_sigma: np.ndarray, parent=None):
+        super().__init__(parent)
+        self._x, self._r = np.asarray(x_um, dtype=np.float64), np.asarray(residual_sigma, dtype=np.float64)
+        self.setFixedHeight(150)
+        self.setMenuEnabled(False)
+        self.setMouseEnabled(x=False, y=False)
+        self.hideButtons()
+        self.setToolTip("Residual of each fitted point (measured − fitted) over its sigma. A good fit scatters "
+                        "around 0, mostly within ± 2, with no trend")
+        self.restyle()
+
+    def restyle(self):
+        t = theme.tokens()
+        pi = self.getPlotItem()
+        pi.clear()
+        style_plot(pi, self)
+        pi.addItem(pg.InfiniteLine(pos=0.0, angle=0, movable=False, pen=pen(t.muted, 1.0)), ignoreBounds=True)
+        for level in (-2.0, 2.0):
+            pi.addItem(pg.InfiniteLine(pos=level, angle=0, movable=False, pen=pen(t.muted, 1.0, "dot")),
+                       ignoreBounds=True)
+        pi.plot(*finite_span(self._x, self._r), pen=None, symbol="o", symbolSize=5, symbolBrush=QColor(t.ink),
+                symbolPen=pen(t.ink, 1.0))
+        pi.setLabel("left", "Residual (σ)")
+        pi.setLabel("bottom", "Distance along the line (µm)")
+        top = max(3.0, float(np.max(np.abs(self._r))) * 1.1) if self._r.size else 3.0
+        pi.setYRange(-top, top, padding=0)
+
+
+@dataclass
+class ResultRow:
+    cells: list[str]
+    tone: str = ""  # "": plain; "check": the last cell in the amber of a check; "muted": a row without a number
+    color: str = ""  # colour of the first cell (the element's colour)
+    tip: str = ""
+
+
+class ResultWindow(QDialog):
+    """The result of a tool (homogeneity of a map, step fit, statistics of a stretch of a profile): one sentence, a
+    table that copies as tab-separated text (right-click, or Copy), and the explanation under it. Read-only and
+    never modal: the app stays usable next to it. `content()` -> (sentence, rows, explanation) is asked again by
+    `refresh` (the colours follow the theme). `extra`: a widget shown between the sentence and the table."""
+
+    def __init__(self, parent, title: str, headers: list[tuple[str, str]],
+                 content: Callable[[], tuple[str, list[ResultRow], str]], extra: QWidget | None = None):
+        super().__init__(parent)
+        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        self.setModal(False)
+        self.setWindowTitle(title)
+        self._content = content
+        self._extra = extra
+        lay = QVBoxLayout(self)
+        self.intro = wrapping_label()
+        self.intro.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        lay.addWidget(self.intro)
+        if extra is not None:
+            lay.addWidget(extra)
+        self.table = QTableWidget(0, len(headers))
+        for c, (text, tip) in enumerate(headers):
+            it = QTableWidgetItem(text)
+            it.setToolTip(tip)
+            self.table.setHorizontalHeaderItem(c, it)
+        self.table.verticalHeader().setVisible(False)
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        self.table.horizontalHeader().setStretchLastSection(True)
+        self.table.setToolTip("Right-click to copy the selection or the whole table (tab-separated, pastes into a "
+                              "spreadsheet)")
+        enable_copy_menu(self.table)
+        lay.addWidget(self.table, 1)
+        self.notes = wrapping_label(name="hint")
+        self.notes.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        lay.addWidget(self.notes)
+        bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        copy = bb.addButton("Copy", QDialogButtonBox.ButtonRole.ActionRole)
+        copy.setToolTip("Copy the sentence, the table (tab-separated) and the explanation")
+        copy.clicked.connect(lambda: QApplication.clipboard().setText(self.text()))
+        bb.rejected.connect(self.reject)
+        lay.addWidget(bb)
+        self.refresh()
+
+    def refresh(self):
+        intro, rows, notes = self._content()
+        if self._extra is not None and hasattr(self._extra, "restyle"):
+            self._extra.restyle()
+        self.intro.setText(intro)
+        self.notes.setText(notes)
+        self.notes.setVisible(bool(notes))
+        t = self.table
+        t.setRowCount(len(rows))
+        muted = QColor(theme.tokens().muted)
+        for r, row in enumerate(rows):
+            for c, text in enumerate(row.cells):
+                it = QTableWidgetItem(text)
+                it.setToolTip(row.tip or text)
+                if row.tone == "muted":
+                    it.setForeground(muted)
+                elif row.tone == "check" and c == len(row.cells) - 1:
+                    it.setForeground(QColor(theme.tone_color("warning")))
+                elif c == 0 and row.color:
+                    it.setForeground(QColor(row.color))
+                t.setItem(r, c, it)
+
+    def fit_width(self, lowest: int = 520, highest: int = 1180):
+        """Wide enough for every column (no elided number), within what a laptop screen shows."""
+        self.table.resizeColumnsToContents()
+        self.resize(max(lowest, min(highest, self.table.horizontalHeader().length() + 48)), self.height())
+
+    def text(self) -> str:
+        parts = [self.intro.text(), table_tsv(self.table, selected_only=False), self.notes.text()]
+        return "\n\n".join(p for p in parts if p)

@@ -7,6 +7,10 @@ App name EDSPRESSO (chosen 2026-12-06). It lives in exactly two places: the pack
 
 - Raw `.edaxh5` files are opened read-only (`h5py.File(path, "r")`), never modified. Outputs go to a
   sibling `processed/` / `figures/` folder unless the user picks another location.
+  Single exception (owner's decision, 2026-12-27): Project panel > Rename writes the `Name` attribute of the renamed
+  specimen, field or analysis group and keeps the first name in `EDSPRESSO_OriginalName` on the same group. Nothing
+  else is ever written (no dataset, no other attribute, no group key); only `edspresso/io/rename.py` opens a file
+  `"r+"`; tests write only to copies in `tmp_path`: a real file is never opened writable by a test or a tool.
 - Every loader logs the resolved input path and the shape of what it read.
 - Never silently drop NaNs, clip, resample, rebin, smooth or reorder data. Every processing step is
   explicit, recorded in the output metadata, and shown in the GUI.
@@ -71,7 +75,8 @@ Venv in `.venv` (Python 3.11, editable install `pip install -e ".[test]"`):
 
 ## Layout
 
-- `edspresso/io/`: pure reader (dataclass tree, lazy, raw-HDF5 escape hatch, unit conversions)
+- `edspresso/io/`: pure reader (dataclass tree, lazy, raw-HDF5 escape hatch, unit conversions); the one writer is
+  `io/rename.py` (Names, below)
 - `edspresso/core/`: GUI-independent processing
 - `edspresso/plot/`: matplotlib figure functions `f(data, style)`; GUI preview and export share them
 - `edspresso/export/`: CSV, EMSA/MSA, TIFF, PNG/PDF/SVG, XLSX, JSON sidecars
@@ -139,6 +144,139 @@ Venv in `.venv` (Python 3.11, editable install `pip install -e ".[test]"`):
   (`DETECT_SIGMA`, `ANCHOR_MIN_SIGMA`, `SECONDARY_MIN_SIGMA`, `MIN_CAL_SIGNIFICANCE`, `MIN_REF_SIGNIFICANCE`)
   depends on it. Known limit: the scatter of the refined positions is not in the sigma (overlaps within a line
   width). Monte Carlo test in `tests/test_composition.py`.
+  Three rules added 2026-12 (tests: `tests/test_fit_families.py`): (1) a light-element K line (below `LOW_LINE_KEV`)
+  is fitted only when a peak stands at it (`_support` >= `LIGHT_SEEN_SIGMA`, scanned over the anchor's search range
+  `_ANCHOR_BOUNDS_KEV` = -50..+30 eV); otherwise net 0 with the sigma it would have had, `FitResult.no_peak`, no band,
+  note "no peak at the line" (without this the wings of the C K reference fitted the curved O K shelf). (2) The gain
+  is refined only when the stage-1 lines span `_GAIN_MIN_SPAN_KEV`: one line group cannot tell offset from gain.
+  (3) Companion families (`fit(..., companions=True)`, used by `decompose` except in joint mode): the other excited
+  families of the detected elements whose alpha line is tabulated, fitted >= 0 to what the main fit leaves and kept
+  when seen (`COMPANION_MIN_SIGMA`); `FamilyNet.companion`, listed after the asked families, which keep their numbers
+  to the last digit; `net_of(z)` stays the main family; `compose` does not use them. Known limit: a band below O K
+  is drawn on the SNIP continuum, under the low-energy shelf of O K (the line shape has no tail).
+- Auto ID (`core/autoid.py`; Elements panel button next to EDAX set, Tools > Auto ID, Ctrl+I): peak stripping with
+  trial fits on the filtered spectrum (method and every rule in the module text; thresholds are choices of the
+  search, named constants with their reason). `identify(spec, given)` -> `AutoId` (found with line / net / sigma /
+  where, `possible` + `possible_z`, doubts, peaks left, `report(marked)`, `record()`); `identify_many` searches the
+  sum first, then the parts with everything found taken as known; `map_spectra` (blocks of pixels, `MAP_PARTS`,
+  `PART_MIN_COUNTS`) and `line_spectra` (stretches). GUI: `DocumentView.auto_id_source()` (None, or a callable run
+  on the worker that returns the spectra), `MainWindow.auto_id` (job `autoid:<view key>`, result kept per view in
+  `_auto_results`, found elements added to the marked set, nothing unmarked, the marked set is NOT given to the
+  search: a wrong mark would hide a peak; `DocumentView.auto_id_independent`, true for a list of spectra, makes
+  `identify_many` search each from nothing; the result is kept with `auto_id_signature()` and dropped by
+  `_auto_result_of` when the view shows something else, or when a new search fails), `ElementsPanel.set_auto_result` (note under the buttons with Report and
+  unmark links, recomputed against the marks at every change). Validated on the developer's standards (every
+  element >= 1 wt% found except two sharing a peak with a major line) and against EDAX's lists; the numbers are in
+  the ignored local files, never in the repository. Candidates are one line per element, alpha preferred, THEN the window
+  (`_candidates`): offering an element by a beta line alone marked V on a titanium oxide standard (V Lβ1 on O Kα,
+  "confirmed" by Ti Kβ at V Kα); `_beta_only` only names such an element as possible, when its alpha line can be
+  hidden under a found line. An element whose main line is off the acquired axis is held as possible
+  (`_main_off_axis`). Do not loosen the shared-line, explain or L-partner rules
+  without rerunning that survey: each one removed a real false positive (N on Ti Ll, Ti and Nd on weak Ba L lines,
+  F on the flank of O K). Tests: `tests/test_autoid.py` (synthetic spectra of known areas; parts against the cube).
+- Names (Project panel > Rename, F2; tests `tests/test_rename.py`, all on copies): `gui/names.rename` ->
+  `io/rename.write_name` (close the read handle, open `"r+"`, write `Name` with the type it has, close, open
+  read-only again, give the new handle to every object of `_holders`: any new object that keeps `_file` must be
+  listed there). `_snapshot` before and after (every object, every attribute) -> `Unexpected` when anything else
+  changed; `Lost` when the file cannot be opened again (`MainWindow._close_unreadable`); `NotWritten` (read-only
+  file, open elsewhere) -> the name is kept in the app only, `gui.ini` key `names/<sha1 of "file path::HDF5 path">`,
+  put back by `names.apply`. `Node.name` = shown, `stored_name` = in the file, `original_name`;
+  `Analysis.field_name`. `Jobs.quiet` before a rename (no worker may read while the handle is replaced);
+  `DocumentView.spectra_held()` and `names_changed(old_labels)` carry the new labels. The write is in place, with
+  no copy of the file. How APEX reads a renamed file is NOT verified (docs/FORMAT.md 2.1).
+- Tools around the views (2026-12; tests `tests/test_tools.py`): `core/beam.py` (overvoltage table of the marked
+  elements, Tools > Beam energy check), `core/stats.py` (`time_factor`, `largest_difference`, `add_spectra`: the
+  "derived" note of a sum starts with `ADDED_NOTE`, its source keeps `file::` in front when every part is of one
+  file so `composition_panel.project_of` still finds the project; refused when axis or kV differ),
+  `core/overview.py` (Tools > Project overview: `rows`, `beam_energies`, `net_rates` = the Net intensities fit for
+  every analysis, job `overview:<id>` cancelled when the window closes). `SpectraView.add_sum`, the "Largest
+  difference" last row of the Net intensities table (`_fill_differences`; row count = spectra + 1 when >= 2) and
+  the counting-time hint (`PRECISION_TARGET`). Marks: `ElementSet.undo/redo` (`HISTORY` states; `set(...,
+  history=False)` is not a step), saved sets and the set marked last with a file in gui.ini
+  (`elements_panel.saved_sets/save_set/remove_set/file_marks/store_file_marks`; never restored automatically),
+  `ElementsPanel.lines_requested` -> `MainWindow._show_lines`. Independence is checked, not assumed:
+  `stats.acquisition(source)` reads a spectrum's analysis and whole / part from its source text
+  (`.../SPC`, `.../SPD...`, `.../LSD...`); `add_spectra` refuses two spectra of one acquisition, a live time that is
+  not positive and differing `resolution_ev` (take-off angles differ between fields in real files: kept, said in
+  the note); `_fill_differences` leaves out unticked spectra, `fit.no_peak` lines (shown as "no peak (± σ)", not as
+  0), sums and whole-against-part pairs (`stats.shares_counts`). Known limit, measured on Poisson copies of one
+  synthetic spectrum: a light-element K line near its detection threshold is fitted in some copies and not in
+  others, and its fitted nets average about 1 sigma high (a threshold and a free position select upward). `MainWindow._table_window` = the non-modal read-only
+  table window (object name `tool_table`). `Navigator.step` (Alt+Down/Up), `MainWindow.open_folder` (not
+  recursive, question above `MANY_FILES`). `widgets.table_markdown` = third entry of every table's copy menu.
+- Composition tab tools (2026-12; tests `tests/test_composition_tools.py`: closed forms, `statistics`, synthetic
+  spectra): (1) Mean / SD (n) columns over the spectra shown (`quant.spread` -> `Spread`;
+  `CompositionPanel.summary()`; `_number` keeps value, 1 sigma and its counting part; tooltip = SEM, SD over the
+  median counting noise and over the median ±; n.d. and — left out and counted; not in the depth basis). Spectra
+  that agree read 1 or below against the counting noise (the normalisation ties the rows), and the tooltip says so.
+  A column that repeats counts of another is shown and left out of Mean / SD / Δ and of the export's Mean, SD and
+  Delta rows (`CompositionPanel.repeats()` -> `core.stats.shared_with`, read from the source texts: a sum of
+  `add_spectra` next to a spectrum it holds, `sum_parts`; the whole of a map or line next to one of its parts);
+  one line of the notes says which. Two regions of one map both stay, also with equal source texts: `maptools`
+  writes the number of pixels of a mask, not the pixels, so two masks of one size read alike.
+  (2) Coating menu (`composition_panel.COATINGS`, `coating_setting()`, settings `composition/coating`; the former
+  `composition/leave_out_c` is only read: true -> "C", false -> "None"): `coat()`, `used_zs()` (marked minus the
+  coat), `coat_zs()` (marked coat elements kept in the fit) -> `compose(..., coating=)`: fitted,
+  `ElementResult.coating`, no wt_frac, not in matrix / normalisation / depth, info flag and record key `coating`.
+  Every excited family of a coat element is fitted (those with a tabulated alpha line), not its main one alone:
+  the family on a line of the sample is often another one (Cr L on O K with Cr K as main line; Au M on P K from
+  25 kV on, where Au L is the main line). `fitnet.fit(..., known=)` fits the secondary families of a stated element
+  whether or not its main family is detected (a thin gold coat at 25 kV shows M and no L). The row stays the main
+  family, is `detected` when any family is, and its note and `record["coating"]["families_in_the_fit"]` give each
+  family. Do not go back to the main family alone: on a synthetic phosphate glass P read 27 wt % for 30, silently.
+  C keeps the former route (out of the fit too, `in_fit=False`). OPEN (owner's call, numbers change): on synthetic
+  glasses with a C K peak the former route is the biased one (O up to +9 % for a strong C peak) and fitting C
+  then leaving it out recovers the truth; on real files the two routes differ by more than the counting sigma of
+  O (numbers in the ignored local notes). Switching is the
+  `in_fit` flag of the C entry, and the tests that call `compose(sp, panel.used_zs(), cal)` then need the coat.
+  Absorption in the coat is not corrected. (3) Basis "formula" = atoms per N oxygens (`quant.oxide_units`,
+  `atoms_per_oxygens`, `formula_atoms`; field O per formula: per panel, no default, shown in that basis only).
+  (4) Oxygen check, one plain line of the notes (`quant.oxygen_check`, `oxygen_ratio`, `oxygen_sentence`; nothing
+  when O is not measured or a valence is missing). (5) Nominal field (`composition.parse_nominal` -> `Nominal`,
+  `nominal_values`, `quant.nominal_in_basis`; columns Nominal and Δ in the four element / oxide bases, normalised
+  over the rows of the table; `CompositionPanel.nominal_columns()`; per panel, not stored, shown in those bases
+  only). The Δ tooltip compares with the ± of one spectrum first (accuracy: it holds the calibration spread), then
+  with the SD between the spectra: Δ in SD units alone reads as hundreds of σ on a homogeneous glass that is
+  within the calibration accuracy. `_rows()` returns (names, cells, numbers, row -> Z). Export
+  (`export/tables.composition_rows(results, density, o_per_formula, nominal)`): columns `coating`,
+  `atoms_per_formula`, `o_per_formula`, `n_spectra`, the oxygen sentence in the note of the O row, rows `Mean` /
+  `SD` (>= 2 spectra) and `Nominal` / `Delta (mean - nominal)`; sidecar keys `o_per_formula_entered`,
+  `nominal_entered`. Totals of the Mean and Nominal columns are sums of the values; the totals of the spectra are
+  sums of the cells as shown.
+- Numbers from maps and line scans (2026-12; tests `tests/test_homogeneity.py`, `tests/test_profile_fit.py`):
+  `core/homogeneity.py`: `map_homogeneity(an, wanted, avoid_z, pixel_um, progress, cancelled)` -> `Homogeneity`
+  (`record()`): per marked element and block size (`SCALES` = 4, 8, 16 blocks along the longer side; near-equal
+  blocks, square in µm, every pixel in one block: `block_grid`, `block_sums`), Pearson chi-square of blocks x [line
+  window, rest] (`chi2_homogeneity`, equal to `scipy.stats.chi2_contingency(correction=False)`: checked on the
+  fixture and on every test of the developer's real maps), `MIN_EXPECTED` = 5
+  (Cochran) else "too few counts", index sqrt(chi2/dof), `spread_rel` (DerSimonian-Laird moment estimate),
+  `detectable_rel` (spread flagged `POWER` = 90 % of the time); one `maptools.window_maps` pass. The window shows
+  the spread of a flagged row as "< detectable" when it is below it (`ScaleTest.spread_measured`, `spread_words()`):
+  simulated, such a row reads about 0.8 x the detectable spread whatever the truth, 0 included (selected by the
+  test). `Homogeneity.length_unit` is "px" when the map has no pixel size (`MapView.px_known`). On real maps with
+  millions of counts the strong lines of a sample that looks uniform often read "varies" with a spread near 1 %:
+  the manual says to read Spread (%), not the verdict alone. GUI: Display ▾ and
+  the tile menu > Homogeneity… (`MapView.run_homogeneity`, job `homogeneity:<view key>`, cancelled in `shutdown`;
+  `show_homogeneity`). `core/profilefit.py`: `fit_step(x_um, y, sigma)` and `fit_step_counts(x_um, counts,
+  unit_per_count)` (weights from the fitted model, iterated = Poisson maximum likelihood) -> `StepFit` (fitted / not
+  resolved / no step / too few points / not converged; `record()`), `step_threshold` (`STEP_SIGMA` shared between
+  the n - 1 places), `MIN_LEVEL_POINTS`, `stretch_stats(y, sigma)` -> `StretchStats`. "Not resolved" = a step with
+  no width fits the points as well (`_sharp_chi2` within `RESOLVED_CHI2` = 9 of the fit) or a width under the
+  point spacing; then a 95 % bound on the width and an interval for x0 (`_unresolved`: grid of spacing / 25 plus
+  the points, widened by one grid step). Do not go back to "fitted from two spacings on": simulated, 10 % of sharp
+  steps at 40 to 120 counts then got a width, 25 times the true one in the median. A ratio profile is fitted from
+  the counts of its two elements, `fit_step_ratio(x_um, num_counts, den_counts)` with `ratio_sigma` (sigma from the
+  fitted ratio and the denominator counts, second order in 1/D) and `point_ratio`; weighting by the measured ratio
+  put the levels 12 % low at 10 to 30 counts and dropped the points with no numerator count. GUI: `LineView.profiles_menu`
+  builds the profile menu (tests use it; `_profiles_menu` is `QMenu.exec`), `fit_step`, `clear_fit`,
+  `stretch_statistics`; the fit shown is `LineView.step`, drawn by `ProfilePanel.set_overlays` (`ProfileOverlay`).
+  Result windows = `profiles.ResultWindow` (non-modal snapshot; `content()` is asked again on a theme change).
+  Line-scan view only (not the map's Profile tab); the fit is not in the exported figure nor in an export JSON.
+  scipy is imported inside the functions of both modules (at the top it made the first map opening 0.9 s slower);
+  `scipy.stats` is new to the app: it is in `hiddenimports` of the spec, and the self-test check "map homogeneity,
+  step fit and statistics of a line profile" runs both modules so a build without it fails. Do not go back to
+  sqrt(counts) weights (levels 0.5 sigma low, 1.5 sigma at a dozen counts) or to a plain 3 sigma step threshold
+  (the best of n - 1 places).
 - Standards quantification: `core/matrix.py` (XPP + Reed fluorescence, port of NIST EPQ, xraylib data) +
   `core/standards.py` (library of pure-element intensities built from a spec file, `edspresso standards build|show`,
   stored as `standards.json` in the config folder, never in the repository; `calibration(lib)` feeds

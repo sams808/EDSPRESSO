@@ -66,6 +66,22 @@ def table_tsv(table: QTableWidget, selected_only: bool) -> str:
     return "\n".join(out)
 
 
+def table_markdown(table: QTableWidget, selected_only: bool = False) -> str:
+    """The table as a Markdown table (pastes into a notebook, a README, an electronic lab book). Numbers are the
+    text shown; a '|' inside a cell is escaped."""
+    cols = range(table.columnCount())
+    which = sorted({i.row() for i in table.selectedIndexes()}) if selected_only and table.selectedIndexes() \
+        else range(table.rowCount())
+    # read cell by cell: a tab or a line break inside a cell must not shift the columns or the rows
+    rows = [[table.horizontalHeaderItem(c).text() if table.horizontalHeaderItem(c) else "" for c in cols]]
+    rows += [[table.item(r, c).text() if table.item(r, c) else "" for c in cols] for r in which]
+
+    def line(cells):
+        return "| " + " | ".join(" ".join(c.replace("|", "\\|").split()) if c.strip() else "" for c in cells) + " |"
+
+    return "\n".join([line(rows[0]), "|" + "|".join(" --- " for _ in rows[0]) + "|"] + [line(r) for r in rows[1:]])
+
+
 def tree_tsv(tree: QTreeWidget, selected_only: bool) -> str:
     items = tree.selectedItems() if selected_only and tree.selectedItems() else []
     if not items:
@@ -101,6 +117,11 @@ def copy_menu(widget: QWidget, menu: QMenu | None = None) -> QMenu:
     for label, sel in (("Copy selection", True), ("Copy all (tab-separated)", False)):
         a = QAction(label, menu)
         a.triggered.connect(copier(sel))
+        menu.addAction(a)
+    if isinstance(widget, QTableWidget):
+        a = QAction("Copy all as a Markdown table", menu)
+        a.setToolTip("For a notebook, a README or an electronic lab book")
+        a.triggered.connect(lambda *_: QApplication.clipboard().setText(table_markdown(widget)))
         menu.addAction(a)
     return menu
 

@@ -1,4 +1,6 @@
-"""open_project(path) -> Project. Read-only; logs the resolved path and what it found."""
+"""open_project(path) -> Project. Read-only; logs the resolved path and what it found.
+
+The only write to a file is a rename of one of its items: io/rename.py."""
 
 from __future__ import annotations
 
@@ -8,7 +10,7 @@ from pathlib import Path
 import h5py
 
 from .h5util import read_attrs
-from .model import Analysis, Field, Project, Specimen
+from .model import Analysis, Field, Project, Specimen, name_text
 
 log = logging.getLogger("edspresso.io")
 
@@ -54,23 +56,26 @@ def open_project(path: str | Path) -> Project:
         pg = projects[0]
         specs, p_extras = _children(pg, GT_SPECIMEN)
         pa = read_attrs(pg)
-        project = Project(name=str(pa.get("Name", pg.name.strip("/"))),
+        project = Project(name=name_text(pa.get("Name", pg.name.strip("/"))),
                           h5path=pg.name, attrs=pa, _file=f, extras=p_extras,
                           path=path, root_extras=root_extras)
         for sg in specs:
             fields, s_extras = _children(sg, GT_FIELD)
-            spec = Specimen(name=str(read_attrs(sg).get("Name", sg.name.rsplit("/", 1)[-1])), h5path=sg.name,
+            spec = Specimen(name=name_text(read_attrs(sg).get("Name", sg.name.rsplit("/", 1)[-1])), h5path=sg.name,
                             attrs=read_attrs(sg), _file=f, extras=s_extras)
             for fg in fields:
                 ans, f_extras = _children(fg, GT_ANALYSIS, Field.KNOWN)
                 fa = read_attrs(fg)
-                fld = Field(name=str(fa.get("Name", fg.name.rsplit("/", 1)[-1])), h5path=fg.name, attrs=fa,
+                f_key = fg.name.rsplit("/", 1)[-1]
+                fld = Field(name=name_text(fa.get("Name", f_key)), h5path=fg.name, attrs=fa,
                             _file=f, extras=f_extras)
                 for ag in ans:
                     aa = read_attrs(ag)
                     a_extras = [ag[k].name for k in ag.keys() if k not in Analysis.KNOWN]
-                    fld.analyses.append(Analysis(name=str(aa.get("Name", ag.name.rsplit("/", 1)[-1])),
-                                                 h5path=ag.name, attrs=aa, _file=f, extras=a_extras))
+                    fld.analyses.append(Analysis(name=name_text(aa.get("Name", ag.name.rsplit("/", 1)[-1])),
+                                                 h5path=ag.name, attrs=aa, _file=f, extras=a_extras,
+                                                 # a field renamed in the file keeps its group key: labels follow Name
+                                                 field_name=None if fld.name == f_key else fld.name))
                 spec.fields.append(fld)
             project.specimens.append(spec)
     except Exception:

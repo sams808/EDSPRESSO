@@ -351,6 +351,10 @@ def test_map_composition_tab_shows_every_basis_and_exports(tmp_path, monkeypatch
         seen = {}
         for i in range(panel.basis.count()):
             panel.basis.setCurrentIndex(i)
+            if panel.basis.currentData() == "formula":  # atoms per formula: no row until the oxygens are given
+                assert panel.rows()[0] == [] and "number of oxygens" in panel.table.item(0, 0).text()
+                panel.formula_o.setText("8")
+                panel._formula_o_changed()
             names, cells = panel.rows()
             seen[panel.basis.currentData()] = names
             total = 0 if panel.basis.currentData() == "depth" else 1  # depths have no Total row

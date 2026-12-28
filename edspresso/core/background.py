@@ -453,7 +453,8 @@ def _fit_joint(spec, zs, families, comp):
         model = _Model(spec, comp)
         mtext = "given composition: " + ", ".join(f"{symbol(z)} {w:.3f}" for z, w in sorted(comp.items()))
     e, y = model.e, np.asarray(spec.counts, dtype=np.float64)
-    used = [f for f in r0.families if f.lines and np.isfinite(f.net)]
+    # a light-element K line with no peak (fitnet: FitResult.no_peak) stays out of this fit too
+    used = [f for f in r0.families if f.lines and np.isfinite(f.net) and (f.z, f.family) not in r0.no_peak]
     problems = list(r0.problems)
     if not used or "E0_kev" not in auto.params:
         problems.append("joint fit not possible (no fitted family or no automatic continuum): top-hat nets kept")

@@ -157,12 +157,38 @@ class DocumentView(QWidget):
         """callable energy_keV -> FWHM eV for the Elements panel, or None."""
         return None
 
+    auto_id_independent = False  # True: the spectra of `auto_id_source` are searched each on its own
+
+    def auto_id_signature(self):
+        """What an Auto ID result of this view depends on: the result is forgotten when this changes."""
+        return self.key()
+
+    def beam_kevs(self) -> list[float]:
+        """Every beam energy of the view (one, except in a list of spectra acquired at several)."""
+        kv = self.beam_kev()
+        return [kv] if kv else []
+
+    def auto_id_source(self):
+        """What Auto ID (Elements panel) searches in this view: None when there is nothing, else a callable
+        (progress, cancelled) -> [Spectrum], run on a worker thread, that only reads what it was given here (the
+        sum spectrum first, then its parts)."""
+        return None
+
     def details_nodes(self) -> list:
         """io nodes whose metadata, quant and checks the Details dock shows for this view."""
         return []
 
     def figure_request(self) -> FigureRequest | None:
         return None
+
+    def spectra_held(self) -> list:
+        """Every Spectrum the view holds, stored or summed: their labels follow a rename in the Project panel."""
+        return []
+
+    def names_changed(self, old_labels: dict):
+        """A specimen, field or analysis was renamed in the Project panel and the labels of the spectra held were
+        updated: show the new names. old_labels: {id(Spectrum): the label it had} for those that changed."""
+        pass
 
     def restyle(self):
         pass

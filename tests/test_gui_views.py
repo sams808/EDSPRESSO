@@ -135,7 +135,8 @@ def test_spectra_drawn_normalised_and_net_table(app, win):
     win.elements.set([14])
     win.jobs.wait()
     settle(app)
-    assert v.net.rowCount() == len(ans) and v.net.columnCount() == 2
+    # one row per spectrum, and the "Largest difference" row when there are several
+    assert v.net.rowCount() == len(ans) + (len(ans) > 1) and v.net.columnCount() == 2
     sp = ans[0].spectrum
     from edspresso.core import fitnet
     f = fitnet.fit(sp, [(14, fitnet.default_family(14, sp.hv_kv))]).net_of(14)

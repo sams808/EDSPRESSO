@@ -114,19 +114,108 @@ def write_quant_xlsx(tables: list[QuantTable], path: Path) -> Path:
     return path
 
 
-def composition_rows(results, density_g_cm3: float | None = None) -> list[dict]:
-    """Long rows of `core.composition.Composition` results: one row per spectrum and element, every basis, and the
-    analysed depth of the element's line (`core.depth`: mass depths; micrometres when a density is given)."""
-    from ..core.depth import depth_um
-    from ..core.quant import quant_table
+# one per basis of the Composition tab (the analysed depths have their own columns and no mean)
+BASIS_COLUMNS = ("wt_pct", "at_pct", "oxide_wt_pct", "oxide_mol_pct", "atoms_per_formula")
+MEAN_ROW, SD_ROW = "Mean", "SD"  # in the spectrum column: the Mean and SD (n) columns of the Composition tab
+
+
+def _summary_rows(rows: list[dict], twice: str = "") -> list[dict]:
+    """Two rows per element, MEAN_ROW and SD_ROW in the spectrum column: every basis over the spectra that have a
+    value for the element, as the Mean and SD (n) columns of the Composition tab (`core.quant.spread`; an element
+    not detected in a spectrum is left out of its mean there). n_spectra: how many spectra are in the two. twice:
+    the spectra whose rows were not given because they repeat counts of another, in words, for the note."""
+    from ..core.quant import spread
+    by: dict[str, list[dict]] = {}
+    for r in rows:
+        by.setdefault(r["element"], []).append(r)
     out = []
+    for sym, mine in by.items():
+        stats = {c: spread([r[c] for r in mine if r[c] != "" and r["detected"] is not False]) for c in BASIS_COLUMNS}
+        n = max((s.n for s in stats.values() if s is not None), default=0)
+        left = len(mine) - n
+        base = {**{k: "" for k in mine[0]}, "element": sym, "Z": mine[0]["Z"], "line_family": mine[0]["line_family"],
+                "oxide": next((r["oxide"] for r in mine if r["oxide"]), ""), "n_spectra": n,
+                "o_per_formula": mine[0]["o_per_formula"]}
+        out.append({**base, "spectrum": MEAN_ROW, **{c: s.mean for c, s in stats.items() if s is not None},
+                    "note": f"mean over the {n} spectra with a value" + (
+                        f"; left out: {left} (not detected or not quantified)" if left else "") + twice})
+        out.append({**base, "spectrum": SD_ROW, **{c: s.sd for c, s in stats.items() if s is not None and s.n > 1},
+                    "note": "sample standard deviation (n - 1) between those spectra"})
+    return out
+
+
+NOMINAL_ROW, DELTA_ROW = "Nominal", "Delta (mean - nominal)"  # the Nominal and Δ columns of the Composition tab
+NOMINAL_COLUMNS = {"wt": "wt_pct", "at": "at_pct", "oxwt": "oxide_wt_pct", "oxmol": "oxide_mol_pct"}
+
+
+def _nominal_rows(rows: list[dict], results, nominal, twice: str = "") -> list[dict]:
+    """Two rows per element, NOMINAL_ROW and DELTA_ROW in the spectrum column: the nominal composition typed by the
+    user (`core.composition.parse_nominal`) in the four bases it is given in, over the rows of the table
+    (`core.composition.nominal_values`), and the mean of the spectra that have a value minus it, as the Nominal and
+    Δ columns of the Composition tab. A basis in which the nominal holds none of the rows stays empty."""
+    from ..core import composition as C
+    from ..core.quant import spread
+    values: dict[str, dict[int, float]] = {}
+    for basis, col in NOMINAL_COLUMNS.items():
+        try:
+            values[col] = C.nominal_values(nominal, [comp for _, comp in results], basis)[0]
+        except ValueError:
+            values[col] = {}
+    typed = ", ".join(f"{n.formula} {n.amount:g}" for n in nominal)
+    by: dict[str, list[dict]] = {}
+    for r in rows:
+        by.setdefault(r["element"], []).append(r)
+    out = []
+    for sym, mine in by.items():
+        z = mine[0]["Z"]
+        base = {**{k: "" for k in mine[0]}, "element": sym, "Z": z, "line_family": mine[0]["line_family"],
+                "oxide": next((r["oxide"] for r in mine if r["oxide"]), "")}
+        nom = {c: 100 * v[z] for c, v in values.items() if z in v}
+        if not nom:  # not a row of the composition in any basis (the coat, an element not quantified)
+            continue
+        stats = {c: spread([r[c] for r in mine if r[c] != "" and r["detected"] is not False]) for c in nom}
+        n = max((s.n for s in stats.values() if s is not None), default=0)
+        out.append({**base, "spectrum": NOMINAL_ROW, **nom,
+                    "note": f"nominal composition as typed: {typed} (wt % of the compounds, normalised to 100), "
+                            f"converted to each basis and normalised over the rows of the table"})
+        out.append({**base, "spectrum": DELTA_ROW, "n_spectra": n if n else "",
+                    **{c: s.mean - nom[c] for c, s in stats.items() if s is not None},
+                    "note": f"mean over the {n} spectra with a value, minus nominal{twice}"})
+    return out
+
+
+def composition_rows(results, density_g_cm3: float | None = None, o_per_formula: float | None = None,
+                     nominal=None) -> list[dict]:
+    """Long rows of `core.composition.Composition` results: one row per spectrum and element, every basis, and the
+    analysed depth of the element's line (`core.depth`: mass depths; micrometres when a density is given). With two
+    spectra or more, the mean and the standard deviation of each element over the spectra follow (`_summary_rows`);
+    a spectrum that repeats counts of another one (a sum with a spectrum it holds, a whole map with one of its
+    regions: `core.stats.shared_with`) keeps its rows and is left out of the mean, the SD and the difference.
+    o_per_formula: the oxygens of the formula unit entered by the user, for the atoms per formula
+    (`core.quant.formula_atoms`); without it that column is empty. nominal: the nominal composition typed by the
+    user; its values and the difference with the mean of the spectra follow (`_nominal_rows`)."""
+    from ..core.depth import depth_um
+    from ..core.quant import Z_O, formula_atoms, oxygen_ratio, oxygen_sentence, quant_table
+    from ..core.stats import shared_with
+    out = []
+    of_result: list[int] = []  # per row, the index of its spectrum in `results`
 
     def um(v):
         return "" if density_g_cm3 is None or v == "" or v != v else depth_um(v, density_g_cm3)
 
-    for label, comp in results:
+    for k, (label, comp) in enumerate(results):
         qt = {r.z: r for r in quant_table(comp.quant, label).rows} if comp.quant is not None else {}
+        # the oxygen measured against the oxygen of the oxides (the tab's note), in the note of the O row
+        o_check = oxygen_ratio(comp.quant) if comp.quant is not None else None
+        o_note = "" if o_check is None else oxygen_sentence(o_check)
+        atoms: dict = {}
+        if o_per_formula is not None and comp.quant is not None:
+            try:
+                atoms = formula_atoms(comp.quant, o_per_formula)
+            except ValueError:  # no element with a valence: no formula, the column stays empty
+                atoms = {}
         for e in comp.elements:
+            of_result.append(k)
             r = qt.get(e.z)
             s = e.sens
             d = comp.depth.of(e.z) if comp.depth is not None and not e.entered else None
@@ -136,6 +225,7 @@ def composition_rows(results, density_g_cm3: float | None = None) -> list[dict]:
                 # a compound typed as not measured has no peak: nothing in the three columns of the fit
                 "net_counts": "" if e.entered else e.net, "net_sigma": "" if e.entered else e.sigma,
                 "detected": "" if e.entered else e.detected, "entered": e.entered,
+                "coating": e.coating,  # of the conductive coat: in the peak fit, no composition
                 "wt_pct": "" if e.wt_frac is None else 100 * e.wt_frac,
                 "wt_pct_sigma": "" if e.wt_frac is None or e.rel_unc is None else (
                     100 * e.wt_frac * e.rel_unc if e.rel_unc == e.rel_unc else "unknown"),
@@ -143,6 +233,9 @@ def composition_rows(results, density_g_cm3: float | None = None) -> list[dict]:
                 "oxide": "" if r is None or r.oxide is None else r.oxide,
                 "oxide_wt_pct": "" if r is None or r.oxide_wt_frac is None else 100 * r.oxide_wt_frac,
                 "oxide_mol_pct": "" if r is None or r.oxide_mol_frac is None else 100 * r.oxide_mol_frac,
+                "atoms_per_formula": atoms.get(e.z, ""),  # cations per o_per_formula oxygens; O by stoichiometry
+                "o_per_formula": "" if o_per_formula is None else o_per_formula,
+                "n_spectra": "",  # of the Mean and SD rows only
                 "depth_emitted_ug_cm2": "" if d is None else d.emitted_ug_cm2,
                 "depth_generated_ug_cm2": "" if d is None else d.generated_ug_cm2,
                 "electron_range_ug_cm2": rng,
@@ -152,18 +245,31 @@ def composition_rows(results, density_g_cm3: float | None = None) -> list[dict]:
                 "calibration_analyses": "" if s is None else s.n,
                 "calibration_log_sd": "" if s is None else s.log_sd,
                 "leave_one_out_median_rel_err": "" if s is None else s.loo_rel_err,
-                "note": e.note, "total_counts": comp.total_counts, "source": comp.source,
+                "note": "; ".join(x for x in (e.note, o_note if e.z == Z_O else "") if x),
+                "total_counts": comp.total_counts, "source": comp.source,
             })
+    # the rows of the spectra that are measurements of their own: what the means and the differences are taken over
+    rep = {i: j for i, j in enumerate(shared_with([comp.source for _, comp in results])) if j is not None}
+    twice = ("; not in the mean: " + ", ".join(f"{results[i][0]} (shares counts with {results[j][0]})"
+                                                for i, j in sorted(rep.items()))) if rep else ""
+    measured = [row for row, i in zip(out, of_result) if i not in rep]
+    if len(results) - len(rep) >= 2:
+        out += _summary_rows(measured, twice)
+    if nominal and measured:
+        out += _nominal_rows(measured, results, nominal, twice)
     return out
 
 
-def write_composition(results, path: Path, density_g_cm3: float | None = None) -> list[Path]:
+def write_composition(results, path: Path, density_g_cm3: float | None = None,
+                      o_per_formula: float | None = None, nominal=None) -> list[Path]:
     """CSV (one row per spectrum and element, all bases, analysed depths) + JSON sidecar (method, calibration,
-    fit, flags, depth method). density_g_cm3: the density entered by the user, for the depths in micrometres."""
+    fit, flags, depth method). density_g_cm3: the density entered by the user, for the depths in micrometres;
+    o_per_formula: the oxygens of the formula unit entered, for the atoms per formula; nominal: the nominal
+    composition typed (`core.composition.parse_nominal`), for its rows and the differences."""
     import json
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    rows = composition_rows(results, density_g_cm3)
+    rows = composition_rows(results, density_g_cm3, o_per_formula, nominal)
     with path.open("w", newline="", encoding="utf-8") as fh:
         methods = sorted({str(comp.record["method"]) for _, comp in results if comp.record.get("method")})
         fh.write(f"# {provenance()}\n# composition method: {' | '.join(methods) or 'not recorded'}; "
@@ -172,7 +278,12 @@ def write_composition(results, path: Path, density_g_cm3: float | None = None) -
         w.writeheader()
         w.writerows(rows)
     side = path.with_suffix(".json")
-    side.write_text(json.dumps({"provenance": provenance(), "density_g_cm3_entered": density_g_cm3, "spectra": [
+    side.write_text(json.dumps({"provenance": provenance(), "density_g_cm3_entered": density_g_cm3,
+                                "o_per_formula_entered": o_per_formula,
+                                # as typed: wt of the compounds, normalised to 100 before any conversion
+                                "nominal_entered": [{"formula": n.formula, "wt_as_typed": n.amount}
+                                                    for n in nominal or []] or None,
+                                "spectra": [
         {"spectrum": label, "source": comp.source, "record": comp.record,
          "flags": [f.to_dict() for f in comp.flags]} for label, comp in results]},
         indent=1, default=lambda o: o.tolist() if hasattr(o, "tolist") else str(o)), encoding="utf-8")

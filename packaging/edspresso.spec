@@ -55,7 +55,8 @@ hiddenimports = (collect_submodules("numpy", filter=_runtime_numpy)
                     "PIL.PngImagePlugin", "PIL.TiffImagePlugin",
                     "h5py.defs", "h5py.utils", "h5py.h5ac", "h5py._proxy",
                     "xraylib", "_xraylib", "xraylib_np",
-                    "scipy.optimize", "scipy.signal", "scipy.ndimage", "scipy.interpolate", "scipy.special"])
+                    "scipy.optimize", "scipy.signal", "scipy.ndimage", "scipy.interpolate", "scipy.special",
+                    "scipy.stats"])
 
 a = Analysis(
     [os.path.join(ROOT, "edspresso", "__main__.py")],
