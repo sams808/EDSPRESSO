@@ -2,5 +2,5 @@
 
 # The app name lives here and in the package directory name only.
 APP_NAME = "EDSPRESSO"
-__version__ = "0.3.1"
+__version__ = "0.3.2"
 AUTHOR = "Sami Soudani"
