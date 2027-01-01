@@ -178,6 +178,50 @@ Venv in `.venv` (Python 3.11, editable install `pip install -e ".[test]"`):
   (`_main_off_axis`). Do not loosen the shared-line, explain or L-partner rules
   without rerunning that survey: each one removed a real false positive (N on Ti Ll, Ti and Nd on weak Ba L lines,
   F on the flank of O K). Tests: `tests/test_autoid.py` (synthetic spectra of known areas; parts against the cube).
+  What the search knows beyond the list (2026-12-30; each constant with its reason in the module): `_scan` walks the
+  residual and keeps what it sets aside and why: an escape peak up to `ESCAPE_MARGIN` times its calculated size, a
+  sum peak, and the flank of a strong fitted peak with three fractions (`REL_NEIGHBOUR_TAIL` up to `NEAR_FWHM`
+  widths below it, `REL_NEIGHBOUR_FAR` beyond for a peak from `fitnet.LOW_LINE_KEV` up, `REL_NEIGHBOUR` above).
+  `_describe` turns it into the report: `Identified.checks` and the grades Clear / To check (below `CHECK_SIGMA`,
+  another reading fitting better, an escape or sum peak under the line; each with a short tag for the note of the
+  Elements panel), `ArtefactPeak` (escape peaks calculated from the found lines; sum peaks standing in the residual
+  with the pulse-pair time their size needs, `_pair_time_ns`, against the longest time the spectrum allows,
+  `_pair_max_ns` -> `AutoId.pair_max_ns`, `PAIR_TIME_FACTOR`) and `SmallPeak` (under `MIN_SHARE` of the counts:
+  named with the lines there, not searched). Escape size = `identify.escape_fraction`, a closed form on xraylib
+  silicon data (derivation in its docstring; checked against a Monte Carlo of the same model and against escape
+  peaks measured on the developer's standards, numbers in the ignored notes; literature in the docstring: the
+  expression of Reed & Ware (1972) as printed in NBS Technical Note 1106, Eq. 15-16, and in Johansson, X-Ray
+  Spectrom. 11 (1982) 194, whose Table 2 of calculated and measured shares is a test; the 1972 paper itself
+  was not read). Do not go back to one flank fraction for the whole reach (a real Al Kα three widths below a strong Si Kα
+  was read as its tail), to an escape peak accepted whatever its size (a real line under it would be hidden), or to
+  searching the peaks under `MIN_SHARE` (an element for every bump). The survey on the standards was rerun after
+  these changes: the same majors found and the same extras, fewer minors missed.
+  Rules from the review of the same day (tests at the end of the Auto ID part of `tests/test_autoid.py`; each was
+  a peak or an element lost without a word): (1) an escape or sum peak is a residual peak AT its place: the counts
+  of a peak of the detector width there (`_gauss_counts`, not the filtered height times the kernel width, which
+  made the caps up to 2.5 times wider than written) between `SEEN_SIGMA` sigma and the cap, and not clearly less
+  than the same reading at the peak's own position. A peak centred beside the place is searched: on a real map a
+  chlorine K peak 0.8 widths from a sum place was set aside as that sum peak. (2) One flank rule,
+  `_flank_height` (the lines CENTRED in the near window, `_centres`: the rising side of a line centred beyond it
+  made the 10 % fraction reach 2.4 widths), used by `_scan` and by `_pair_max_ns`. (3) `_pair_max_ns(...,
+  without=)`: a place gives no bound on the flank of a strong fitted line or where the residual is clearly
+  negative (both read too low: the second bounded the pair time of a standard five times too short and its real
+  sum peak read as too large). The found elements standing where a sum peak of two other found lines falls
+  (`on_sum`) are left out, then let back one round at a time once the bound clears them; those left are
+  `maybe_sum` (check "up to X % of its line can be the sum peak ...", tag "sum peak?"; with no live time: said as
+  not known, `AutoId.no_live_time`). Do not go back to the pairs of every found element (O Kα ×2 read as sodium
+  bounded its own pair time and was graded clear) nor to leaving out every `on_sum` element for good (the bound
+  was tens of times too long on standards where the sum of two weak lines falls on a major line, and certified
+  elements read as possible sum peaks). (4) Every final-scan peak the search had to explain and did not is in
+  `AutoId.left` (from `fitnet.LOW_LINE_KEV` up, away from the lines of the found elements) or in `AutoId.unread`
+  (below it, or at a line of a found element; said once in the report, record key `residual_not_read`). Do not
+  put them all in `left`: most spectra of the standards survey then showed "peaks nothing explains". A sum peak
+  too large for the bound (`ArtefactPeak.too_large`) with no weak line of a found element there is in `left` too;
+  an escape peak above the margin says so (`more_than_escape`). (5) `identify_many(independent=True)` keeps the
+  checks and tags of every spectrum on the merged element, prefixed with the spectrum, and gives no pair time (a
+  time of one sample does not hold for another). Survey rerun after the review: the same elements found and
+  missed and the same to check, one more oxygen on a sulfide standard (a peak centred at O Kα that had been set
+  aside as the sum peak of carbon), and the search run on a real map both before and after.
 - Names (Project panel > Rename, F2; tests `tests/test_rename.py`, all on copies): `gui/names.rename` ->
   `io/rename.write_name` (close the read handle, open `"r+"`, write `Name` with the type it has, close, open
   read-only again, give the new handle to every object of `_holders`: any new object that keeps `_file` must be
@@ -307,14 +351,42 @@ Venv in `.venv` (Python 3.11, editable install `pip install -e ".[test]"`):
   + `gui/composition_panel.py` (tab in map and spectra views; calibration cached per project and kV). Tests:
   `tests/test_composition.py` (synthetic spectra written independently of fitnet; real-file check from
   `local_paths.json: composition_check`).
-- Several spectra under a map or a line scan (whole map / line sum, selection, kept regions): right-click > Scale
+  One check for what the marks leave out (2026-12-30): `composition.left_out(spec, zs, not_checked)` = the Auto
+  ID of the spectrum searched from nothing (`composition.auto_id_of`, the last 64 kept; what the Auto ID button
+  gives) minus zs: one `UnexplainedPeak` per found element that is not marked (`message`, candidate = its line,
+  so the panel's Mark link works) and per peak of `AutoId.left` that no element of zs has a line at.
+  The search from nothing does not know the marks, so each unmarked element of its list is judged against
+  the fit of what the user states (zs, the coat, the entered compounds): reported when that fit leaves a peak
+  for the search to explain at its line (`autoid._peaks`, matched with the window of `_candidates`), taken in
+  the order of the search with those reported before it added to the fit (a shoulder of a stronger unmarked
+  peak is not a residual maximum of its own). The fit leaves none: info when the peak stands at an alpha or
+  beta line of a marked element (`covered`: a small S Kα with Mo marked; whose name the peak gets is the
+  user's call), nothing otherwise (weaker lines of a marked family explain it). A peak of `AutoId.left`
+  with a line of a marked element at it is dropped only when that fit takes the peak too (a line there is
+  not an explanation: an absent marked element has weak lines all over the axis). The cache of
+  `auto_id_of` is keyed with the live time (the search sizes sum peaks with it).
+  `compose(..., check=True, not_checked=())` turns them into flags (amber, or info when `covered`) and adds
+  the coat elements to `not_checked`. The panel passes the coat choice as `not_checked`;
+  `CompositionPanel.composer()` (blocks of a map) passes `check=False`. Do not go back to the list of Auto ID
+  minus the marks alone (on a synthetic gold-coated glass with gold stated, the search from nothing read
+  Au Mγ as Bi Mα and the tab named Bi and Cl), nor judge with a second search that takes the marks as known
+  (on a real map it read the peak of an unmarked S as Mo, also unmarked: S would have gone without a
+  word). Do not go back to `unexplained_peaks` for the tab (it starts at four
+  times the share of Auto ID: the tab passed over peaks Auto ID listed) nor to `identify(spec, given=zs)`: the
+  search explains each peak once, so with the marks given it searched the residual between two marked
+  overlapping lines again and named a third element that Auto ID itself does not list (seen on a real map
+  with every element of Auto ID marked). `unexplained_peaks` stays for the check of EDAX's own list
+  (`edax_list_flags`) and the calibration filter (`list_check`): changing it there changes which analyses
+  calibrate. Tests: `test_the_composition_reads_the_same_check_as_auto_id` (tests/test_composition.py),
+  `test_the_composition_sign_names_what_auto_id_finds_and_is_not_marked` (tests/test_layout.py).
+- Several spectra under a map or a line scan (whole map / line sum, selection, kept regions): right-click > Display > Scale
   (`plotkit.REGION_NORMS`: counts, per second, each to its highest channel = `core.spectrum.normalize(..., "max")`
   searched from `NORM_MAX_FROM_KEV`, each to its total) and Stack spectra (`REGION_OFFSETS`), settings
   `spectrum/region_norm`, `spectrum/region_offset`. One routine, `plotkit.display_y` -> {key: (y, scale, offset)};
   the views pass the same two numbers to `peak_area_items` / `background_item` (`_spec_scales`) and the scale to
   `spectrum_request`. Display only. The line view has a Composition tab (`LineView.composition`, the panel of the
   map view fed with the clicked point or the line sum; its pane grows like the Compare view's). The context menu
-  is `QMenu.exec`: tests call `plotkit.add_scale_menus` on a menu, never `_spec_menu`. Tests:
+  is built by `spec_menu` (returns the QMenu; `_spec_menu` is its `exec`): tests read the built menu. Tests:
   `tests/test_region_spectra.py`.
 - Analysed depth: `core/depth.py` (per line, mass depth in ug/cm2 holding `FRACTION` = 90 % of the emitted X-rays,
   closed-form integral of the XPP phi(rho z) of `core/matrix.py` with absorption along the take-off direction;
@@ -330,25 +402,179 @@ Venv in `.venv` (Python 3.11, editable install `pip install -e ".[test]"`):
   Tests: `tests/test_depth.py`.
 - Calculated BSE layer of a map (key and kind "bse", Display > Calculated BSE, setting `map/calculated_bse` = pixels
   per bin 1 / 2 / 4, 0 = off): `maptools.bse_map(an, comp, avoid_z, bin_px)` -> `BseMap`. comp = composition of the
-  whole-map spectrum by the Composition tab's routine (`CompositionPanel.composer`); each measured element's mass
-  fraction (`comp.depth.matrix`) times its net map (`net_layer`) over the map mean, O by stoichiometry per pixel
-  when not quantified (`depth.oxygen_per_mass`), entered elements kept in proportion, normalised, then
+  whole-map spectrum by the Composition tab's routine (`CompositionPanel.composer`), with its peak fit
+  (`Composition.fit`). Net counts of a pixel = that fit applied to the pixel's spectrum: the filtered least squares
+  is linear once positions and widths are refined, so `fitnet.net_weights(spec, fit, n_channels)` gives one row of
+  weights per solved family (`FitResult.solved`; G = (A^T W A)^-1 A^T W correlated with the top-hat) and
+  `maptools.weighted_maps` one cube pass (`cube @ weights.T`); the nets of the pixels add up to the fit's net, and
+  the Poisson variance of any weighted sum is `(w ** 2) @ counts`. Pixel spectra are shorter than the sum spectrum:
+  a family whose strongest line lies above them has no weights but stays in the least squares when its filtered
+  reference reaches into their channels (`fitnet._REACH`; dropped, the foot of a cut peak was counted for its
+  neighbour, +26 % on the simulated map), and the normal matrix is solved on unit columns. Each measured element's
+  mass fraction
+  (`comp.depth.matrix`) times its net map over the map mean, O by stoichiometry per pixel when not quantified
+  (`depth.oxygen_per_mass`), entered elements kept in proportion, normalised, then
   `matrix.backscatter_coefficient` of the PAP mean atomic number. Composition contrast only; matrix effects
   between phases neglected. Job `bse:<view>` (returns the map or the reason as text), recomputed when its
   signature (composer, bins, avoided elements) changes; grey like the electron image; NaN = no value.
-  An element whose map is within its counting noise at the bin size is kept in proportion too (`BseMap.held`, said
+  Rules on counting noise (constants and their reasons at the top of the section in `maptools`):
+  (1) an element whose map is within its counting noise at the bin size is kept in proportion (`BseMap.held`, said
   in the note under the maps): mean net counts per bin below `BSE_MIN_MEAN` (1/3) of the counting noise of a bin
-  (`net_variance_from_windows`, Poisson) and observed variance below `BSE_STRUCTURE` (2) times the counting
-  variance (a rare phase has a low mean and a map that varies: followed). Do not go back to scaling every element
-  with a positive mean: in 0.3.0 a light element found at a few sigma in the sum spectrum of a glass map, with a
-  map mean far below its counting noise, turned the image into noise (a user saw "only noise" until an unrelated
-  unmarking pushed that element under 3 sigma); on the simulated map of the tests 40 % of the pixels then have no
-  value and the means of the phases are off by up to three quarters of their contrast. The significance of the
-  map mean is not the test: a mean many standard errors above zero over tens of thousands of pixels still divides
-  by almost nothing. Thresholds placed on a survey of real maps
-  (ignored `docs/dumps/bse_map_noise_survey_*.txt`). Known, not treated: the window net of F K is negative on
-  every real map surveyed (F is then kept in proportion: its map is not in the image). Tests:
-  `tests/test_calculated_bse.py` (a simulated map of known phases: closed-form truth).
+  and observed variance below `BSE_STRUCTURE` (2) times the counting variance (a rare phase has a low mean and a
+  map that varies: followed); (2) so is an element whose counting noise alone exceeds 1 / `BSE_SEEN_SIGMA` of the
+  summed share of an average bin (worst first: boron of a glass binned 4 x 4 passes rule 1 and its noise is half
+  the summed share); (3) a pixel or bin has a value only where the summed share is at least `BSE_SEEN_SIGMA` (3)
+  times its counting noise (second cube pass with the squared weights of the sum; `BseMap.n_faint`) and the mean
+  atomic number lies within the elements of the map; (4) `ValueError` "too few counts per pixel ...: bin the
+  pixels" when the share-weighted mean of share / noise is under 3 (most sample pixels would have no value; the
+  tile shows the text and the map view adds where the bins are). Every such reason is a `maptools.NoImage` (a
+  ValueError): the map view shows only those in the tile, any other exception goes through `Jobs` and is logged.
+  `BseMap.left_out`: detected in the whole map and not quantified by the method (no standard for its line): not in
+  the image, named in the note (not oxygen when it is there by stoichiometry). Known limits, said in the note and
+  the manual, not treated: at reduced counts the map of a rare phase is within its noise by rule 1 (kept in
+  proportion until binned: the variance over the whole map is not the strongest test for a few bright pixels); an
+  element under 3 sigma in the whole-map spectrum has no share and is not named.
+  Do not go back to: scaling every element with a positive mean (0.3.0: a light element with a map mean far below
+  its counting noise turned the image into noise; the significance of the map mean is not the test, a mean many
+  standard errors above zero over tens of thousands of pixels still divides by almost nothing); side windows for
+  the nets of the image (`net_layer`, up to 0.3.1: between O K and Si K no window is free of a line, the one found
+  on the flank of O K gave Na, Mg and Al negative nets on a real map whose fit holds them at tens of sigma, and F K
+  was negative on every real map surveyed); a mean threshold of 3 or the variance rule alone (they hold elements
+  that do differ between phases: phase means off by a tenth to a sixth of the contrast on the simulated maps, for
+  the same error per pixel); values where nothing is detected (a hole and the mount filled with speckles from the
+  lightest to the heaviest element, which set the grey scale). Measured on real maps of two files and kept as a
+  caution for everything that assumes Poisson counts in a map (these rules, the sigma of a spectrum summed from
+  pixels, the chi-square of `core/homogeneity.py`): the cubes hold many more counts of 2 in a channel of a pixel
+  than pairs of photons give (about a quarter of the events above 2.6 keV, almost none below 0.25 keV; the total
+  counts of a pixel are a little under Poisson on a uniform field), so the variance of a structureless net map is
+  1.0 to 1.4 times its Poisson variance at every bin size: under `BSE_STRUCTURE`, and 3 sigma is 2.5 to 3 true
+  sigma. Cause in the acquisition not known; effect on the homogeneity verdicts NOT studied (OPEN). `avoid_z` of
+  `bse_map` and `net_variance_from_windows` are no longer used by the
+  app (kept; the second has its test). The fixture maps hold about 30 counts per pixel: no image under these rules
+  at any bin size, so the GUI test switches `BSE_SEEN_SIGMA` off for the layer plumbing and checks the refusal at
+  the end. Real-map surveys: ignored `docs/dumps/bse_map_*_survey_*.txt`. Tests: `tests/test_calculated_bse.py`
+  (nets against the fit, the matrix form and the truth of a simulated map of known phases, `_simulated_map(seed,
+  scale)`, also with the pixel spectra cut on a peak; the image against its definition pixel by pixel on a part
+  of 59 x 79 pixels read in several blocks, `_part`, and against the closed-form coefficient of each phase, at
+  full counts and at a tenth of them binned).
+- Labels of escape and sum peaks (2026-12-30): `identify.Artefact.key` names one escape or sum peak as text,
+  `identify.artefact_of(key, beam_kev)` gives it back at a beam energy (None when it does not exist there).
+  `ElementSet.labels / has_label / set_labels / toggle_label / clear_labels / label_markers(beam_kev, emin, emax)`:
+  kept for the session, independent of the marks, not in the settings. Drawn by `plotkit.element_markers` (rank 0,
+  dotted, with the name) on every spectrum and passed to the figure as `SpectrumPlotOptions.peak_labels`
+  (`views/spectra.spectrum_request`, `views/line`). Set from the Identify list (`elements_panel.ROLE_KEY` rows),
+  `plotkit.add_label_menu` (right-click > Label a peak here, in the three views), the Auto ID note
+  (`ElementsPanel.auto_label_keys`), removed by Lines ▾ > Remove the peak labels.
+  Lines ▾ > Sum peaks draws `identify.sum_peaks_shown(spectra, zs, beam)`, not every pair (`sum_peaks`: 360
+  markers for nineteen elements at 20 kV): `element_markers(..., spectra)` gets the spectra of the plot from the
+  view. A sum peak goes as the product of its two lines, so `line_strengths(spec, lines)` ranks them (place =
+  the highest channel of the spectrum within half a width, over the fit's search range for a K line below
+  `fitnet.LOW_LINE_KEV`, and a channel on each side of the nearest one at least; size = the top-hat
+  filtered height there times the width; 0 when that channel is at
+  the edge of the window or under `SUM_LINE_SIGMA`), pairs down to `SUM_SHOWN_SHARE` of the largest product
+  (twice for two different peaks; two lines within half a width are one peak, once),
+  one per place, `SUM_SHOWN_MAX` at most; menu tooltip `SUM_SHOWN_NOTE`. The spectra are those of the
+  curves drawn: `MapView.spectra_drawn()` / `LineView.spectra_drawn()` (the whole map or the line sum when
+  it is drawn beside a selection), not `spectra_held()`. Display choices, each with its reason
+  in the module. Do not go back to: no edge rule (Ti Lα on the rise of O Kα read as strong as oxygen on a real
+  map); the place read off the filtered spectrum (under C K, on the low-energy shelf, its highest point lay
+  beyond the search range and carbon dropped out). Auto ID does not use this list. Tests:
+  `test_the_sum_peaks_drawn_are_those_of_the_strong_lines_of_the_spectrum` (tests/test_identify.py, against
+  the areas put in a spectrum), `test_the_sum_peaks_option_draws_a_dozen_markers_at_most` (tests/test_layout.py).
+- RGB suggestions of a map (2026-12-30; `core/maptools.py`, last section; Channels ▾ > Suggest combinations;
+  tests `tests/test_rgb_suggestions.py`): `rgb_suggestions(layers, pixel_um, max_n)` -> `RgbSuggestions`
+  (`suggestions`, `pictures`, `flat`, `pending`, `summary()`, `details()`). (1) `map_structure(values, rows, cols)`:
+  blocks of pixels (`RGB_BLOCKS` along the longer side, at least `RGB_MIN_BLOCKS` blocks), each block split into its
+  pixels of even and odd row + column; the covariance of the two half means over the blocks is the variance of the
+  sample alone, the rest is noise; reliability by Spearman-Brown, contrast = sqrt(sample variance) / |mean|. No
+  noise model: the cubes are not exactly Poisson (Calculated BSE, above). Checked against the closed form for
+  Poisson and for doubled counts. A map counts from `RGB_MIN_RELIABILITY` and `RGB_MIN_CONTRAST`. (2) Maps whose
+  block means go together (correlation corrected for the two reliabilities >= `RGB_SAME`) are one picture, led by
+  the most reliable. (3) Combinations of three pictures ranked by the product of (1 - max(r, 0)) over the pairs
+  times the lowest reliability; a picture is in at most `RGB_REPEAT` combinations and weighs `RGB_SHOWN` less each
+  time it is shown; `RGB_MAX` combinations; two pictures -> magenta / green. (4) Channels by area: smallest green,
+  largest blue (ITU-R BT.709 luma weights). Do not go back to: the determinant of the correlation matrix as the
+  score (0 for three phases that exclude each other, the best case); no limit per picture (the mount, bright
+  everywhere the sample is not, was in every combination of a real map); a Poisson test of the variance. Made from
+  the maps as shown (net maps when background subtraction is on); count maps carry the continuum, so every map of
+  a sample on a mount shows structure: said in the manual (run on a real map both ways: with net maps the weak
+  traces, whose count maps only showed the outline of the sample, have no structure and drop out). GUI
+  (`views/map.py`): `MapView.rgb_suggestions()` (cached on the layer arrays), `_rgb_default()` (first suggestion
+  until the user chooses channels, `_rgb_chosen`), `set_rgb_gallery`, `use_suggestion(i)`, `_gallery_specs()`
+  (tile keys `rgbs:<i>`), export kind `map_rgb_suggestions`. While maps are pending the gallery stays on and says
+  how many are to go (`redraw` switches it off only when none is pending and nothing can be shown); `rebuild`
+  resets `_rgb_chosen` when none of the chosen keys exists any more. A menu action is connected with a lambda that takes
+  `checked`: `addAction(text, slot)` calls a slot that needs the argument without it.
+- Element maps from the peak fit (2026-12-30; `core/maptools.py`, section "maps from the fit"; tests
+  `tests/test_fit_maps.py`): `fit_layers(an, zs, beam_kev)` -> `FitMaps(layers, skipped, shared)`. The fit of
+  the whole-map spectrum (`fitnet.fit(sp, display_families(zs, beam), companions=True)`) gives one row of
+  weights per solved family (`fitnet.net_weights`, as for the Calculated BSE); a `Layer` with `weights` is
+  computed by `compute_layers` in one `weighted_maps` pass before the window layers. Correlation of the
+  counting errors of two nets = cov / sqrt(var var) with cov = (w * counts) @ w.T: families connected at
+  `FIT_SHARED` (0.8) or more cannot be told apart and come as ONE layer of their summed weights (key
+  `fit:A+B`, title `A + B`, `FitMaps.shared`); the threshold sits in the gap measured on a real map between
+  pairs that share a peak and resolved neighbours (numbers in the ignored notes). A marked element with no
+  map is in `skipped` with its reason (no line excited, no peak, lines above the pixel spectra, not fitted, a
+  whole-map net below minus `fitnet.SECONDARY_MIN_SIGMA` sigma). GUI (`views/map.py`): Display ▾ > Element
+  maps = `ELEMENT_MAPS` (counts / net = side windows / fit), `MapView.element_maps()`,
+  `set_element_maps(key)`; a fit that cannot be made (ValueError, or no beam energy: `_fit_refused`) falls
+  back to the side-window nets, or to the stored counts without a beam energy, and says so in the note.
+  Computed maps are cached under `MapView._cache_key(ly)`: the layer key AND what the values come from
+  (digest of the weights, or the windows). Do not cache under the layer key alone: a map of the fit keeps
+  its key while its weights change with every marked element, and a net map while its side windows move
+  (the pixels of the former marks stayed under the new note, in the view and its exports); `CACHE_SPARE`
+  maps that are not shown are kept. `SUGGEST_FROM = "fit"`: Channels ▾ > Suggest combinations switches
+  count maps to the peak fit through `set_element_maps` (the keys of the single map and of the channels
+  are checked by `rebuild`), in ONE status message with what comes of the suggestions (the status bar
+  keeps the last message); when the fit refuses, the view is set to the side-window nets and says that
+  (maps already net are kept): on count maps every element of one
+  unresolved peak showed the same picture and the continuum drew the outline of the sample for absent
+  elements. `tests/test_rgb_suggestions.py` sets it to "" (its tests inject simulated maps). Do not map each
+  family of a group on its own: the per-pixel noise of two families of one peak was three to four times that
+  of their sum on the real map, and one of them went negative. Display levels of a net map, automatic contrast:
+  `imagekit.net_levels(values, noise)` (`MapView.levels_of`): black at zero, white at the 99.5th percentile
+  and not under `NET_WHITE_SIGMA` (5) times `Layer.noise`, the counting sigma of a pixel of average counts
+  that `fit_layers` gives each map (sqrt((w ** 2) @ counts / pixels); None for the side-window nets, whose
+  black level alone moves). Display only. Do not go back to the plain percentile levels for these maps: the
+  maps of six marked elements that are not in a real sample filled their tiles with noise stretched from
+  black to white, as full as the maps of the sample.
+- Layout of the views (2026-12-30 review; tests `tests/test_layout.py`): (1) one line under a view,
+  `widgets.NoteLine` (`setText(text, short, parts)`: the short form is shown with a Details link; `show_details()`
+  opens every sentence in a non-modal `NotesWindow`); `DocumentView.note` is one and `MapView._note_short()` writes
+  the short form. Do not go back to a wrapping label under the maps: with a calculated layer and hidden maps it
+  took a third of the view. (2) Composition tab: the table, and its messages behind
+  `CompositionPanel.notes_button` (`_set_notes`, `note_counts()`, text "Notes" / "! N to check" / "✗ N to check",
+  `show_notes()` window whose links the panel still handles). (3) Map tiles are all the same size:
+  `TileCanvas._size_cells()` gives every cell the width and height computed from the canvas (`TITLE_PX`,
+  `GAP_PX`), not what the grid layout hands out. (4) The black under an image is `Tile.backing`, a rectangle over
+  the image extent (a pixel without a value is dark in both schemes); not the background of the box (black bands
+  beside an image narrower than its cell). (5) Profile tab: `ProfilePanel.legend_columns`, and
+  `MapView.profile_layers()` leaves Total counts out in grid mode (it set the scale of every profile). (6)
+  Spectrum: a drag on an axis scrolls along it (`_SpectrumBox.mouseDragEvent(ev, axis)`); `MapView.view_all_button`
+  next to `keep_box` resets the spectrum only. (7) Line labels: every line is drawn, a label only where it can sit
+  within `plotkit.LABEL_REACH_PX` of its line after spreading (`_layout_markers`, main lines first): with twenty
+  marked elements the labels fanned over the whole plot. (8) Right-click menus are built by functions that return
+  the QMenu (`MapView.tile_menu`, `MapView.spec_menu`, `LineView.spec_menu`, `LineView.profiles_menu`,
+  `SpectraView.context_menu`; the `_x_menu` wrappers only call `exec`) and hold at most 12 rows (tested):
+  Display ▸ (legend, peak areas, log scale, scale, stack) in the spectrum menus, Spectrum ▸ and Regions ▸ in the
+  tile menu. A script never pops a menu or a dialog on the real display: build the menu and read its actions,
+  offscreen, with a watchdog. (9) Elements panel: `_share_height` gives the height to the list in use; marked rows
+  keep the element colour and say "not resolved from ..." in one calm line (numbers in the tooltip); the Auto ID
+  note is one fact per line. (10) `MainWindow._widen_project` (after a window resize to a larger width and at
+  show): a Project dock under `NAV_USABLE_PX` gets `NAV_PX` back when the central widget has that much room over
+  its minimum. Qt keeps a dock at the size a small window squeezed it to; no minimum width on the dock instead:
+  with both docks side by side the window could then not fit a small laptop screen. (11) Composition table:
+  `CompositionPanel._size_columns()` (after `render` and at every resize of the table's viewport, by the
+  panel's event filter): every column as wide as its cells and header need, then the columns of the spectra
+  (`_value_cols`) share the rest equally, never under their numbers nor `VALUE_MIN_PX`; headers are cut with
+  … (tooltip = the whole header) before the table scrolls. `_BarDelegate` draws beside each number a bar of
+  the cell's `BAR_ROLE` (value over the largest value of the table; none in the depth basis, the total or the
+  other columns), only in the room the number leaves (`bar_room`, `BAR_MIN_PX`). Do not use
+  `QHeaderView.Stretch` (with many columns it cuts the numbers instead of scrolling) nor ResizeToContents
+  alone (the table stood at a third of the tab). (12) `SpectrumPlot.legend_on` is the user's choice (Display >
+  Legend, setting `spectrum/legend`); the legend item shows when it is on and says something
+  (`_sync_legend`): a view that names a single spectrum in a line beside the plot sets `named_beside` (map and
+  line views, `sel_label`), and a legend of one entry is then not shown.
 - `edspresso/batch.py`: operations shared by CLI and GUI (spectra/quant/ROI exports, series ROIs)
 - `edspresso/data/`: package defaults (`edspresso.mplstyle`, `oxide_valences.json`); user overrides of the same
   name in the config folder (`%APPDATA%\edspresso`, `~/Library/Application Support/edspresso` on macOS,

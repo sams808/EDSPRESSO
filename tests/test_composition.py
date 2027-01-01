@@ -279,6 +279,72 @@ def test_a_strongly_negative_net_is_flagged(template):
     assert any("Mg K: negative net counts" in f.message and f.level == "warning" for f in comp.flags)
 
 
+def test_the_composition_reads_the_same_check_as_auto_id(template):
+    """Calcium at 0.15 % of the counts and not marked: under the share the tab's former search started at, above
+    the one of Auto ID (at 0.10 % the peak stands at the 8 sigma of that search: found in 7 noise draws of 12,
+    at 0.15 % in 12 of 12, and by the former search in none). One search for both: the composition names the
+    elements of Auto ID's own list that are not marked, one amber flag each; nothing once they are marked, for
+    an element left out on purpose or for the spectra of a map; a plain note, not a flag to check, when the
+    peak is fitted under the name of a marked element."""
+    from edspresso.core import autoid
+    areas = {NA: 3e5, SI: 6e5}
+    base = make_spectrum(template, areas, label="glass", rng=np.random.default_rng(31))
+    small = 0.0015 * float(base.counts.sum())
+    assert autoid.MIN_SHARE < small / float(base.counts.sum()) < C.UNEXPLAINED_MIN_SHARE
+    sp = make_spectrum(template, areas | {CA: small}, label="glass with a little Ca",
+                       rng=np.random.default_rng(32))
+    cal = C.calibrate([_fake_analysis(template, {NA: 0.4, SI: 0.6}, {NA: 1e6, SI: 1.6e6}, 1.0, f"c{i}")
+                       for i in range(2)], template.hv_kv)
+    assert not [p for p in C.unexplained_peaks(sp, [NA, SI]) if abs(p.energy_kev - 3.69) < 0.05]  # the former search
+    auto = autoid.identify(sp)  # what the Auto ID button gives for this spectrum
+    assert sorted(f.z for f in auto.found) == [NA, SI, CA] and not auto.left
+    assert [p.candidates for p in C.left_out(sp, [f.z for f in auto.found])] == []
+    comp = C.compose(sp, [NA, SI], cal)
+    (p,) = comp.unexplained
+    assert p.candidates == ["Ca Kα"] and abs(p.energy_kev - xrl.LineEnergy(CA, xrl.KA_LINE)) < 0.01
+    assert p.text().startswith("Ca is seen in the spectrum (Ca Kα, ") and "not marked" in p.text()
+    (flag,) = [f for f in comp.flags if f.message == p.text()]
+    assert flag.level == "warning"
+    # marked: nothing left out; left out on purpose: not reported; the many spectra of a map: not searched
+    assert C.compose(sp, [NA, SI, CA], cal).unexplained == []
+    assert C.compose(sp, [NA, SI], cal, not_checked=[CA]).unexplained == []
+    quiet = C.compose(sp, [NA, SI], cal, check=False)
+    assert quiet.unexplained == [] and not any("seen in the spectrum" in f.message for f in quiet.flags)
+    # sulfur in the spectrum, molybdenum marked for it (Mo Lα 14 eV below S Kα). A small peak is in the fit
+    # under that name and the fit leaves nothing: a note and nothing to check. A large one is not: a Mo L family
+    # has not the shape of a S K family (Lβ1 where sulfur has nothing, nothing at S Kβ), the fit of the marks
+    # leaves peaks of tens of sigma and sulfur is a flag (measured over 8 noise draws: 1 to 2.5 sigma left at
+    # S Kα for 5 000 counts, 31 to 37 for 100 000). With neither marked, sulfur is a flag
+    sulf = make_spectrum(template, areas | {16: 5.0e3}, label="glass with S", rng=np.random.default_rng(34))
+    assert 16 in [f.z for f in autoid.identify(sulf).found]
+    (q,) = C.left_out(sulf, [NA, SI, 42])
+    assert q.covered == "Mo Lα" and "S is seen" in q.text() and "fitted as Mo Lα, which is marked" in q.text()
+    assert abs(xrl.LineEnergy(42, xrl.LA1_LINE) - xrl.LineEnergy(16, xrl.KA_LINE)) < 0.02
+    noted = C.compose(sulf, [NA, SI, 42], cal)
+    assert [f.level for f in noted.flags if f.message == q.text()] == ["info"]
+    (q0,) = C.left_out(sulf, [NA, SI])
+    assert q0.covered == "" and q0.text().endswith("it is not in the composition")
+    much = make_spectrum(template, areas | {16: 1.0e5}, label="glass with much S", rng=np.random.default_rng(35))
+    (q1,) = C.left_out(much, [NA, SI, 42])
+    assert q1.covered == "" and q1.text().endswith("the fit of Mo Lα, which is marked, leaves a peak there")
+    assert [f.level for f in C.compose(much, [NA, SI, 42], cal).flags if f.message == q1.text()] == ["warning"]
+    # a peak that no element explains is said as such
+    odd = make_spectrum(template, areas, label="odd", rng=np.random.default_rng(33))
+    e = odd.energy_kev
+    s = np.sqrt(template.resolution_ev ** 2 + 2.5 * (5000.0 - 5898.75)) / 1000 / 2.3548200450309493
+    bump = 2.5 * small * template.ev_per_channel / 1000 / (s * np.sqrt(2 * np.pi)) * np.exp(-0.5 * ((e - 5.0) / s) ** 2)
+    odd = dataclasses.replace(odd, counts=odd.counts + np.round(bump).astype(odd.counts.dtype))
+    left = [p.text() for p in C.compose(odd, [NA, SI], cal).unexplained]
+    assert left == [t for t in left if "5.00 keV" in t] and len(left) == 1, left
+    # ... also when a marked element that is not in the spectrum has a weak line there (Sm Ll, 4.99 keV: the
+    # Sm L family has nothing to fit at its main lines, so the fit leaves the peak). A line of a mark at the
+    # place is not an explanation
+    assert abs(xrl.LineEnergy(62, xrl.LL_LINE) - 5.0) < 0.02
+    (q2,) = C.left_out(odd, [NA, SI, 62])
+    assert "5.00 keV" in q2.text() and "which is marked, is there and the fit leaves the peak" in q2.text()
+    assert [f.level for f in C.compose(odd, [NA, SI, 62], cal).flags if f.message == q2.text()] == ["warning"]
+
+
 def test_oxide_mol_percent_against_hand_stoichiometry():
     na, si, o = xrl.AtomicWeight(11), xrl.AtomicWeight(14), xrl.AtomicWeight(8)
     # 1 Na2O : 2 SiO2 -> 33.3 / 66.7 mol %

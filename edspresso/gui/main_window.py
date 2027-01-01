@@ -52,6 +52,8 @@ def xlines_min_overvoltage() -> float:
 MAX_RECENT = 10
 MIN_SIZE = (1200, 760)
 WIDE_PX = 1450  # narrower windows: Elements tabbed with Project (left) by default
+NAV_PX = 240  # width of the Project panel in the default layout
+NAV_USABLE_PX = 160  # narrower, the Project panel shows no name whole: it is widened again when there is room
 EMPTY_HINT = "Open an .edaxh5 file: File > Open (Ctrl+O), or drop it on this window"
 COMPARE_KEY = "compare"
 
@@ -446,6 +448,27 @@ class MainWindow(QMainWindow):
         if self._default_layout_pending:
             self._default_layout_pending = False
             QTimer.singleShot(0, self._reset_layout)
+        else:  # a layout saved while the window was small
+            QTimer.singleShot(0, self._widen_project)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if event.size().width() > event.oldSize().width() > 0:
+            QTimer.singleShot(0, self._widen_project)  # once the docks have their new sizes
+
+    def _widen_project(self):
+        """Give the Project panel its default width back when it is too narrow to show a name and the views have
+        the room to spare. A window made small squeezes the panel to its minimum; Qt then keeps a dock at that
+        size and gives all new room to the views, so the panel stayed unreadable until its edge was dragged."""
+        d = self.nav_dock
+        if not d.isVisible() or d.isFloating() or d.width() >= NAV_USABLE_PX:
+            return
+        if self.dockWidgetArea(d) not in (Qt.DockWidgetArea.LeftDockWidgetArea, Qt.DockWidgetArea.RightDockWidgetArea):
+            return
+        centre = self.centralWidget()
+        spare = centre.width() - max(centre.minimumWidth(), centre.minimumSizeHint().width())
+        if spare >= NAV_PX - d.width():
+            self.resizeDocks([d], [NAV_PX], Qt.Orientation.Horizontal)
 
     def _fit_to_screen(self):
         scr = QGuiApplication.primaryScreen()
@@ -469,7 +492,7 @@ class MainWindow(QMainWindow):
         # side by side only when both docks leave the data at least 55 % of the window (macOS fonts make the periodic
         # table wider than on Windows: there a 1500 px window is too narrow for it)
         el_min = self.el_dock.widget().minimumWidth()
-        wide = self.width() >= WIDE_PX and self.width() - (240 + el_min + 24) >= 0.55 * self.width()
+        wide = self.width() >= WIDE_PX and self.width() - (NAV_PX + el_min + 24) >= 0.55 * self.width()
         for d, area in ((self.nav_dock, Qt.DockWidgetArea.LeftDockWidgetArea),
                         (self.el_dock, Qt.DockWidgetArea.RightDockWidgetArea if wide
                          else Qt.DockWidgetArea.LeftDockWidgetArea),
@@ -478,7 +501,7 @@ class MainWindow(QMainWindow):
             self.addDockWidget(area, d)
             d.show()
         if wide:
-            self.resizeDocks([self.nav_dock, self.el_dock], [240, max(380, el_min + 8)], Qt.Orientation.Horizontal)
+            self.resizeDocks([self.nav_dock, self.el_dock], [NAV_PX, max(380, el_min + 8)], Qt.Orientation.Horizontal)
         else:
             self.tabifyDockWidget(self.nav_dock, self.el_dock)
             self.nav_dock.raise_()

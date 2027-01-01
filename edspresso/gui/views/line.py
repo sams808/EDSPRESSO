@@ -176,6 +176,7 @@ class LineView(DocumentView):
         self.profiles_panel.clicked.connect(self.set_point)
         self.profiles_panel.context_requested.connect(self._profiles_menu)
         self.spec = SpectrumPlot()
+        self.spec.named_beside = True  # `sel_label` above the plot names a single spectrum
         self.spec.hovered.connect(self._spec_hover)
         self.spec.clicked.connect(self.peak_clicked.emit)
         self.spec.context_requested.connect(self._spec_menu)
@@ -403,7 +404,7 @@ class LineView(DocumentView):
         self.spec.set_curves(curves, x_max=min(beam, float(sp.energy_kev[-1])), keep_view=keep_view)
         self.spec.set_y_label(REGION_Y_LABEL[self.spec_norm])
         self.composition.set_inputs([(what, sp, self.project)], self.ws.elements.zs)
-        self.spec.set_markers(element_markers(self.ws.elements, beam, 0.0, beam))
+        self.spec.set_markers(element_markers(self.ws.elements, beam, 0.0, beam, self.spectra_drawn()))
         self._fit_areas(sp)
         self.sel_label.setText(f"Spectrum: {what}  ·  {int(sp.counts.sum()):,} counts  ·  live time "
                                f"{sp.live_time_s:.4g} s")
@@ -670,28 +671,38 @@ class LineView(DocumentView):
         return [w for w in self._result_windows if shiboken6.isValid(w) and w.isVisible()]
 
     def _spec_menu(self, gpos, e: float):
+        self.spec_menu(gpos, e).exec(gpos)
+
+    def spec_menu(self, gpos, e: float) -> QMenu:
+        """The context menu of the spectrum, for a right-click at the screen position `gpos`, energy e (keV)."""
         from ..plotkit import add_curve_actions
         menu = QMenu(self)
         add_curve_actions(menu, self.spec, gpos, self)
         menu.addAction("Identify peak here", lambda: self.peak_clicked.emit(e))
+        from ..plotkit import add_label_menu
+        add_label_menu(menu, self.ws.elements, self.an.spectrum, e)
+        menu.addSeparator()
         menu.addAction("View all", self.spec.view_all)
+        show = menu.addMenu("Display")  # one submenu: the menu stays within a dozen rows
+        show.setToolTipsVisible(True)
         from ..plotkit import add_areas_toggle, add_legend_toggle
-        add_legend_toggle(menu, self.spec)
-        add_areas_toggle(menu, self.spec)
-        from ..plotkit import add_background_menu
-        add_background_menu(menu, self.spec, e)
-        self._common(menu)
-        a = menu.addAction("Log scale", lambda: self.spec.set_log(not self.spec.log_y))
+        add_legend_toggle(show, self.spec)
+        add_areas_toggle(show, self.spec)
+        a = show.addAction("Log scale", lambda: self.spec.set_log(not self.spec.log_y))
         a.setCheckable(True)
         a.setChecked(self.spec.log_y)
         from ..plotkit import add_scale_menus
-        add_scale_menus(menu, self.spec_norm, self.spec_offset, len(self.spec.curves()), self.set_spec_norm,
+        add_scale_menus(show, self.spec_norm, self.spec_offset, len(self.spec.curves()), self.set_spec_norm,
                         self.set_spec_offset)
+        from ..plotkit import add_background_menu
+        add_background_menu(menu, self.spec, e)
+        menu.addSeparator()
+        self._common(menu)
         menu.addSeparator()
         menu.addAction("Export spectrum figure…", self._export_spectrum)
         menu.addAction("Export spectrum (CSV + MSA)…", self._export_spectrum_data)
         menu.addAction("Copy spectrum as image", lambda: self.ws.copy_image(self.spec.grab_image()))
-        menu.exec(gpos)
+        return menu
 
     def _fit_composition_pane(self, *_):
         """When the Composition tab shows more rows than the lower pane was last grown for, grow the pane (never
@@ -806,6 +817,13 @@ class LineView(DocumentView):
     def spectra_held(self):
         return [self.spec_point]
 
+    def spectra_drawn(self) -> list:
+        """The spectra of the curves of the spectrum panel (`_show_spectrum`): the line sum when it is drawn
+        beside the point, and the point. What the markers of the plot are chosen from."""
+        sp, whole = self.spec_point, self.an.spectrum
+        with_whole = sp is not whole and whole is not None and whole.live_time_s > 0
+        return ([whole] if with_whole else []) + [sp]
+
     def names_changed(self, old_labels):
         if self.fld is not None and self.fld.image is not None:  # the image tile is titled with the field's name
             self.canvas.tiles["image"].spec.title = f"{self.fld.name}  ({self.fld.image.detector})"
@@ -823,7 +841,7 @@ class LineView(DocumentView):
     def on_preview_changed(self):
         beam = self.beam_kev()
         if beam:
-            self.spec.set_markers(element_markers(self.ws.elements, beam, 0.0, beam))
+            self.spec.set_markers(element_markers(self.ws.elements, beam, 0.0, beam, self.spectra_drawn()))
 
     def restyle(self):
         self.canvas.restyle()
@@ -939,6 +957,7 @@ class LineView(DocumentView):
         return ([sp], SpectrumPlotOptions(
             yscale="log" if self.spec.log_y else "linear", emin_kev=max(0.0, lo), emax_kev=hi,
             elements=list(els.zs), marker_lines="all" if els.all_lines else "main", show_legend=False,
+            peak_labels=els.label_markers(sp.hv_kv),
             peak_areas=self.spec.areas_on,
             labels=[self.spec.shown_name("sel", self.spectrum_what())],
             colors=[self.spec.shown_color("sel", "black")], line_width_pt=0.8,

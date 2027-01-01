@@ -3,8 +3,14 @@
 Method (peak stripping with trial fits, on the top-hat filtered spectrum of `core.fitnet`):
 
 1. Fit the elements found so far (none at the start) with their companion families and take the strongest peak of
-   what is left. Escape and sum peaks of the elements found are not peaks to explain, nor are the few-percent
-   residuals on the flanks of a huge fitted peak (the rules of the unexplained-peak check of `core.composition`).
+   what is left. Escape and sum peaks of the elements found are not peaks to explain: a peak standing AT the place
+   of one (counts of a peak of the detector width there, `_gauss_counts`, at SEEN_SIGMA or more, and not clearly
+   less than the same reading at the peak's own position: a peak centred beside the place is searched) and holding
+   no more than it can (an escape peak up to ESCAPE_MARGIN times its calculated size, `identify.escape_fraction`;
+   a sum peak up to a small share of its weaker parent). Nor are the few-percent residuals on the flanks of a huge
+   fitted peak: on the high side REL_NEIGHBOUR, on the low side (its tail) REL_NEIGHBOUR_TAIL for a line centred
+   up to NEAR_FWHM detector widths above and, below a peak from fitnet.LOW_LINE_KEV up, REL_NEIGHBOUR_FAR beyond
+   (`_scan`, which keeps what it sets aside and why).
 2. Every element whose line nearest that peak (its alpha line when it has one near, else a beta line) lies within
    half a detector width of it is tried: its line families
    are fitted with the elements already found. A candidate counts only when its main family (the element's default
@@ -26,7 +32,22 @@ Method (peak stripping with trial fits, on the top-hat filtered spectrum of `cor
    - when the peak is small and sits at the silicon K line (the detector's own fluorescence).
 5. Repeat until no peak is left above the threshold; then the elements whose main family ended below the threshold
    in the final fit are dropped. The peaks reported as left are those of the unexplained-peak check
-   (`composition.unexplained_peaks`) on the final fit.
+   (`composition.unexplained_peaks`) on the final fit and every other peak the search had to explain and did not
+   (that check starts at 0.6 keV and at four times MIN_SHARE: a peak between the two thresholds was searched,
+   found no element, and was in no list; the Composition tab reads this search, `composition.left_out`). Two kinds of such residual are not peaks to count as unexplained and
+   are only said in the report (`AutoId.unread`): below fitnet.LOW_LINE_KEV, where every fit leaves the shelf and
+   the shifts of the light-element lines, and at a line of a found element (line ratios and shapes are not
+   exact). On the standards nine spectra in ten have one or the other.
+6. What the search knows beyond the list is said (`AutoId.report`): per found element its reasons to look again
+   (`Identified.checks`: detected below CHECK_SIGMA; another element fitting the peak better, the kept one being
+   the simpler reading; a calculated escape peak, or a sum peak the spectrum allows, under its line) and its other
+   families seen; the escape peaks calculated from the found lines and the sum peaks standing in the final
+   residual, each with the counts seen there (`ArtefactPeak`; a sum peak with the pulse-pair time its size would
+   need, against the longest time the spectrum allows, `AutoId.pair_max_ns`); the peaks under MIN_SHARE of the
+   counts, named and not searched (`SmallPeak`). A found element whose line stands where a sum peak of two other
+   found lines falls may be that sum peak: the pairs it would form itself are left out of the bound its check is
+   made with (a line that is not there has no sum peak, and "nothing seen" at its pairs made the bound so short
+   that the element read clear and the real sum peaks read as too large).
 
 A map or a line scan is searched as its sum spectrum first, then in parts (`map_spectra`, `line_spectra`: blocks of
 pixels, stretches of the line) with everything found so far taken as known: a part only adds what the sum did not
@@ -57,7 +78,7 @@ from . import fitnet
 from . import lines as xlines
 from .composition import (ARTEFACT_MAX_SHARE, COMPANION_SIGMA, UNEXPLAINED_REL_NEIGHBOUR, UNEXPLAINED_SIGMA,
                           unexplained_peaks)
-from .identify import Candidate, candidates, escape_peaks, sum_peaks
+from .identify import Artefact, Candidate, candidates, escape_fraction, escape_peaks, sum_peaks
 from .spectrum import fwhm_ev
 
 PEAK_SIGMA = UNEXPLAINED_SIGMA  # a peak of the filtered residual must stand this many sigma out to be explained
@@ -69,6 +90,24 @@ NEIGHBOUR_FWHM = 3.0  # ... and not be a flank residual of a huge fitted peak wi
 # with 3.7 wt% F is 12 % of its O K: a real F K next to O K must stay visible.
 REL_NEIGHBOUR_TAIL = UNEXPLAINED_REL_NEIGHBOUR
 REL_NEIGHBOUR = 0.02
+# The tail fraction holds up to NEAR_FWHM widths below the big peak. Further down (to NEIGHBOUR_FWHM) a peak from
+# fitnet.LOW_LINE_KEV up leaves much less: with the true elements fitted, the standards kept at most 1.6 % of it
+# two widths or more below (2.8 % where a weak line of the same element sits), against 4 to 7 % below O K. With one
+# fraction for the whole reach, Al Kα at 7 % of a Si Kα three widths above it (130 sigma) was read as its tail.
+NEAR_FWHM = 2.0
+REL_NEIGHBOUR_FAR = 0.03
+# An escape peak explains a residual up to this many times its calculated size (`identify.escape_fraction`: the
+# measured ones were 0.8 to 1.2 times it on standards; the residual height is a rough measure of an area).
+ESCAPE_MARGIN = 2.0
+SEEN_SIGMA = 3.0  # an escape peak is listed when its calculated size reaches this many sigma of a peak there
+ESCAPE_CHECK_SHARE = 0.2  # an escape peak calculated at this share of a found line under it is said with the element
+# A sum peak that needs more than this many times the longest pair time the spectrum allows (`_pair_max_ns`) is said
+# to be something else, or not only a sum peak (a choice: on one map with five sum peaks free of any line their
+# times were within a factor 2.5 of each other, and within a factor 2 on a standard with three: one time for every
+# pair is an approximation, pairs of lines of higher energy need a little less).
+PAIR_TIME_FACTOR = 3.0
+CHECK_SIGMA = 15.0  # an element kept below this many sigma is listed as "to check" (a grade of the report, a choice)
+LEVEL_CHECK = "detected at "  # start of the reason that says so (it is about one detection, see `identify_many`)
 # A peak that can be a line of an element already found is held back when it is no larger than this fraction of
 # that element's fitted family: 1 for a line the fit models (its ratio to the alpha line is not known well: Ti Ll),
 # 0.2 for the weak lines the fit leaves out (Ba Lβ3, Lγ2,3). Choices of the search.
@@ -110,10 +149,94 @@ class Identified:
     line: str  # its name, "Cu Kα"
     where: str  # label of the spectrum it was found in
     given: bool = False  # not searched: given to the search as already known
+    also: list[str] = field(default_factory=list)  # its other families seen in the final fit ("Cu L")
+    checks: list[str] = field(default_factory=list)  # reasons to look at it again, in words; empty: clear
+    tags: list[str] = field(default_factory=list)  # the same reasons in a word or two each ("11 σ", "or Mo")
+
+    @property
+    def tagged(self) -> str:
+        """'S (or Mo)': the symbol with its short reasons."""
+        return symbol(self.z) + (f" ({', '.join(self.tags)})" if self.tags else "")
 
     @property
     def significance(self) -> float:
         return self.net / self.sigma if self.sigma > 0 else float("nan")
+
+
+@dataclass
+class ArtefactPeak:
+    """An escape or sum peak of found lines, with what the final fit leaves at its place."""
+    kind: str  # "escape" | "sum"
+    label: str  # "S Kα esc", "O Kα ×2"
+    key: str  # identify.Artefact.key: the name a label on it is kept by
+    energy_kev: float
+    seen: float  # counts of a peak of the detector width there, in the residual of the final fit
+    sigma: float  # counting noise of `seen`
+    calculated: float | None  # escape peak: counts calculated from its parent line; None for a sum peak
+    pair_time_ns: float | None  # sum peak: pulse-pair time its size would need (`_pair_time_ns`); None: not known
+    on: str  # a line of a found element at the same place ("": none)
+    where: str
+    on_fitted: bool = False  # that line is one the fit models: the counts of the artefact are inside its peak
+    pair_max_ns: float | None = None  # sum peak: the longest pair time the other pairs of the spectrum allow
+
+    @property
+    def free(self) -> bool:
+        """No line of a found element at its place: what is seen there is the peak itself."""
+        return not self.on
+
+    def text(self) -> str:
+        t = f"{self.label:<16} {self.energy_kev:6.3f} keV   "
+        if self.on and self.on_fitted:  # nothing is left to see: the fit counted it with the line
+            if self.calculated is not None:
+                return t + f"calculated {self.calculated:.0f} counts, counted inside the fitted {self.on} peak"
+            return t + f"at {self.on}: cannot be told from it"
+        if self.calculated is not None:
+            t += f"calculated {self.calculated:.0f} counts, "
+        t += f"seen {self.seen:.0f} ± {self.sigma:.0f}"
+        if self.more_than_escape:
+            t += f": more than an escape peak (one is taken up to {ESCAPE_MARGIN:g} times its calculated size)"
+        if self.pair_time_ns is not None and self.seen > 0:
+            t += f" (needs a pair time of {time_text(self.pair_time_ns)}"
+            if self.too_large:
+                t += f", the spectrum allows {time_text(self.pair_max_ns)}: not a sum peak, or not only"
+            t += ")"
+        if self.on:
+            t += f"; {self.on}, a weak line the fit does not model, falls there too"
+        return t
+
+    @property
+    def more_than_escape(self) -> bool:
+        """The place of an escape peak, free of the found elements' lines, where more stands than it can hold."""
+        return (self.kind == "escape" and self.calculated is not None and not self.on
+                and self.seen > ESCAPE_MARGIN * self.calculated + SEEN_SIGMA * self.sigma)
+
+    @property
+    def too_large(self) -> bool:
+        """A sum peak whose size needs a pair time beyond what the other pairs of the spectrum allow."""
+        return (self.pair_time_ns is not None and self.pair_max_ns is not None
+                and self.pair_time_ns > PAIR_TIME_FACTOR * self.pair_max_ns)
+
+
+def time_text(ns: float) -> str:
+    return f"{ns:.0f} ns" if ns < 1000 else f"{ns / 1000:.3g} µs" if ns < 1e6 else f"{ns / 1e6:.3g} ms"
+
+
+@dataclass
+class SmallPeak:
+    """A peak of the final residual above PEAK_SIGMA and under MIN_SHARE of the counts: named, not searched."""
+    energy_kev: float
+    significance: float
+    share: float
+    could_be: list[str]  # alpha lines of elements not found within half a detector width ("Ca Kα")
+    could_be_z: list[int]
+    line_of_found: str  # a weak line of a found element at the same place ("": none)
+    where: str
+
+    def text(self) -> str:
+        names = list(self.could_be) + ([f"a weak line of a found element ({self.line_of_found})"]
+                                       if self.line_of_found else [])
+        return (f"{self.energy_kev:.2f} keV  {self.significance:.0f} sigma, {100 * self.share:.2g} % of the counts"
+                + (":  " + " or ".join(names) if names else ":  no alpha line within half a detector width"))
 
 
 @dataclass
@@ -127,6 +250,15 @@ class AutoId:
     spectra: list[str] = field(default_factory=list)  # labels of the spectra searched
     independent: bool = False  # several spectra searched each on its own (else: the first, then its parts)
     method: str = METHOD
+    artefacts: list[ArtefactPeak] = field(default_factory=list)  # escape and sum peaks of the found lines
+    small: list[SmallPeak] = field(default_factory=list)  # peaks under MIN_SHARE of the counts: named, not searched
+    left_at: dict[float, str] = field(default_factory=dict)  # energy of a peak left -> the escape or sum peak there
+    # residual searched without result and not counted as unexplained: (energy keV, the line of a found element
+    # there, or "" below fitnet.LOW_LINE_KEV, spectrum label)
+    unread: list[tuple[float, str, str]] = field(default_factory=list)
+    pair_max_ns: float | None = None  # longest pulse-pair time the (first) spectrum allows; None: no pair to tell
+    # (spectra searched each on their own: None, each sum peak carries the bound of its spectrum)
+    no_live_time: bool = False  # a spectrum without a recorded live time: no pair time can be given for it
 
     def _hold(self, z: int, text: str):
         self.possible.append(text)
@@ -151,8 +283,12 @@ class AutoId:
                + (" (each on its own)" if many and self.independent
                   else f" ({self.spectra[0]} first, then its parts)" if many else f" ({self.spectra[0]})"
                   if self.spectra else ""), ""]
-        out.append("Found")
         rows = sorted(self.found, key=lambda f: f.z)
+        clear, check = self.clear, self.to_check
+        if check:  # the conclusion first: what stands, what to look at again
+            out += ["Clear:    " + (", ".join(symbol(f.z) for f in clear) or "none"),
+                    "To check: " + ", ".join(f.tagged for f in check), ""]
+        out.append("Found")
         if not rows:
             out.append("  nothing above the thresholds")
         for f in rows:
@@ -162,13 +298,40 @@ class AutoId:
             else:
                 out.append(f"  {symbol(f.z):<3} {f.line:<8} {f.energy_kev:6.3f} keV   {f.family} net "
                            f"{f.net:.0f} ± {f.sigma:.0f} counts ({f.significance:.0f} sigma){where}")
+                if f.also:
+                    out.append(f"        also seen: {', '.join(f.also)}")
+                if f.checks:
+                    out.append(f"        to check: {'; '.join(f.checks)}")
         for title, items in (("Possible, not marked", self.possible), ("Doubts", self.doubts),
                              ("Tried and dropped", self.dropped)):
             if items:
                 out += ["", title] + [f"  {t}" for t in items]
         if self.left:
-            out += ["", "Peaks nothing explains"] + [f"  {e:.2f} keV" + (f"  [{w}]" if many else "")
-                                                   for e, w in self.left]
+            out += ["", "Peaks nothing explains"]
+            for e, w in self.left:
+                at = self.left_at.get(round(e, 3), "")
+                out.append(f"  {e:.2f} keV" + (f"  [{w}]" if many else "") + (f"   where {at} falls" if at else ""))
+        if self.unread:
+            low = list(dict.fromkeys(f"{e:.2f}" for e, name, _ in self.unread if not name))
+            at = list(dict.fromkeys(f"{e:.2f} keV at {name}" for e, name, _ in self.unread if name))
+            out += ["", "Residual of the fit searched without result, not counted as a peak"]
+            if low:
+                out.append(f"  below {fitnet.LOW_LINE_KEV:g} keV (the shelf and the shifts of the light-element "
+                           f"lines): {', '.join(low)} keV")
+            if at:
+                out.append(f"  at a line of a found element (line ratios and shapes are not exact): {', '.join(at)}")
+        if self.artefacts:
+            out += ["", "Escape and sum peaks of the found lines (not elements)"]
+            out += [f"  {a.text()}" + (f"  [{a.where}]" if many and (self.independent or a.where != self.spectra[0])
+                                       else "") for a in sorted(self.artefacts, key=lambda a: a.energy_kev)]
+            out += ["  An escape peak is calculated from its parent line (silicon detector). The size of a sum peak",
+                    "  cannot be: the pulse-pair time of the pulse processor is not in the file. The time each one",
+                    "  would need is given (mean count rate). One setting gives about one time for every pair of",
+                    "  lines, and what is seen where the other pairs fall bounds it" + self._pair_bound_text()]
+        if self.small:
+            out += ["", f"Small peaks, not searched (under {100 * MIN_SHARE:g} % of the counts)"]
+            out += [f"  {s.text()}" + (f"  [{s.where}]" if many else "")
+                    for s in sorted(self.small, key=lambda s: s.energy_kev)]
         missing = self.not_found(marked)
         if missing:
             out += ["", "Marked before the search, not found by it",
@@ -180,6 +343,16 @@ class AutoId:
                 "sample can hold."]
         return "\n".join(out)
 
+    def _pair_bound_text(self) -> str:
+        if self.pair_max_ns is not None:
+            return f": at most {time_text(self.pair_max_ns)} here."
+        by = {a.where: a.pair_max_ns for a in self.artefacts if a.pair_max_ns is not None}
+        if by:  # spectra searched each on their own: one bound per spectrum
+            return ": at most " + ", ".join(f"{time_text(t)} [{w}]" for w, t in by.items()) + "."
+        if self.no_live_time:
+            return " (the live time is not recorded: no time can be given)."
+        return " (no pair to tell here)."
+
     @property
     def zs(self) -> list[int]:
         return sorted(f.z for f in self.found)
@@ -188,9 +361,20 @@ class AutoId:
     def new(self) -> list[Identified]:
         return sorted((f for f in self.found if not f.given), key=lambda f: f.z)
 
+    @property
+    def to_check(self) -> list[Identified]:
+        """Found elements with a reason to look at them again (`Identified.checks`), by atomic number."""
+        return [f for f in self.new if f.checks]
+
+    @property
+    def clear(self) -> list[Identified]:
+        return [f for f in self.new if not f.checks]
+
     def summary(self) -> str:
         new = self.new
         parts = [("found " + ", ".join(symbol(f.z) for f in new)) if new else "no new element found"]
+        if self.to_check:
+            parts.append("to check: " + ", ".join(f.tagged for f in self.to_check))
         if self.left:
             parts.append(f"{len(self.left)} peak{'s' if len(self.left) > 1 else ''} not explained ("
                          + ", ".join(f"{e:.2f} keV" for e, _ in self.left[:4]) + ")")
@@ -203,10 +387,24 @@ class AutoId:
     def record(self) -> dict:
         return {"method": self.method, "spectra": list(self.spectra),
                 "found": [{"element": symbol(f.z), "family": f.family, "net_counts": f.net, "sigma": f.sigma,
-                           "matched_line": f.line, "line_kev": f.energy_kev, "spectrum": f.where, "given": f.given}
+                           "matched_line": f.line, "line_kev": f.energy_kev, "spectrum": f.where, "given": f.given,
+                           "also_seen": list(f.also), "to_check": list(f.checks)}
                           for f in sorted(self.found, key=lambda f: f.z)],
                 "doubts": list(self.doubts), "possible_not_kept": list(self.possible), "dropped": list(self.dropped),
-                "peaks_left": [{"energy_kev": e, "spectrum": w} for e, w in self.left],
+                "peaks_left": [{"energy_kev": e, "spectrum": w, "escape_or_sum_peak_there": self.left_at.get(
+                    round(e, 3), "")} for e, w in self.left],
+                "residual_not_read": [{"energy_kev": e, "line_of_found_element": name, "spectrum": w}
+                                      for e, name, w in self.unread],
+                "pair_time_max_ns": self.pair_max_ns,
+                "escape_and_sum_peaks": [{"kind": a.kind, "peak": a.label, "energy_kev": a.energy_kev,
+                                          "seen_counts": a.seen, "sigma": a.sigma,
+                                          "calculated_counts": a.calculated, "pair_time_ns": a.pair_time_ns,
+                                          "pair_time_max_ns": a.pair_max_ns,
+                                          "under_line": a.on, "spectrum": a.where} for a in self.artefacts],
+                "small_peaks_not_searched": [{"energy_kev": s.energy_kev, "significance": s.significance,
+                                              "share_of_counts": s.share, "could_be": list(s.could_be),
+                                              "line_of_found_element": s.line_of_found, "spectrum": s.where}
+                                             for s in self.small],
                 "line_energies": xlines.SOURCE}
 
 
@@ -219,21 +417,146 @@ def _chi2(r: fitnet.FitResult) -> float:
     return float(np.sum((r.filtered[m] - r.model[m]) ** 2 / r.filtered_var[m]))
 
 
-def _peaks(spec: Spectrum, r: fitnet.FitResult, zs, beam: float) -> list[tuple[float, float, float]]:
-    """(significance, energy keV, rough share of the spectrum's counts) of the peaks left in the filtered residual
-    of a fit, strongest first."""
+@dataclass
+class _Residual:
+    """A peak of the filtered residual of a fit, and why the search does not try to explain it ("" when it does)."""
+    significance: float
+    energy_kev: float
+    share: float  # rough share of the spectrum's counts
+    why: str = ""  # "artefact" (an escape or sum peak of the found lines), "flank" (of a huge fitted peak), "small"
+    artefact: Artefact | None = None
+
+
+def _line_counts(r: fitnet.FitResult, ln: xlines.Line) -> float | None:
+    """Fitted counts of one line: the net of its family times the weight of the line in it. None when the family
+    is not in the fit or does not hold the line."""
+    f = next((x for x in r.families if (x.z, x.family) == (ln.z, ln.family) and np.isfinite(x.net)), None)
+    w = next((w for label, _, w in f.lines if label == ln.label), None) if f is not None else None
+    return None if w is None else max(float(f.net), 0.0) * float(w)
+
+
+def _escape_counts(r: fitnet.FitResult, a: Artefact) -> float | None:
+    """Calculated counts of an escape peak: the fitted counts of its parent line (what stayed in the peak) times
+    k / (1 - k), k = `identify.escape_fraction`. None when the parent line is not in the fit."""
+    n = _line_counts(r, a.parents[0])
+    k = escape_fraction(a.parents[0].energy_kev)
+    return None if n is None else n * k / (1 - k)
+
+
+def _pair_time_ns(spec: Spectrum, r: fitnet.FitResult, a: Artefact, counts: float) -> float | None:
+    """Pulse-pair time a sum peak of this size would need. Photons of two lines arrive at random at the rates
+    N_a / T and N_b / T (T: live time); a second photon within tau of a first one is recorded as one event of their
+    summed energy, so the sum peak holds A = k tau N_a N_b / T counts, k = 1 for a line with itself and 2 for two
+    lines (either order). tau = A T / (k N_a N_b), for the mean count rate of the spectrum (a map whose rate varies
+    piles up more than its mean rate says). None when a parent line is not in the fit or the live time is not
+    recorded. Coincidence (sum) peaks: Goldstein et al., Scanning Electron Microscopy and X-ray Microanalysis
+    (4th ed., Springer 2018), ch. 16."""
+    na, nb = (_line_counts(r, ln) for ln in a.parents)
+    t = float(spec.live_time_s) if spec.live_time_s and spec.live_time_s > 0 else None
+    if not na or not nb or t is None or not counts > 0:
+        return None
+    return 1e9 * counts * t / ((1 if a.parents[0] == a.parents[1] else 2) * na * nb)
+
+
+def _pair_max_ns(spec: Spectrum, r: fitnet.FitResult, zs, beam: float, without=()) -> float | None:
+    """Longest pulse-pair time the spectrum allows. One time holds for every pair of lines, so each pair of found
+    alpha lines whose sum falls free of the found elements' lines (none within 1.5 detector widths) bounds it by
+    what stands there: the counts seen, or 0 when negative, plus SEEN_SIGMA sigma. The smallest bound is returned;
+    None when no pair is free or no live time is recorded. Other elements' lines at a pair only loosen its bound.
+    A place gives no bound where nothing can be read: on the flank of a strong fitted line, or where the residual
+    is clearly negative.
+    `without`: found elements whose pairs do not count (an element that may itself be a sum peak: if it is one,
+    its line is not there and nothing stands at its pairs, which says nothing about the pair time)."""
+    bounds = []
+    e, centre = r.energy_kev, _centres(r)
+    for a in sum_peaks([z for z in zs if z not in without], beam):
+        w = fwhm_ev(spec, max(a.energy_kev, 0.1)) / 1000
+        if any(_shared_with(spec, a.energy_kev + d, zs, beam) is not None for d in (-w, 0.0, w)):
+            continue
+        # On the flank of a strong fitted line (the rule of the residual scan) a peak of the size of the bound
+        # would not be seen: the refined width and position of that line take up part of it (a sum peak of 1800
+        # counts 2.2 widths below a line of a million read 750). Such a place gives no bound.
+        k = int(np.argmin(np.abs(e - a.energy_kev)))
+        if not r.fitted[k] or (r.filtered[k] - r.model[k] + SEEN_SIGMA * np.sqrt(r.filtered_var[k])
+                               <= _flank_height(spec, r, centre, a.energy_kev)):
+            continue
+        got, sg = _gauss_counts(spec, r, a.energy_kev)
+        # A place where the residual is clearly negative is a misfit of the neighbouring lines (the foot of a strong
+        # peak): nothing can be read there. Taken as "no counts", one such place bounded the pair time of a
+        # standard five times too short, and its real sum peak then read as too large for one.
+        if np.isfinite(got) and sg > 0 and got >= -SEEN_SIGMA * sg:
+            t = _pair_time_ns(spec, r, a, max(got, 0.0) + SEEN_SIGMA * sg)
+            if t is not None:
+                bounds.append(t)
+    return min(bounds, default=None)
+
+
+def _centres(r: fitnet.FitResult) -> np.ndarray:
+    """Channels where the fitted model peaks: the place of a line. The rising side of a line centred further up
+    is not one."""
+    centre = np.zeros(len(r.energy_kev), dtype=bool)
+    centre[1:-1] = (r.model[1:-1] > 0) & (r.model[1:-1] >= r.model[:-2]) & (r.model[1:-1] > r.model[2:])
+    return centre
+
+
+def _flank_height(spec: Spectrum, r: fitnet.FitResult, centre: np.ndarray, ek: float) -> float:
+    """Height of the filtered residual up to which a peak at ek is the flank of a stronger fitted peak (the three
+    fractions of step 1 of the module text)."""
+    e = r.energy_kev
+    w = fwhm_ev(spec, max(ek, 0.1)) / 1000
+    near = (e > ek) & (e <= ek + NEAR_FWHM * w)
+    far = (e > ek + NEAR_FWHM * w) & (e <= ek + NEIGHBOUR_FWHM * w)
+    below = (e < ek) & (e >= ek - NEIGHBOUR_FWHM * w)
+    # near: the lines CENTRED there. The highest channel of the window was, for a line centred just beyond it, the
+    # rising side of that line: the fraction of a near neighbour then reached 2.4 widths
+    height = max(REL_NEIGHBOUR_TAIL * float(np.max(r.model[near & centre], initial=0.0)),
+                 REL_NEIGHBOUR * float(np.max(r.model[below], initial=0.0)))
+    if far.any():
+        kf = np.flatnonzero(far)[int(np.argmax(r.model[far]))]
+        share = REL_NEIGHBOUR_FAR if e[kf] >= fitnet.LOW_LINE_KEV else REL_NEIGHBOUR_TAIL
+        height = max(height, share * float(max(r.model[kf], 0.0)))
+    return height
+
+
+def _gauss_counts(spec: Spectrum, r: fitnet.FitResult, energy_kev: float) -> tuple[float, float]:
+    """(counts, counting sigma) of a peak of the detector width at an energy, read from the filtered residual of a
+    fit taken as known: least squares of the residual on the filtered Gaussian, over the channels of its centre
+    (as `fitnet._support`); the energy axis and the width are those the fit refined. NaN when the place is outside
+    the fitted range."""
+    h = fitnet.top_hat(spec)
+    sh = (r.refined.get("offset_ev", 0.0) / 1000, r.refined.get("gain_rel", 0.0))
+    col = np.convolve(fitnet.reference(spec, (("", float(energy_kev), 1.0),), sh,
+                                       r.refined.get("fwhm2_add_ev2", 0.0)), h, mode="same")
+    top = float(np.max(col[r.fitted], initial=0.0))
+    if not top > 0:
+        return float("nan"), float("nan")
+    m = np.where(r.fitted & (col >= 0.5 * top), col / r.filtered_var, 0.0)
+    den = float(np.sum(m * col))
+    g = np.convolve(m, h[::-1], mode="same") / den
+    counts = np.maximum(np.asarray(spec.counts, dtype=np.float64), 0.0)
+    return float(np.sum(m * (r.filtered - r.model)) / den), float(np.sqrt(np.sum(g * g * counts)))
+
+
+def _scan(spec: Spectrum, r: fitnet.FitResult, zs, beam: float) -> list[_Residual]:
+    """Every peak of the filtered residual of a fit above PEAK_SIGMA, with why it is set aside when it is (the
+    rules of step 1 of the module text), in energy order."""
     e = r.energy_kev
     res = np.where(r.fitted, r.filtered - r.model, 0.0)
     sig = np.sqrt(r.filtered_var)
     ok = r.fitted & (e >= EMIN_KEV)
     wc = r.kernel_channels[0]
     total = float(np.sum(spec.counts))
+    centre = _centres(r)
     artefacts = []
     for a in escape_peaks(zs, beam) + sum_peaks(zs, beam):
-        nets = [r.net_of(ln.z) for ln in a.parents]
-        parent = min((f.net for f in nets if f is not None and np.isfinite(f.net)), default=0.0)
-        artefacts.append((a.energy_kev, 1.5 * fwhm_ev(spec, max(a.energy_kev, 0.1)) / 1000,
-                          ARTEFACT_MAX_SHARE * max(parent, 0.0)))
+        # of the parent LINE, not of its element's main family: Ti Lα ×2 cannot hold a share of the Ti K counts.
+        # A line whose family is not in the fit was not seen: no escape or sum peak of it either.
+        if a.kind == "escape":
+            cap = ESCAPE_MARGIN * (_escape_counts(r, a) or 0.0)
+        else:
+            cap = ARTEFACT_MAX_SHARE * min(_line_counts(r, ln) or 0.0 for ln in a.parents)
+        if cap > 0:
+            artefacts.append((a, 1.5 * fwhm_ev(spec, max(a.energy_kev, 0.1)) / 1000, cap))
     out = []
     i, n = 0, len(e)
     while i < n:
@@ -247,17 +570,193 @@ def _peaks(spec: Spectrum, r: fitnet.FitResult, zs, beam: float) -> list[tuple[f
         i = j + 1
         ek = float(e[k])
         area = float(res[k]) * wc  # order of magnitude: a peak of area A filtered by the top-hat peaks near A / width
-        if any(abs(ek - ex) <= tol and area <= cap for ex, tol, cap in artefacts):
+        peak = _Residual(float(res[k] / sig[k]), ek, area / total)
+        out.append(peak)
+        # An escape or sum peak: a peak standing AT its place, with no more counts than it can hold. Counts of a
+        # peak of the detector width there, not the height of the filtered residual: that height times the kernel
+        # width is 0.8 of the counts near 3 keV and 0.4 near 8 keV, so the caps were that much wider than written;
+        # and a peak beside the place (within the 1.5 widths of the match) reads as nothing or less at the place:
+        # it is not the escape or sum peak, and was set aside as one and then listed nowhere
+        # ... nor is a peak that reads clearly more at its own position than at the place: it is centred beside it,
+        # and the part of it read at the place can pass under the cap (a chlorine K peak 0.8 widths below a sum
+        # place of a real map was set aside as that sum peak, and chlorine lost from the sum spectrum).
+        hit = None
+        here = _gauss_counts(spec, r, ek)[0]
+        for a, _, cap in sorted((x for x in artefacts if abs(ek - x[0].energy_kev) <= x[1]),
+                                key=lambda x: abs(x[0].energy_kev - ek)):
+            got, sg = _gauss_counts(spec, r, a.energy_kev)
+            if (np.isfinite(got) and sg > 0 and SEEN_SIGMA * sg <= got <= cap + SEEN_SIGMA * sg
+                    and not here - got > SEEN_SIGMA * sg):
+                hit = a
+                break
+        if hit is not None:
+            peak.why, peak.artefact = "artefact", hit
             continue
-        reach = NEIGHBOUR_FWHM * fwhm_ev(spec, max(ek, 0.1)) / 1000
-        above, below = (e > ek) & (e <= ek + reach), (e < ek) & (e >= ek - reach)
-        if (res[k] <= REL_NEIGHBOUR_TAIL * float(np.max(r.model[above], initial=0.0))
-                or res[k] <= REL_NEIGHBOUR * float(np.max(r.model[below], initial=0.0))):
+        if res[k] <= _flank_height(spec, r, centre, ek):
+            peak.why = "flank"
+        elif not area > MIN_SHARE * total:
+            peak.why = "small"
+    return out
+
+
+def _peaks(spec: Spectrum, r: fitnet.FitResult, zs, beam: float) -> list[tuple[float, float, float]]:
+    """(significance, energy keV, rough share of the spectrum's counts) of the peaks left in the filtered residual
+    of a fit that the search has to explain, strongest first."""
+    return sorted(((p.significance, p.energy_kev, p.share) for p in _scan(spec, r, zs, beam) if not p.why),
+                  reverse=True)
+
+
+def _describe(spec: Spectrum, r: fitnet.FitResult, zs, beam: float, out: "AutoId", alternatives: dict,
+              held_at=()):
+    """What the search knows beyond its list, from the final fit `r` of the found elements `zs` (step 6 of the
+    module text): fills `out.artefacts`, `out.small`, `out.left_at` and the `also` / `checks` of `out.found`, and
+    completes `out.left`. `held_at`: energies of the peaks a possible element was named for."""
+    where = spec.label
+
+    def half(ek):
+        return fwhm_ev(spec, max(ek, 0.1)) / 2000
+
+    def line_of_found(ek):  # (name, the fit models it) of a found element's line at an energy
+        s = _shared_with(spec, ek, zs, beam)
+        return (s[0], bool(s[3])) if s is not None else ("", False)
+
+    scan = _scan(spec, r, zs, beam)
+    escapes = [(a, _escape_counts(r, a)) for a in escape_peaks(zs, beam)]
+    # Every peak the search had to explain and did not is said. The check of `composition.unexplained_peaks` has
+    # higher thresholds (from 0.6 keV, 0.2 % of the counts): a peak under them was searched, found no element, and
+    # was in no list. A peak a possible element was named for is said there.
+    # Not every such residual is a peak, though: below fitnet.LOW_LINE_KEV a fit leaves the shelf and the shifts
+    # of the light-element lines, and at a line of a found element its ratio and shape are not exact. Those are
+    # said as what they are (`AutoId.unread`), not as peaks nothing explains.
+    for p in scan:
+        w = 2 * half(p.energy_kev)
+        if p.why or any(abs(p.energy_kev - e0) <= w for e0 in [*held_at, *(e0 for e0, _ in out.left)]):
             continue
-        if not area > MIN_SHARE * total:
+        name = line_of_found(p.energy_kev)[0]
+        if p.energy_kev < fitnet.LOW_LINE_KEV:
+            out.unread.append((p.energy_kev, "", where))
+        elif name:
+            out.unread.append((p.energy_kev, name, where))
+        else:
+            out.left.append((p.energy_kev, where))
+    out.left.sort()
+    # Sum peaks. A found element whose line stands where a sum peak of two other found lines falls may be that sum
+    # peak; its own pairs are then left out of the bound (see `_pair_max_ns`), for its check and, when the check
+    # holds, for the spectrum.
+    own: dict[int, tuple[str, float]] = {}  # found element -> (label of its matched line, fitted counts of it)
+    on_sum: dict[int, list[Artefact]] = {}  # found element -> the sum peaks of the others that fall on that line
+    for f in out.found:
+        label = f.line.split(" ", 1)[1]
+        ln = xlines.line_by_label(f.z, label)
+        counts = _line_counts(r, ln) if ln is not None and not f.given else None
+        if not counts:
             continue
-        out.append((float(res[k] / sig[k]), ek, area / total))
-    return sorted(out, reverse=True)
+        own[f.z] = (label, counts)
+        at = [a for a in sum_peaks([z for z in zs if z != f.z], beam)
+              if abs(a.energy_kev - f.energy_kev) <= half(f.energy_kev)]
+        if at:
+            on_sum[f.z] = at
+    # The pair time each would need for all of its line, and the bound. The bound starts from the pairs of the
+    # elements standing at no sum place. An element it clears (no sum peak of the others can be ESCAPE_CHECK_SHARE
+    # of its line) is a real line: its pairs count from then on, and the shorter bound is tried on the rest, until
+    # nothing changes. Leaving out for good every element at a sum place gave a bound tens of times too long on
+    # standards where most major lines stand at one (the sum of two weak lines falls on a strong line), and
+    # certified elements then read as possible sum peaks.
+    needs = {z: [(a, t) for a in at if (t := _pair_time_ns(spec, r, a, own[z][1])) is not None]
+             for z, at in on_sum.items()}
+    doubted, bound = set(on_sum), None
+    while doubted:
+        bound = _pair_max_ns(spec, r, zs, beam, without=doubted)
+        cleared = set() if bound is None else {z for z in doubted
+                                               if all(bound < ESCAPE_CHECK_SHARE * t for _a, t in needs[z])}
+        if not cleared:
+            break
+        doubted -= cleared
+    maybe_sum: dict[int, list[tuple[Artefact, float]]] = {}
+    for z in doubted:
+        at = [(a, t) for a, t in needs[z] if bound is not None and bound >= ESCAPE_CHECK_SHARE * t]
+        if at:
+            maybe_sum[z] = at
+    out.pair_max_ns = pair_max = _pair_max_ns(spec, r, zs, beam, without=set(maybe_sum))
+    if not (spec.live_time_s and spec.live_time_s > 0):
+        out.no_live_time = True
+    listed = set()
+    for a, calc in escapes:  # the escape peaks large enough to be seen
+        got, sg = _gauss_counts(spec, r, a.energy_kev)
+        if calc is None or not (np.isfinite(sg) and sg > 0) or calc < SEEN_SIGMA * sg:
+            continue
+        listed.add(a.key)
+        on, on_fitted = line_of_found(a.energy_kev)
+        out.artefacts.append(ArtefactPeak("escape", a.label, a.key, a.energy_kev, got, sg, calc, None, on, where,
+                                          on_fitted))
+    for p in scan:  # the residual peaks the search set aside as an escape or sum peak
+        a = p.artefact
+        if a is None or a.key in listed:
+            continue
+        listed.add(a.key)
+        got, sg = _gauss_counts(spec, r, a.energy_kev)
+        on, on_fitted = line_of_found(a.energy_kev)
+        # a sum peak is listed where a peak stands at its place, away from the lines the fit holds (a residual
+        # there is the misfit of that line: nothing to read)
+        if not np.isfinite(got) or (a.kind == "sum" and (on_fitted or got < SEEN_SIGMA * sg)):
+            continue
+        out.artefacts.append(ArtefactPeak(a.kind, a.label, a.key, a.energy_kev, got, sg,
+                                          _escape_counts(r, a) if a.kind == "escape" else None,
+                                          _pair_time_ns(spec, r, a, got) if a.kind == "sum" else None,
+                                          on, where, on_fitted, pair_max if a.kind == "sum" else None))
+        # Too large for a sum peak in this spectrum, and no weak line of a found element there: a peak nothing
+        # explains, counted as one (the remark on its line of the report alone was easy to miss). It was set
+        # aside by the search and no element was tried for it: the analyst decides. From LOW_LINE_KEV up, as for
+        # the other residual peaks (below it the residual is the shelf of the light-element lines).
+        if out.artefacts[-1].too_large and not on and a.energy_kev >= fitnet.LOW_LINE_KEV and not any(
+                abs(a.energy_kev - e0) <= half(a.energy_kev) for e0, _ in out.left):
+            out.left.append((a.energy_kev, where))
+    out.left.sort()
+    every = [a for a, _ in escapes] + sum_peaks(zs, beam)
+    for ek, _ in out.left:  # a peak left where an escape or sum peak falls: named, the analyst decides
+        a = min((a for a in every if abs(a.energy_kev - ek) <= half(ek)), key=lambda a: abs(a.energy_kev - ek),
+                default=None)
+        if a is not None:
+            out.left_at[round(ek, 3)] = f"{a.label} ({a.energy_kev:.3f} keV)"
+    for p in scan:
+        if p.why != "small":
+            continue
+        cands = [c for c in candidates(p.energy_kev, beam, half(p.energy_kev), limit=12)
+                 if c.line.rank == 1 and c.z not in zs and c.z not in NOT_SEARCHED
+                 and fitnet.default_family(c.z, beam) is not None][:3]
+        out.small.append(SmallPeak(p.energy_kev, p.significance, p.share, [c.line.name for c in cands],
+                                   [c.z for c in cands], line_of_found(p.energy_kev)[0], where))
+    for f in out.found:
+        if f.given:
+            continue
+        f.also = [x.name for x in r.families if x.z == f.z and x.family != f.family and np.isfinite(x.net)
+                  and x.sigma > 0 and x.net >= fitnet.COMPANION_MIN_SIGMA * x.sigma]
+        if f.significance < CHECK_SIGMA:
+            f.checks.append(f"{LEVEL_CHECK}{f.significance:.0f} sigma (clear from {CHECK_SIGMA:g})")
+            f.tags.append(f"{f.significance:.0f} σ")
+        others = alternatives.get(f.z)
+        if others:
+            f.checks.append(f"{' or '.join(others)} fit{'s' if len(others) == 1 else ''} the peak better; {f.line} "
+                            f"was kept as the simpler reading (a K line before an L line before an M line)")
+            f.tags.append("or " + "/".join(dict.fromkeys(name.split(" ")[0] for name in others)))
+        if f.z not in own:
+            continue
+        label, counts = own[f.z]
+        for a, calc in escapes:
+            if (calc and abs(a.energy_kev - f.energy_kev) <= half(f.energy_kev)
+                    and calc >= ESCAPE_CHECK_SHARE * counts):
+                f.checks.append(f"{a.label} is calculated at {100 * calc / counts:.0f} % of its {label} peak "
+                                f"({calc:.0f} counts)")
+                f.tags.append("escape peak")
+        for a, need in maybe_sum.get(f.z, ()):
+            f.checks.append(f"up to {100 * min(bound / need, 1.0):.0f} % of its {label} peak can be the sum peak "
+                            f"{a.label}, which falls on it (pair time at most {time_text(bound)} in this spectrum, "
+                            f"from the other pairs of lines)")
+            f.tags.append("sum peak?")
+        if out.no_live_time and f.z in on_sum:  # cannot be sized: said, not passed over
+            f.checks.append(f"its {label} peak stands where the sum peak {on_sum[f.z][0].label} falls, and the live "
+                            f"time is not recorded: how much of it a sum peak can be is not known")
+            f.tags.append("sum peak?")
 
 
 def _candidates(spec: Spectrum, ek: float, beam: float, zs) -> list:
@@ -425,8 +924,15 @@ def identify(spec: Spectrum, given=(), cancelled=None) -> AutoId:
     given = sorted({int(z) for z in given if fitnet.default_family(int(z), beam) is not None})
     zs: list[int] = list(given)
     matched: dict[int, xlines.Line] = {}
+    alternatives: dict[int, list[str]] = {}  # found element -> the lines of other elements that fit the peak better
     si_ka = xlines.line_by_label(14, "Kα")
     skip: list[tuple[float, float]] = []  # (energy, tolerance) of the peaks already looked at
+    held_at: list[float] = []  # peaks a possible element was named for: said there, not again as unexplained
+
+    def hold(z: int, text: str):
+        out._hold(z, text)
+        held_at.append(ek)
+
     for _ in range(4 * MAX_ELEMENTS):
         if cancelled is not None and cancelled():
             break
@@ -460,31 +966,31 @@ def identify(spec: Spectrum, given=(), cancelled=None) -> AutoId:
                 rt, detected = _trial(spec, zs, c, beam)
                 if detected and not (ek >= fitnet.LOW_LINE_KEV and before > 0
                                      and _residual_at(rt, ek) > EXPLAIN_MAX * before):
-                    out._hold(c.z, f"peak at {ek:.2f} keV: {c.line.name} possible (not marked: only its β line "
-                                   f"is at this peak; its {alpha.label} line at {alpha.energy_kev:.2f} keV would "
-                                   f"lie under {hiding})")
+                    hold(c.z, f"peak at {ek:.2f} keV: {c.line.name} possible (not marked: only its β line "
+                               f"is at this peak; its {alpha.label} line at {alpha.energy_kev:.2f} keV would "
+                               f"lie under {hiding})")
             continue
         close = [c for g, c in tried if g >= DOUBT_RATIO * tried[0][0]]
         best = min(close, key=lambda c: (_FAMILY_ORDER[c.line.family], abs(c.delta_kev)))
         if best.z in off_axis:
             far = off_axis[best.z]
-            out._hold(best.z, f"peak at {ek:.2f} keV: {best.line.name} possible (not marked: its main line "
-                              f"{far.label} at {far.energy_kev:.2f} keV is outside the acquired energy range, so the "
-                              f"element cannot be confirmed)")
+            hold(best.z, f"peak at {ek:.2f} keV: {best.line.name} possible (not marked: its main line "
+                         f"{far.label} at {far.energy_kev:.2f} keV is outside the acquired energy range, so the "
+                         f"element cannot be confirmed)")
             continue
         if best.line.energy_kev < AUTO_EMIN_KEV:
-            out._hold(best.z, f"peak at {ek:.2f} keV: {best.line.name} possible (not marked: below "
-                              f"{AUTO_EMIN_KEV:g} keV the L and M lines of many elements crowd)")
+            hold(best.z, f"peak at {ek:.2f} keV: {best.line.name} possible (not marked: below "
+                         f"{AUTO_EMIN_KEV:g} keV the L and M lines of many elements crowd)")
             continue
         if (14 not in zs and share < SMALL_SI_SHARE
                 and si_ka.energy_kev - fwhm_ev(spec, si_ka.energy_kev) / 2000 <= ek <= si_ka.edge_kev):
-            out._hold(best.z, f"peak at {ek:.2f} keV: small, at the silicon line of the detector itself "
-                              f"(its internal fluorescence); {best.line.name} possible, not marked")
+            hold(best.z, f"peak at {ek:.2f} keV: small, at the silicon line of the detector itself "
+                         f"(its internal fluorescence); {best.line.name} possible, not marked")
             continue
         partner = _l_partner_missing(spec, r, best, zs, beam)
         if partner is not None:
-            out._hold(best.z, f"peak at {ek:.2f} keV: {best.line.name} possible (not marked: its "
-                              f"{partner.label} line at {partner.energy_kev:.2f} keV is not seen)")
+            hold(best.z, f"peak at {ek:.2f} keV: {best.line.name} possible (not marked: its "
+                         f"{partner.label} line at {partner.energy_kev:.2f} keV is not seen)")
             continue
         # a line of a found element at the candidate's line, or at the peak itself
         shared = _shared_with(spec, best.line.energy_kev, zs, beam) or _shared_with(spec, ek, zs, beam)
@@ -493,14 +999,22 @@ def identify(spec: Spectrum, given=(), cancelled=None) -> AutoId:
             owner = next((f.net for f in r.families if (f.z, f.family) == (sz, sfam) and np.isfinite(f.net)), 0.0)
             if (share * float(np.sum(spec.counts)) <= SHARED_MAX[modelled] * owner
                     and not _other_line_seen(spec, r, best, zs, beam)):
-                out._hold(best.z, f"peak at {ek:.2f} keV: {best.line.name} possible, or more {name} than "
-                                  f"fitted (not marked: no other {symbol(best.z)} line to tell them apart)")
+                hold(best.z, f"peak at {ek:.2f} keV: {best.line.name} possible, or more {name} than "
+                             f"fitted (not marked: no other {symbol(best.z)} line to tell them apart)")
                 continue
         zs.append(best.z)
         matched[best.z] = best.line
         others = [c.line.name + (" (its main line is outside the acquired range)" if c.z in off_axis else "")
                   for c in close if c is not best]
         if others:
+            # a reason to check the element only when another fits better and the simpler reading was kept. From
+            # fitnet.LOW_LINE_KEV up: below, a light-element line sits under its tabulated energy and the trial
+            # fits are not refined, so a line a few eV lower wins for that reason alone (V Lα against O Kα on
+            # oxide standards without vanadium)
+            gain = {id(c): g for g, c in tried}
+            better = [c.line.name for c in close if c is not best and gain[id(c)] > gain[id(best)]]
+            if better and ek >= fitnet.LOW_LINE_KEV:
+                alternatives[best.z] = better
             out.doubts.append(f"peak at {ek:.2f} keV: {best.line.name} kept, {' or '.join(others)} "
                               f"fit{'s' if len(others) == 1 else ''} nearly as well")
     # the final fit decides: an element whose main family ended below the threshold is dropped
@@ -525,6 +1039,7 @@ def identify(spec: Spectrum, given=(), cancelled=None) -> AutoId:
         out.found.append(Identified(z, f.family, float(f.net), float(f.sigma), ln.energy_kev, ln.name, where,
                                     given=z in given))
     out.left = [(p.energy_kev, where) for p in unexplained_peaks(spec, zs, r)]
+    _describe(spec, r, zs, beam, out, alternatives, held_at)
     si = next((f for f in out.found if f.z == 14 and not f.given), None)
     total = float(np.sum(spec.counts))
     if si is not None and total > 0 and si.net < SMALL_SI_SHARE * total:
@@ -543,8 +1058,9 @@ def identify_many(spectra: list[Spectrum], given=(), progress=None, cancelled=No
 
     independent (the spectra of a list, each a sample or an area of its own): each is searched from `given` alone.
     What one spectrum holds says nothing about the next: taking the Mo of one as known in another would hide the
-    S of that one under Mo L. An element found in several is reported with its most significant detection and
-    the spectra it was found in."""
+    S of that one under Mo L. An element found in several is reported with its most significant detection, the
+    spectra it was found in, and what is to check in each of them (another reading of its peak in one spectrum
+    stands whatever the others show; "detected at N sigma" is said of the detection kept only)."""
     out = AutoId(independent=independent and len(spectra) > 1)
     known: dict[int, Identified] = {}
     start = {int(z) for z in given}
@@ -562,17 +1078,32 @@ def identify_many(spectra: list[Spectrum], given=(), progress=None, cancelled=No
                 out._hold(z, f"{sp.label}: {text}" if many else text)
         out.dropped += one.dropped
         out.left += [(e, w) for e, w in one.left if not any(abs(e - e0) <= SAME_PEAK_KEV for e0, _ in out.left)]
+        out.left_at.update(one.left_at)
+        if independent or i == 0:  # of one dataset, those of the sum: a part repeats them with fewer counts
+            out.artefacts += one.artefacts
+            out.small += one.small
+            out.unread += one.unread
+        out.no_live_time = out.no_live_time or one.no_live_time
+        if i == 0 and not out.independent:  # each on its own: one bound per spectrum, kept with its sum peaks
+            out.pair_max_ns = one.pair_max_ns
         for f in one.found:
+            if out.independent and not f.given:  # what is to check holds for the spectrum it was seen in
+                f.checks = [f"{sp.label}: {c}" for c in f.checks]
             if f.z not in known:
                 f.given = f.z in start
                 known[f.z] = f
             elif independent and not f.given:  # found again in a spectrum of its own: say where, keep the strongest
                 k = known[f.z]
-                both = f"{k.where}; {f.where}"
-                if f.significance > k.significance:
-                    known[f.z] = f
-                known[f.z].where = both
+                keep, other = (f, k) if f.significance > k.significance else (k, f)
+                # "detected at N sigma" is about one detection: only that of the detection kept is said
+                other.checks = [c for c in other.checks if LEVEL_CHECK not in c]
+                other.tags = [t for t in other.tags if not t.endswith(" σ")]
+                checks, tags = k.checks + f.checks, list(dict.fromkeys(k.tags + f.tags))  # in the order of the spectra
+                keep.checks, keep.tags, keep.where = checks, tags, f"{k.where}; {f.where}"
+                known[f.z] = keep
     out.found = [known[z] for z in sorted(known)]
+    if not independent:  # a small peak of the sum that a part explained with an element is no longer one to name
+        out.small = [s for s in out.small if not set(s.could_be_z) & set(known)]
     return out
 
 

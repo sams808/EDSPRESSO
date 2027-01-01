@@ -156,6 +156,7 @@ def spectrum_request(ws, project, spectra: list[Spectrum], labels: list[str], co
         opts = SpectrumPlotOptions(
             yscale=yscale, normalization=norm, norm_window_kev=window if norm == "window" else None,
             stack_offset=offset * top, emin_kev=lo, emax_kev=hi, elements=list(elements.zs),
+            peak_labels=elements.label_markers(max((sp.hv_kv or 0.0) for sp in spectra)),
             show_markers=bool(s.get("markers", True)), marker_lines=WHICH_LINES.get(s.get("which_lines"), "main"),
             peak_areas=bool(s.get("peak_areas", False)),
             background=background[0], background_points_kev=tuple(background[1]),
@@ -438,7 +439,8 @@ class SpectraView(DocumentView):
         if not beam:
             self.plot.set_markers([])
             return
-        self.plot.set_markers(element_markers(self.ws.elements, beam, 0.0, beam))
+        self.plot.set_markers(element_markers(self.ws.elements, beam, 0.0, beam,
+                                              [e.spectrum for e in self.entries if e.visible]))
 
     def _fits_current(self) -> bool:
         """The fits held are those of the spectra shown, for the marked elements."""
@@ -827,6 +829,10 @@ class SpectraView(DocumentView):
             self.rename_entry(r, name)
 
     def _context_menu(self, gpos, e: float):
+        self.context_menu(gpos, e).exec(gpos)
+
+    def context_menu(self, gpos, e: float) -> QMenu:
+        """The context menu of the plot, for a right-click at the screen position `gpos`, energy e (keV)."""
         from ..plotkit import add_curve_actions
         menu = QMenu(self)
         menu.setToolTipsVisible(True)
@@ -834,12 +840,24 @@ class SpectraView(DocumentView):
                           rename=lambda key, name: self.rename_entry(self._entry_of(key), name),
                           recolor=lambda key, col: self._set_color(self._entry_of(key), col))
         menu.addAction("Identify peak here", lambda: self.peak_clicked.emit(e))
+        from ..plotkit import add_label_menu
+        shown = self.visible()
+        add_label_menu(menu, self.ws.elements, shown[0].spectrum if shown else None, e)
+        menu.addSeparator()
         menu.addAction("View all", self.plot.view_all)
+        show = menu.addMenu("Display")  # as in the spectrum menus of the map and line views
+        show.setToolTipsVisible(True)
         from ..plotkit import add_areas_toggle, add_legend_toggle
-        add_legend_toggle(menu, self.plot)
-        add_areas_toggle(menu, self.plot)
+        add_legend_toggle(show, self.plot)
+        add_areas_toggle(show, self.plot)
+        st = show.addMenu("Stack spectra")
+        for v, text in ((0.0, "Overlaid"), (0.1, "Offset 10 %"), (0.25, "Offset 25 %"), (0.5, "Offset 50 %")):
+            a = st.addAction(text, self._offset_setter(v))
+            a.setCheckable(True)
+            a.setChecked(self.offset == v)
         from ..plotkit import add_background_menu
         add_background_menu(menu, self.plot, e)
+        menu.addSeparator()
         win = self.plot.window()
         if win is not None:
             wm = menu.addMenu(f"Window {win[0]:.3f}–{win[1]:.3f} keV")
@@ -853,16 +871,11 @@ class SpectraView(DocumentView):
         a.setEnabled(len(self.visible()) >= 2)
         a.setToolTip("One more spectrum: the counts and live times of the spectra shown, added (same energy axis "
                      "and beam energy only)")
-        st = menu.addMenu("Stack spectra")
-        for v, text in ((0.0, "Overlaid"), (0.1, "Offset 10 %"), (0.25, "Offset 25 %"), (0.5, "Offset 50 %")):
-            a = st.addAction(text, self._offset_setter(v))
-            a.setCheckable(True)
-            a.setChecked(self.offset == v)
         menu.addSeparator()
         menu.addAction("Export figure…", self._export)
         menu.addAction("Export data (CSV + MSA)…", self.export_data_dialog)
         menu.addAction("Copy view as image", lambda: self.ws.copy_image(self.plot.grab_image()))
-        menu.exec(gpos)
+        return menu
 
     def _offset_setter(self, v):
         def slot(*_):

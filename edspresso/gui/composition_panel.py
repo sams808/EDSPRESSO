@@ -18,16 +18,16 @@ import logging
 import threading
 
 import numpy as np
-from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QGuiApplication
-from PySide6.QtWidgets import (QComboBox, QFrame, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QScrollArea,
+from PySide6.QtCore import QEvent, QRectF, Qt, Signal
+from PySide6.QtGui import QColor, QGuiApplication, QPainter
+from PySide6.QtWidgets import (QComboBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QStyledItemDelegate,
                                QTableWidget, QTableWidgetItem, QToolButton, QVBoxLayout, QWidget)
 
 from ..core import composition as C
 from ..core.quant import formula_atoms, oxygen_ratio, oxygen_sentence, quant_table, spread
 from ..io.elements import atomic_number, symbol
 from . import theme
-from .widgets import enable_copy_menu, settings, table_tsv, wrapping_label
+from .widgets import NotesWindow, enable_copy_menu, plain_text, settings, table_tsv, wrapping_label
 
 log = logging.getLogger("edspresso.gui")
 
@@ -45,6 +45,42 @@ BASES = [("wt", "wt % (elements)", "Weight percent of the elements, normalized t
 DEPTH_ROW = "Electron range"
 UNITS = {"wt": "wt %", "at": "at %", "oxwt": "wt %", "oxmol": "mol %", "depth": "µg/cm²"}  # of the values of a basis
 NO_VALUE = ("", "—", "n.d.")  # cell texts that are not a number
+BAR_ROLE = Qt.ItemDataRole.UserRole + 20  # of a value cell: its value over the largest of the table (0 to 1)
+BAR_MIN_PX = 40  # a bar is drawn when the column leaves it this much room beside the number
+BAR_PAD_PX = 8  # between the cell edge, the bar and the number
+BAR_ALPHA = 0.45  # of the accent colour: the bar is a background for the eye, the number is the value
+VALUE_MIN_PX = 64  # a spectrum's column is never narrower (and never narrower than its numbers)
+
+
+class _BarDelegate(QStyledItemDelegate):
+    """Draws a bar as long as the value in the room a wide column leaves beside its number (`BAR_ROLE`: the value
+    over the largest value of the table). The columns of the spectra share the width of the tab, so with one or
+    two spectra they are wide: the bars make that room a bar chart of the composition, and a row is read across
+    it. Never under the number; nothing when the room is under BAR_MIN_PX."""
+
+    def paint(self, painter, option, index):
+        super().paint(painter, option, index)
+        frac = index.data(BAR_ROLE)
+        if frac is None:
+            return
+        room = self.bar_room(option.rect.width(), option.fontMetrics.horizontalAdvance(str(index.data() or "")))
+        if room < BAR_MIN_PX or not frac > 0:
+            return
+        height = max(4.0, option.rect.height() - 12.0)
+        colour = QColor(theme.tokens().action)
+        colour.setAlphaF(BAR_ALPHA)
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(colour)
+        painter.drawRoundedRect(QRectF(option.rect.left() + BAR_PAD_PX, option.rect.center().y() - height / 2 + 0.5,
+                                       room * min(float(frac), 1.0), height), 2.0, 2.0)
+        painter.restore()
+
+    @staticmethod
+    def bar_room(cell_px: float, text_px: float) -> float:
+        """Length in pixels of the bar of the largest value in a cell of this width holding a text this wide."""
+        return cell_px - text_px - 3 * BAR_PAD_PX
 FORMULA_HINT = "Enter the number of oxygens of the formula (O per formula)"
 FORMULA_TIP = ("Number of oxygens of one formula unit: the Atoms per formula basis writes the composition as atoms "
                "per that many oxygens (8 for a feldspar, 4 for an olivine, 6 for a pyroxene, 12 for a garnet; for a "
@@ -124,8 +160,9 @@ def forget_calibrations(project):
 
 
 def compose_spectrum(sp, proj, zs, use_standards: bool, not_measured, libs,
-                     coating=()) -> tuple[C.Composition | None, str]:
+                     coating=(), check: bool = True, not_checked=()) -> tuple[C.Composition | None, str]:
     """Composition of one spectrum as the Composition tab computes it, or (None, why not). Thread-safe.
+    check, not_checked: the search for what the marked elements leave out (`core.composition.compose`).
     libs: the standards libraries (`standards_libraries()`), read with use_standards only. coating: the marked
     elements of a metal coat (in the peak fit, not in the composition: `core.composition.compose`)."""
     if use_standards:
@@ -137,14 +174,14 @@ def compose_spectrum(sp, proj, zs, use_standards: bool, not_measured, libs,
             return None, _LIBS["error"] or (f"no standards library at {sp.hv_kv:g} kV (libraries: {have}; "
                                             f"build one with 'edspresso standards build')")
         try:
-            return C.compose(sp, zs, S.calibration(lib), not_measured, coating), ""
+            return C.compose(sp, zs, S.calibration(lib), not_measured, coating, check, not_checked), ""
         except RuntimeError as exc:  # references or matrix iteration: this spectrum only
             return None, f"no composition: {exc}"
     if proj is None:
         return None, "this spectrum's file is not open: no calibration"
     if not (sp.hv_kv and sp.hv_kv > 0):
         return None, "beam energy not recorded: no calibration at a known kV"
-    return C.compose(sp, zs, calibration_for(proj, sp.hv_kv), not_measured, coating), ""
+    return C.compose(sp, zs, calibration_for(proj, sp.hv_kv), not_measured, coating, check, not_checked), ""
 
 
 def project_of(ws, spectrum):
@@ -313,6 +350,12 @@ class CompositionPanel(QWidget):
         row2.addStretch()
         self._sync_not_measured()
         row.addStretch()
+        # the notes of the composition (what to check, method, calibration) are behind this button: the tab is the
+        # table. It shows a warning sign and how many messages there are to check, or "Notes" when there is none
+        self.notes_button = QToolButton()
+        self.notes_button.setObjectName("notes_button")
+        self.notes_button.clicked.connect(self.show_notes)
+        row.addWidget(self.notes_button)
         self.copy_button = QToolButton()
         self.copy_button.setText("Copy")
         self.copy_button.setToolTip("Copy the table (tab-separated, pastes into Excel)")
@@ -331,24 +374,25 @@ class CompositionPanel(QWidget):
         self.table.verticalHeader().setDefaultSectionSize(self.fontMetrics().lineSpacing() + 8)  # compact rows
         self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.table.setAlternatingRowColors(True)
+        self.table.setItemDelegate(_BarDelegate(self.table))
+        self.table.horizontalHeader().setTextElideMode(Qt.TextElideMode.ElideRight)
+        self._value_cols: list[int] = []  # the columns of the spectra (they share the width of the table)
+        self.table.viewport().installEventFilter(self)  # their widths follow the width of the tab
         enable_copy_menu(self.table)
         lay.addWidget(self.table, 1)
-        self.notes = wrapping_label("", "composition_notes")
-        self.notes.setTextInteractionFlags(Qt.TextInteractionFlag.TextBrowserInteraction)
-        self.notes.setOpenExternalLinks(False)
-        self.notes.linkActivated.connect(self._link)
-        # the notes scroll in a short strip so the table keeps the space (about 4 lines visible)
-        self.notes_area = QScrollArea()
-        self.notes_area.setWidgetResizable(True)
-        self.notes_area.setFrameShape(QFrame.Shape.NoFrame)
-        self.notes_area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.notes_area.setWidget(self.notes)
-        self.notes_area.setMaximumHeight(int(4.6 * self.fontMetrics().lineSpacing()) + 6)
-        # small minimums: the tab must fit the views' default table height (the spectra view gives it 150 px) without
-        # taking height from the plot; the splitter makes it larger
-        self.notes_area.setMinimumHeight(int(1.5 * self.fontMetrics().lineSpacing()))
+        # what the tab waits for, in place of an empty table
+        self.hint = wrapping_label("", "empty_hint")
+        self.hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.hint.hide()
+        lay.addWidget(self.hint, 1)
+        # the notes: in a window that does not block the app, opened by the button (the text is kept up to date
+        # while the window is open)
+        self.notes_window = NotesWindow(self, "Composition: notes")
+        self.notes_window.link.connect(self._link)
+        self.notes = self.notes_window.body
+        # a small minimum: the tab must fit the views' default table height (the spectra view gives it 150 px)
+        # without taking height from the plot; the splitter makes it larger
         self.table.setMinimumHeight(int(2.5 * (self.fontMetrics().lineSpacing() + 8)))
-        lay.addWidget(self.notes_area)
         self._empty("Select a region (Pick, Box, Lasso) or keep the whole map, and mark the elements to quantify")
 
     # ------------------------------------------------------------------ inputs
@@ -394,16 +438,18 @@ class CompositionPanel(QWidget):
 
         use_standards = self.method.currentData() == "standards"
         not_measured = list(self._nm)  # the other method says in its notes that it leaves them out
+        coat_choice = list(self.coat()[0])  # left out on purpose, marked or not: not reported as left out
 
         def work(progress, cancelled):
             out = _Results(gen)
             libs = standards_libraries() if use_standards else []
             for i, (lab, sp, proj) in enumerate(items):
-                out.append((lab, *compose_spectrum(sp, proj, zs, use_standards, not_measured, libs, coat)))
+                out.append((lab, *compose_spectrum(sp, proj, zs, use_standards, not_measured, libs, coat,
+                                                   not_checked=coat_choice)))
                 progress((i + 1) / len(items))
             return out
 
-        self.notes.setText("computing the composition…")
+        self._set_notes("computing the composition…", busy=True)
         if wait:
             self._done(self.ws.jobs.run_now(work))
         else:
@@ -422,7 +468,8 @@ class CompositionPanel(QWidget):
         def compose(sp):
             if not zs:
                 return None, "no element marked"
-            return compose_spectrum(sp, project, zs, use_standards, not_measured, libs, coat)
+            # no search for what is left out: this runs for every block of a map, and its flags are not shown
+            return compose_spectrum(sp, project, zs, use_standards, not_measured, libs, coat, check=False)
 
         return compose, (tuple(zs), tuple(coat), use_standards, self._nm_text,
                          _LIBS["mtime"] if use_standards else None)
@@ -561,7 +608,46 @@ class CompositionPanel(QWidget):
         self.table.clear()
         self.table.setRowCount(0)
         self.table.setColumnCount(0)
-        self.notes.setText(text)
+        self.hint.setText(text)
+        self.table.hide()
+        self.hint.show()
+        self._set_notes(text)
+
+    def note_counts(self) -> tuple[int, int]:
+        """(messages in the tone of an error, of a warning) among the lines of the notes."""
+        lines = self.notes.text().split("<br>")
+        return (sum(f"color:{theme.tone_color('error')}'" in ln for ln in lines),
+                sum(f"color:{theme.tone_color('warning')}'" in ln for ln in lines))
+
+    def _set_notes(self, html: str, busy: bool = False):
+        """The notes, and the button that opens them: a sign and the number of messages to check, else 'Notes'."""
+        self.notes.setText(html)
+        b = self.notes_button
+        n_err, n_warn = self.note_counts()
+        n = n_err + n_warn
+        tone = "error" if n_err else "warning" if n_warn else ""
+        if busy:
+            b.setText("computing…")
+            b.setToolTip("The composition is being computed")
+        elif n:
+            b.setText(f"{theme.TONE_GLYPH[tone]} {n} to check")
+            colours = [f"color:{theme.tone_color(t)}'" for t in ("error", "warning")]
+            first = [plain_text(ln) for ln in html.split("<br>") if any(c in ln for c in colours)]
+            more = f"\n… and {len(first) - 5} more" if len(first) > 5 else ""
+            b.setToolTip("\n".join(first[:5]) + more + "\n\nClick for all the notes (method, calibration, remarks)")
+        else:
+            b.setText("Notes")
+            b.setToolTip("Method, calibration and remarks on this composition, in a window of their own (nothing "
+                         "to check)")
+        b.setEnabled(bool(html) and not busy)
+        if b.property("tone") != tone:
+            b.setProperty("tone", tone)
+            b.style().unpolish(b)
+            b.style().polish(b)
+
+    def show_notes(self):
+        """The notes in their window (not modal)."""
+        self.notes_window.show_notes()
 
     # ------------------------------------------------------------------ display
     def rows(self) -> tuple[list[str], list[list[tuple[str, str, str]]]]:
@@ -877,6 +963,8 @@ class CompositionPanel(QWidget):
         errors = [(lab, err) for lab, c, err in self.results if c is None]
         t = self.table
         t.clear()
+        self.hint.hide()
+        t.show()
         names, cells, nums, row_z = self._rows()
         depth, formula = self.basis.currentData() == "depth", self.basis.currentData() == "formula"
         if formula and self._formula_o is None and comps:  # the table says what it waits for
@@ -886,8 +974,9 @@ class CompositionPanel(QWidget):
             it = QTableWidgetItem(FORMULA_HINT)
             it.setToolTip(FORMULA_TIP)
             t.setItem(0, 0, it)
-            t.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
-            self.notes.setText(self.notes_html(comps, errors))
+            self._value_cols = []
+            self._size_columns()
+            self._set_notes(self.notes_html(comps, errors))
             self.filled.emit()
             return
         unit, digits = self._unit()
@@ -931,10 +1020,16 @@ class CompositionPanel(QWidget):
                 if depth else "1 sigma: counting statistics of the fitted peak and the spread "
                               "of its calibration; normalization correlations ignored")
         right = Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+        self._value_cols = list(range(1, first_extra, 2))
+        # the bar beside a number: its value over the largest of the table (one scale for every spectrum)
+        shown = [float(val) for row in cells for val, _, _ in row if val not in NO_VALUE] if not depth else []
+        largest = max(shown, default=0.0)
         for r, nm in enumerate(names):
             t.setItem(r, 0, QTableWidgetItem(nm))
             for i, (val, pm, tip) in enumerate(cells[r]):
                 a, b = QTableWidgetItem(val), QTableWidgetItem(pm)
+                if largest > 0 and val not in NO_VALUE:
+                    a.setData(BAR_ROLE, max(float(val), 0.0) / largest)
                 for it in (a, b):
                     it.setTextAlignment(right)
                     it.setToolTip(tip)
@@ -975,19 +1070,44 @@ class CompositionPanel(QWidget):
                 it.setToolTip("Sum of the nominal values of the rows: the nominal composition is normalised over the "
                               "rows of the table")
                 t.setItem(r, first_nominal, it)
-        t.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
-        self.notes.setText(self.notes_html(comps, errors))
+        self._size_columns()
+        self._set_notes(self.notes_html(comps, errors))
         self.filled.emit()
 
+    def _size_columns(self):
+        """Widths of the columns. Each is as wide as its header and cells need; the columns of the spectra then
+        share the width the table has left, all the same: the table is as wide as the tab (it stood narrow beside
+        an empty half of it). Too many spectra for their full headers: the headers are cut with … (the tooltip has
+        them whole). Too many even so: the table scrolls. A number is never cut."""
+        t = self.table
+        h = t.horizontalHeader()
+        n = t.columnCount()
+        values = [c for c in self._value_cols if c < n]
+        if not values:
+            h.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+            return
+        h.setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
+        cells = [max(t.sizeHintForColumn(c), 0) for c in range(n)]
+        width = [max(cells[c], h.sectionSizeHint(c)) for c in range(n)]
+        fixed = sum(width[c] for c in range(n) if c not in values)
+        least = max(max(cells[c] for c in values), VALUE_MIN_PX)
+        share = max((t.viewport().width() - fixed) // len(values), least)
+        for c in range(n):
+            h.resizeSection(c, share if c in values else width[c])
+
+    def eventFilter(self, obj, ev):
+        if obj is self.table.viewport() and ev.type() == QEvent.Type.Resize:
+            self._size_columns()
+        return super().eventFilter(obj, ev)
+
     def wanted_height(self) -> int:
-        """Height of the panel at which every row of the table shows (notes at their capped height)."""
+        """Height of the panel at which every row of the table shows."""
         t, lay = self.table, self.layout()
         table = (t.horizontalHeader().sizeHint().height() + t.rowCount() * t.verticalHeader().defaultSectionSize()
                  + 2 * t.frameWidth() + t.horizontalScrollBar().sizeHint().height())
         m = lay.contentsMargins()
         return (m.top() + self.basis.sizeHint().height() + lay.spacing() + self.not_measured.sizeHint().height()
-                + lay.spacing() + table + lay.spacing()
-                + self.notes_area.maximumHeight() + m.bottom())
+                + lay.spacing() + table + m.bottom())
 
     def _coat_note(self) -> str:
         """The sentence of the notes for a coat left out of the peak fit (carbon). A metal coat is said by each

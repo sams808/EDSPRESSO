@@ -43,7 +43,9 @@ keeps it. To keep an item open from the start, double-click it in the Project pa
 from its right-click menu.
 
 **Panels** can be moved, floated or closed, and View > Reset layout puts them back. The window remembers its size,
-its panels, the colour scheme and the text size.
+its panels, the colour scheme and the text size. A small window squeezes the Project panel; when the window is made
+wider again, a Project panel too narrow to show a name gets its usual width back (a panel set to a readable width
+stays where it was put).
 
 ## 3. Opening files
 
@@ -140,10 +142,11 @@ right-click > Overlay, to overlay them. **→ Compare** (in map and line-scan vi
 | wheel over the y axis, Shift + wheel | zoom the y axis around the cursor (the y axis then stays where it is put; double-click refits it) |
 | Shift + drag | set an energy window (integrate it, normalize to it, or map it in a map view) |
 | Ctrl + drag, middle drag | pan |
+| drag on an axis | scroll the plot along that axis: the energy axis sideways, the counts axis up and down (the counts axis then stays where it is put; View all or a double-click refits it) |
 | click | identify the peak under the cursor (Elements panel) |
 | Ctrl + click | add a background point there (see Background below) |
 | double-click | the whole spectrum |
-| right-click | the menu: identify, window, stack spectra, legend, export; on a curve, also rename it or change its colour |
+| right-click | the menu: identify a peak, label an escape or sum peak, View all, **Display** (legend, peak areas, scale, stack spectra), Background, export; on a curve, also rename it or change its colour |
 
 ### Toolbar
 
@@ -158,8 +161,14 @@ right-click > Overlay, to overlay them. **→ Compare** (in map and line-scan vi
 Linear / Log and the legend (shown or hidden) are remembered for every spectrum plot: the next spectrum, map or line
 scan opens the way the last one was shown. Axis ranges are not kept, since they differ between spectra.
 
+Line labels. Every line of the marked elements is drawn; its label is written only where it can sit next to its
+line. With many marked elements the main lines are named first and the labels of the others appear when the view is
+zoomed in. The read-out under the pointer names every line, labelled or not.
+
 Line labels stand in a row along the top, each centred on its line; when labels would touch, they move sideways
 and a slanted leader joins each one to its line. The legend sits under the labels (right-click > **Legend** hides it).
+Under a map and under a line scan the line above the plot names a single spectrum, so the legend shows there
+from two spectra on.
 
 **Peak areas** (right-click > Peak areas, on by default; in map and line-scan spectra too): each marked element's
 fitted lines are shaded in the element's colour. Every line of the element's family is included (Ba L: Lα, Lβ1, Lβ2,
@@ -225,9 +234,9 @@ Right-click > Background > **Show background curve** and **Show EDAX background 
 diamonds on or off. The figure export has a **Background curve** option; the JSON record gives the method, the fitted
 parameters (Duane-Hunt limit included), the points and any problem.
 
-Right-click > **Stack spectra** offsets each spectrum by 10, 25 or 50 % of the highest value (display only; the offset
-is written in the legend and in the export record). The spectra under a map and under a line scan have the same
-choice, with **Scale** next to it (section 7, Tools).
+Right-click > Display > **Stack spectra** offsets each spectrum by 10, 25 or 50 % of the highest value (display only;
+the offset is written in the legend and in the export record). The spectra under a map and under a line scan have
+the same choice, with **Scale** next to it (section 7, Tools).
 
 ### Series table
 
@@ -395,11 +404,33 @@ the exact beam energy. A library measured at the energy of the samples removes t
 - ± is 1 σ: counting statistics of the fitted peak combined with the calibration spread.
 - A single pixel holds few counts: its composition is noisy. Sum pixels (Box, Lasso) for numbers worth quoting.
 - Light elements (B, C, N, O, F) carry the largest errors; B is often not measurable at all.
-- A peak in the selection that no marked element explains is reported in the note with up to three candidate
-  elements, each with its own **Mark X** link. An element whose other line family also shows a peak (Zr Kα for a
-  peak at Zr Lα) is listed first; otherwise the order is by distance to the line and is not a probability. Peaks
-  below 0.6 keV (C, N, O) are not searched: mark those elements yourself.
+- **What the marked elements leave out.** The tab reads the search of Auto ID (section 6), run on each spectrum
+  of the table: there is one check in the app, not two with different thresholds. An element that Auto ID finds
+  and that is not marked gives one message, *X is seen in the spectrum (line, N sigma) and is not marked: it is
+  not in the composition*, with a **Mark X** link; a peak that nothing explains gives one too (also when a
+  marked element has a weak line there that the fit does not fill). They are counted
+  on the button at the top right (*! N to check*): a small sign, and the table stays the tab. With every element
+  of Auto ID's list marked there is no such message. Auto ID searches without knowing the marks, so each
+  element it finds that is not marked is then judged against the peak fit of the marked elements: the
+  message is given when that fit leaves a peak at its line. When the fit leaves none and the peak stands at
+  an α or β line of a marked element (S Kα when Mo is marked for it and the peak is small), the peak is in
+  the fit under that name: a plain note, nothing to check, since which of the two it is can only be decided
+  by the user. When a marked line stands there and the fit still leaves a peak (a large sulfur peak has not
+  the shape of the Mo L lines), the message says so. When weaker lines of a marked element account for the
+  peak (the minor M lines of a gold coat, which a search from nothing reads as other elements), nothing is
+  said. The element of the coat chosen in Coating and the compounds entered as Not measured are taken as
+  known and are not reported. The many spectra behind a map layer (Analysed depth, Calculated BSE) are not
+  searched.
+- The table takes the width of the tab: the columns of the spectra share it equally, and a bar beside each
+  number shows the value against the largest value of the table (one scale for all the spectra shown; no bars
+  in the Analysed depth basis). With many spectra the long headers are cut with … (the tooltip has the whole
+  name), and the table scrolls sideways before a number would be cut.
 - Notes that hold for several spectra are written once ("All 3 spectra: …").
+- The tab shows the table; its messages (method, calibration, remarks, what to check) are behind the button at the
+  top right. It reads **Notes** when nothing asks for attention, **! N to check** when N messages do, and
+  **✗ N to check** when one of them is an impossible result. Its tooltip gives the first of them; a click opens
+  them all in a window that stays open beside the app and follows the selection. The links of the notes (Mark X)
+  work from that window.
 
 ### Analysed depth
 
@@ -448,7 +479,8 @@ Limits to keep in mind:
 ## 6. Identifying elements
 
 1. **Click a peak** in any spectrum. The Elements panel lists every line within one detector FWHM of that energy,
-   best match first. The list also shows the escape and sum peaks of the elements already marked.
+   best match first. The list also shows the escape and sum peaks of the elements already marked (rows with ◇:
+   *Escape and sum peaks* below).
 2. **Hover** a candidate: its lines are drawn dashed on the spectrum. **Click** it to mark the element.
 3. A marked element's lines appear on every spectrum. Its map is added to every map view, its profile to every line
    scan, and its net intensity to the Net intensities table.
@@ -478,10 +510,39 @@ Other ways to mark or unmark elements:
   element with a stored map or profile.
 - **Auto ID** finds the elements itself (below).
 - **Lines ▾**: draw all lines (default: the α line of each family, with the β line shorter), escape peaks, sum peaks,
-  or type symbols (Tools > Mark elements by symbol…).
+  remove the peak labels, or type symbols (Tools > Mark elements by symbol…).
 
-The marked list warns (amber "!") when two marked lines are closer than the detector FWHM. Those lines are not
-resolved, so their intensities should not be read separately.
+The marked list is also the legend of the colours: each element is written in its colour. Under an element it says
+*not resolved from …* when one of its lines is closer to a line of another marked element than the detector FWHM
+(the tooltip gives the lines and their distances). Those lines are not resolved, so their intensities should not be
+read separately. Below the periodic table the height goes to the list in use: the marked elements, or the candidates
+of a clicked peak.
+
+### Escape and sum peaks
+
+Two kinds of peaks are not elements. An **escape peak** lies 1.74 keV below a line: some of the photons absorbed in
+the silicon of the detector lose a Si Kα photon on the way. A **sum peak** lies at the sum of two line energies: two
+photons arrived so close together that they were counted as one.
+
+- Lines ▾ > **Escape peaks** draws the escape peaks of the marked lines. **Sum peaks** draws the sum peaks that
+  can stand out of the spectra drawn in the plot (under a map or a line scan, the whole map or the line sum
+  when it is drawn beside a selection), not every pair of marked lines (nineteen marked elements have several
+  hundred pairs). The size of a sum peak goes as the product of its two peaks, so a pair counts when both of its
+  lines have a peak of their own in the spectrum and their product reaches 1 % of the largest one; one marker
+  per place, twelve at most. Any other pair can still be labelled by hand (next point), and Auto ID reads every
+  pair of the lines it found whatever is drawn.
+- To name one peak in the spectra: click it, then click its ◇ row in the *Identify a peak* list (◆ = labelled; the
+  row of an escape peak gives the share of the parent line the app calculates for it); or right-click the peak >
+  **Label a peak here**; or the *label them* link of the Auto ID note, which labels the peaks its report lists.
+  A labelled peak is drawn dotted with its name ("Fe Kα esc", "Si Kα ×2") in every spectrum of the session and in
+  exported spectrum figures. Lines ▾ > **Remove the peak labels**, or the same menu and rows again, take them away.
+- The size of an escape peak is calculated, not fitted: about 1.6 % of the parent line just above the Si K edge,
+  0.6 % at 4.5 keV, 0.3 % at 6.4 keV and 0.1 % at 10 keV (a photon absorbed in thick silicon, the Si Kα photon lost
+  through the entrance face; silicon data from xraylib). This is the expression of Reed and Ware, *J. Phys. E:
+  Sci. Instrum.* 5 (1972) 582, as printed in NBS Technical Note 1106 (1979) and in Johansson, *X-Ray Spectrom.*
+  11 (1982) 194; between 4 and 10 keV it is within 6 % of the sizes calculated and measured in the latter. The
+  size of a sum peak depends on the count rate and is
+  not calculated from the file: see *Auto ID* below.
 
 ### Auto ID
 
@@ -492,10 +553,14 @@ whose lines explain its peaks and marks them. It does not use EDAX's list and it
   selection and kept regions, then about 16 blocks of pixels: an element held by a few pixels is diluted in the sum
   and shows in its block. In a **line scan** it searches the line sum, the clicked point and 8 stretches of the line.
   The report says in which part an element was found.
-- The result is written under the buttons: the elements found, those that are only **possible**, the peaks nothing
-  explains, and the elements you had marked that the search did not find, with a link to unmark them. **Report** opens
-  the full text (line, net counts and σ of each element, the doubts, the method), which you can copy. The elements
-  of the possible list are links: a click marks one.
+- The result is written under the buttons, one fact per line: the elements found; those **to check**, each with its
+  reason in a word or two (*11 σ*: detected, not far above the threshold; *or Mo*: another element fits that peak
+  better; *escape peak*, *sum peak?*: part of the peak can be an artefact of a stronger line); those that are only
+  **possible**; the peaks nothing explains; the elements you had marked that the search did not find, with a link
+  to unmark them; and the number of escape and sum peaks of the found lines, with a link that labels them in the
+  spectra. The tooltip of the note gives the sentence behind each reason. **Report** opens the full text, which you
+  can copy: line, net counts and σ of each element, its other line families seen, what to check and why, the
+  escape and sum peaks, the small peaks, the method. The elements of the possible list are links: a click marks one.
 - In a view with several spectra (a list of analyses, the Compare tab), each spectrum shown is searched on its own,
   from nothing: what one sample holds says nothing about the next. The report says in which spectra each element was
   found. The note is removed when the list of shown spectra changes: run Auto ID again.
@@ -516,10 +581,43 @@ An element is also only named as possible when its main line lies outside the ac
 while its α line would lie under a line of an element already found (W Mβ beside Si Kα). When the file does not
 record the beam energy, the report says so: lines are then chosen as if it were the end of the energy axis.
 
+What the report adds to the list.
+
+- **Clear / To check.** An element is *clear* when its main line stands 15 σ or more out and nothing else competes
+  for its peak. It is listed *to check* when it is detected below that, when another element fits the peak better
+  (the simpler reading was kept: a K line before an L line), or when an escape or sum peak can account for part of
+  its line. To check is not a doubt on the detection threshold itself: the element is marked either way.
+- **Escape peaks** are calculated from every found line (*Escape and sum peaks* above), so the search knows how
+  many counts to expect 1.74 keV below a strong line and does not take them for an element. The report gives the
+  calculated counts next to what is seen there. A peak of more than twice the calculated size is *more than an
+  escape peak*: it is searched like any other peak.
+- **Sum peaks.** The size of a sum peak is the pair time × the two count rates. For every sum peak that stands in
+  the spectrum, the report gives the pair time it would need. Real sum peaks of one spectrum need about the same
+  time, and the smallest time allowed by the places where no sum peak is seen is an upper bound (places on the
+  flank of a strong line, where a small peak cannot be read, are left out). A peak that needs more than three
+  times that bound is *not a sum peak, or not only*: it is counted with the peaks nothing explains. An element
+  whose line stands where the sum peak of two other lines falls is listed to check (*sum peak?*) when the bound
+  allows that sum peak a fifth of its line or more, with the largest share it can have; with no live time in the
+  file the size cannot be given, and the report says so.
+- **A peak counts as an escape or sum peak only when it is centred on the calculated place.** A line half a
+  detector width beside it is searched as an element.
+- **Peaks nothing explains.** Every peak that was searched and that no element, escape or sum peak accounts for is
+  listed with its energy, from 1 keV up. Two kinds of leftover are listed apart, under *Residual of the fit
+  searched without result, not counted as a peak*: below 1 keV (the shelf and the small shifts of the
+  light-element lines) and at a line of a found element (tabulated line ratios and the line shape are not exact).
+- **Several spectra searched each on its own** (a list of spectra): an element found in more than one keeps the
+  checks of each, with the name of the spectrum in front.
+- **Small peaks.** A peak under 0.05 % of the counts is not searched: the search would name an element for every
+  bump. The report lists these peaks with their energy and the lines that lie there, so that a trace element can be
+  marked by hand.
+- **A peak on the flank of a stronger one** can be the tail of that line and is then not searched. Within two
+  detector widths below a strong peak it must reach 10 % of it; further down, below a peak above 1 keV, 3 % is
+  enough (a strong line leaves much less there), and above a strong peak 2 %.
+
 What it does not do. It marks what is clearly there (a peak 8 σ out and at least 0.05 % of the counts): a trace
 element can be missed. On mineral and metal standards it found every element above 1 wt% except two that share a
 peak with a major line (Hf next to Si and Zr, Sr next to Si). Noble gases and the short-lived elements are never
-proposed. Read the possible list, and check the result against what the sample can hold.
+proposed. Read the to-check and possible lists, and check the result against what the sample can hold.
 
 Line energies come from xraylib, and the detector resolution model is Fiori & Newbury (1978) with the Mn Kα FWHM
 stored in the file.
@@ -527,16 +625,43 @@ stored in the file.
 ## 7. Maps
 
 A spectrum map opens the map explorer. Its maps follow the marked elements: unmarking an element removes its map,
-and marking one adds it. Opening a map marks the elements of its stored maps (added to what is already marked). The note
-under the view lists any stored maps hidden because their element is not marked.
+and marking one adds it. Opening a map marks the elements of its stored maps (added to what is already marked).
+
+The line under the maps gives the facts of the map in a few words (pixels, pixel size, dwell, anything left out or
+still being computed: stored maps hidden because their element is not marked, a calculated layer without a value).
+**Details**, or a click on the line, opens the full sentences in a window that stays open beside the app.
 
 ### Modes
 
-- **Grid**: every map side by side, zooming together. Right-click a map: show it large, hide it here, unmark its
-  element everywhere, or get the spectrum of its brightest 5, 10 or 25 % of pixels.
+- **Grid**: every map side by side, all the same size, zooming together. Right-click a map: show it large, hide it
+  here, unmark its element everywhere, or > **Spectrum** for the spectrum of its brightest 5, 10 or 25 % of pixels.
 - **Single**: one map large with its colour bar. Drag the bar's ends to set the contrast. **Layer ▾** chooses the
   map.
-- **RGB**: three maps as the red, green and blue of one image. **Channels ▾** chooses them.
+- **RGB**: three maps as the red, green and blue of one image. **Channels ▾** chooses them, or suggests some.
+
+**Channels ▾ > Suggest combinations** shows several red-green-blue images side by side (up to six), chosen from the
+element maps **from the peak fit** (*Element maps* below): when the maps shown are count maps, asking for the
+suggestions switches them to the peak fit and the status bar says so (Display ▾ > Element maps goes back); maps
+already background-subtracted with side windows are used as they are. Right-click one > **Show this combination
+alone** (or the *Show alone* entries of Channels ▾) to make it the composite; choosing a channel by hand does the
+same. Until a channel is chosen, the composite shown on entering RGB is the first suggestion. While maps are still
+being computed the view says how many are to go and shows the combinations when they are ready. How they are chosen:
+
+- A map counts when it shows **structure above its own noise**. The map is cut into blocks of pixels and each block
+  into its two interleaved halves; the two half maps hold the same sample and independent noise, so what they have
+  in common is the sample. No model of the counting noise is needed. A uniform sample gives no suggestion, and the
+  status bar says why.
+- Maps that show **the same picture** (their block values go together at 0.9 or more) count once, under the clearest
+  of them. The Details of the note list which maps go together: it is often two lines of one element, or lines of
+  different elements that the detector does not separate.
+- Three pictures make a combination; those that are bright in different places are ranked first, and no picture is
+  in more than two combinations. The picture covering the largest area is put in blue and the smallest in green
+  (the brightest channel of a screen). With two pictures only, one is shown in magenta (red and blue) and the other
+  in green.
+- Count maps hold the continuum, which is brighter on a heavier phase: a map of an element that is absent can show
+  the outline of the sample, and two elements whose lines overlap show the same picture twice. That is why the
+  suggestions are made from the maps of the peak fit: the continuum is out, overlapping lines are separated,
+  and lines that cannot be separated come as one map.
 
 ### Layers
 
@@ -544,7 +669,8 @@ under the view lists any stored maps hidden because their element is not marked.
 |---|---|
 | Element maps stored by APEX | the file (counts per pixel in APEX's window, background included) |
 | Marked elements without a stored map | recomputed from the spectrum cube: main line ± 1 FWHM |
-| Background-subtracted maps (Display ▾) | recomputed: window minus a background from line-free side windows, per pixel; can be negative |
+| Background-subtracted maps (Display ▾ > Element maps) | recomputed: window minus a background from line-free side windows, per pixel; can be negative |
+| Maps from the peak fit (Display ▾ > Element maps) | recomputed: the peak fit of the whole-map spectrum applied to every pixel; net counts, overlapping lines separated; can be negative |
 | Energy bands | Shift + drag on the map's spectrum: the counts in that band, per pixel |
 | Analysed depth (Display ▾) | computed from the composition of each block of pixels or kept region (section 5, *Analysed depth*) |
 | Calculated BSE (Display ▾) | computed: the backscatter coefficient of the composition at each pixel (*Calculated BSE* below) |
@@ -555,9 +681,40 @@ Maps recomputed from the cube are made in the background, all in one pass, with 
 ### Display ▾
 
 The colour table (element colour, viridis, inferno, cividis, grey), the contrast (0.5–99.5 % or min–max), the reset
-of dragged levels, background subtraction, in Single mode the map over the electron image, the **Calculated BSE**
-layer (per pixel, or pixels binned 2 × 2 or 4 × 4), the **Analysed depth** layer (a line or the electron range;
-by blocks of pixels or by kept region) and the **Homogeneity** test (below).
+of dragged levels, the kind of **Element maps** (below), in Single mode the map over the electron image, the
+**Calculated BSE** layer (per pixel, or pixels binned 2 × 2 or 4 × 4), the **Analysed depth** layer (a line or the
+electron range; by blocks of pixels or by kept region) and the **Homogeneity** test (below).
+
+### Element maps
+
+Display ▾ > **Element maps** chooses what the map of a marked element holds:
+
+- **Counts in the line window**: the counts in the window of its main line (the maps stored by APEX, or
+  recomputed from the cube), with the continuum and the neighbouring lines that fall in the window.
+- **Background-subtracted (side windows)**: the window minus a background read in line-free windows on both
+  sides, per pixel. Lines that overlap stay in each other's maps.
+- **From the peak fit**: the peak fit of the whole-map spectrum (the fit of the peak areas of a spectrum: every
+  marked line fitted together, positions and widths refined) applied to the spectrum of every pixel, in one
+  pass over the cube. Each map holds the net counts of one line family with the lines that overlap it taken
+  out. The maps of the pixels add up to the net counts of the fit; a pixel can be negative (noise around zero).
+
+With automatic contrast, a map of net counts (side windows or peak fit) is shown from zero (black) to its
+99.5th percentile, and for the maps of the peak fit to no less than five times the counting noise of a
+pixel: the map of an element that is not there stays dark instead of showing its noise stretched from
+black to white. The values are not changed (the cursor readout, the profiles and the exports hold them),
+and the levels of every map are written with an exported figure. Min–max contrast and levels set by hand
+are applied as they are.
+
+Lines that the detector cannot tell apart cannot be mapped apart. When the counting errors of two fitted
+families go together at 0.8 or more (S Kα and Mo Lα, 14 eV apart), they come as **one map**, titled with both
+(*S K + Mo L*), and the line under the maps names the marked elements that stand in one peak: unmark those that
+are not in the sample to get the map of the one that is. A marked element without a map is listed with the
+reason in the Details of that line: no line excited at this beam energy, no peak at its line in the spectrum of
+the whole map, lines above the energy range of the pixel spectra, or a fitted net below zero over the whole map
+(often an element that is not in the sample, marked next to a line of one that is). When the fit cannot be made,
+the maps are background-subtracted with side windows and the line says so (without a beam energy in the file,
+the maps stay the stored counts). The maps of the fit depend on every marked element: they are computed again
+when the marks change.
 
 ### Calculated BSE
 
@@ -570,8 +727,11 @@ What is computed, at each pixel:
 
 1. The composition of the whole map is taken from the Composition tab (its method, its marked elements, its Not
    measured entries).
-2. Each measured element's share is scaled by its background-subtracted map divided by the mean of that map: a
-   pixel with twice the mean net counts of an element holds twice the whole-map share of it.
+2. Each measured element's share is scaled by its net-count map divided by the mean of that map: a pixel with
+   twice the mean net counts of an element holds twice the whole-map share of it. The net counts of a pixel are
+   the peak fit of the whole-map spectrum applied to the spectrum of the pixel: same peak positions and widths,
+   overlapping peaks separated. An element between two close peaks (Na, Mg, Al between O and Si) has a map of its
+   own, and the net counts of all the pixels add up to the net counts of the Composition tab.
 3. Oxygen follows the cations by stoichiometry when it is not quantified itself; an element typed as not measured
    keeps its proportion to the measured ones.
 4. The shares are normalised to 1, and the value shown is the backscatter coefficient of that composition (Pouchou
@@ -579,13 +739,21 @@ What is computed, at each pixel:
 
 - **Per pixel** has the full detail and the most noise. **Pixels binned 2 × 2** or **4 × 4** sum the net counts of
   the bin first: half or a quarter of the noise, coarser detail.
+- A map with few counts per pixel (a large field, a short map: a few tens of counts per pixel) has no image per
+  pixel: the composition of a pixel is then under its own counting noise. The tile says *too few counts per pixel*
+  or *no element map stands above its counting noise*, with *bin the pixels*: choose Pixels binned 2 × 2 or 4 × 4.
 - It is the composition contrast only: no relief, no shadowing, no crystal-orientation contrast, and not the
   response of a real detector. Grey levels compare within a map; the number under the cursor is the backscatter
   coefficient.
 - Taking the net counts as proportional to the concentration neglects the difference of matrix effects between the
-  phases of the map: the contrast is right in sign and order, the values are estimates. A pixel without net counts,
-  or where the counting noise gives a composition that the elements of the map cannot make, has no value; the note
-  under the maps counts them. Binning leaves fewer of them.
+  phases of the map: the contrast is right in sign and order, the values are estimates.
+- A pixel has a value only where the elements of the composition are detected: their summed share is at least
+  3 times its counting noise. A hole, a shadow, the mount around the sample and a pixel with too few counts have
+  no value, and neither has a pixel where the counting noise gives a composition that the elements of the map
+  cannot make. The note under the maps counts both kinds. Binning leaves fewer of them. Such pixels are left blank:
+  they take the colour of the tile's background (light in the light theme, dark in the dark one, white in an
+  exported figure), which is not a grey level of the image. A mount that holds a marked element (oxygen in a
+  resin) is detected: it shows dark, as the light material it is.
 - An element whose own map is within its counting noise is not scaled by that map: it is kept in proportion to the
   other elements, like an element typed as not measured, and the note under the maps names it (*kept in proportion:
   B (its map is within its counting noise)*). This is a light element with few counts per pixel, boron in a glass:
@@ -593,7 +761,19 @@ What is computed, at each pixel:
   several times 100 wt % in either direction. The rule: the mean net counts of a pixel (or bin) are below a third
   of their counting noise, and the map does not vary by more than that noise. Binning brings such an element back
   when its bins hold enough counts; an element of a rare phase, low on average and high in a few places, is
-  followed.
+  followed. With few counts per pixel the map of a rare phase can be within its noise too: its element is then
+  named as kept in proportion and the bright places of that phase are missing, until the pixels are binned. An
+  element is also kept in proportion when the counting noise of its map alone would be more than a
+  third of the summed share of an average pixel (*the counting noise of its map would hide the others*): followed,
+  it would leave most pixels without a value. An element whose line lies above the energy range of the pixel
+  spectra (they are often shorter than the spectrum of the whole map) has no map either (*line above the pixel
+  spectra*).
+- An element that is detected in the whole-map spectrum and that the method of the Composition tab does not
+  quantify (no standard for its line, no result in the file) has no share to scale: it is **not in the image**, and
+  the note under the maps names it (*not in the image: …*). When it is a heavy element the brightest places of the
+  image are missing. Check the mark first (Auto ID in the Elements panel: the element list stored by the
+  acquisition software can name a neighbour of the element that is there), then give it a number: a standard for
+  its line, or Method ▾ > EDAX results in this file.
 - The Line tool draws profiles of count maps only: the calculated BSE and the analysed depth are not in the Profile
   tab.
 - Elements that are not marked are not in it. The data export writes it as a 32-bit TIFF.
@@ -654,12 +834,16 @@ returns to the stored sum spectrum (kept regions stay). **→ Compare** sends th
 Kept regions are named R1, R2… and each has its own colour: its outline and name on every map, its curve in the
 spectrum, its column in the Composition tab. The **Regions** tab lists them (pixels, counts, what was selected):
 double-click a name to rename it, select rows and press Delete (or right-click) to remove them, right-click >
-→ Compare. On a map, right-click inside a region > Remove region, or > Keep the current selection to keep the last
-temporary selection without summing it again. The spectrum export draws every shown region, and the data export
+→ Compare. On a map, right-click inside a region > Regions > Remove region, or > Regions > Keep the current selection
+to keep the last temporary selection without summing it again. The spectrum export draws every shown region, and the data export
 writes each region's spectrum. Live times of summed pixels are nominal (from the dwell time), as APEX stores them. Right-click the spectrum's curve
 to rename it or change its colour for this view.
 
-When several spectra are shown together (the whole map, the selection, kept regions), right-click the spectrum:
+**View all** (next to Keep regions) shows the whole spectrum again after a zoom or a scroll; the maps keep their
+own view.
+
+When several spectra are shown together (the whole map, the selection, kept regions), right-click the spectrum >
+Display:
 
 - **Scale**: *Counts* (as summed; the whole map is scaled to the live time of the selection), *Counts per second*,
   *Each to its highest peak* (each spectrum divided by its highest channel above 0.1 keV: a pixel and the whole map
@@ -679,7 +863,9 @@ composite (section 4, Annotations; they are kept with the file and drawn in the 
 
 ### Profile tab
 
-After a line is drawn with the Line tool, the Profile tab shows the profile of every shown map along it. Right-click
+After a line is drawn with the Line tool, the Profile tab shows the profile of every shown map along it. In the
+grid the total counts are not drawn next to element maps (they would set the scale and flatten every other
+profile): show Total counts in Single mode for its profile. The legend takes as many columns as it needs. Right-click
 the tab for:
 
 - the width summed across the line (1–15 pixels);
@@ -704,8 +890,8 @@ unmarking one hides its profile.
 - **Composition** tab (next to Spectrum, under the profiles): the composition of the clicked point, or of the line
   sum when no point is chosen, with the same Basis, Coating, Method, Not measured, Density and Nominal as on a map
   (section 5, *Composition of a region*). One point holds few counts: check its ± column before reading a trend.
-- Right-click the spectrum > **Scale** and **Stack spectra**: the point and the line sum in counts, counts per
-  second, each to its highest peak or to its total counts, overlaid or offset (section 7, Tools).
+- Right-click the spectrum > Display > **Scale** and **Stack spectra**: the point and the line sum in counts, counts
+  per second, each to its highest peak or to its total counts, overlaid or offset (section 7, Tools).
 
 Profiles follow the marked elements. For a marked element, the profile is the window APEX stored if there is one;
 otherwise its main line ± 1 FWHM is summed from the stored point spectra. All profiles are gross counts (background
@@ -909,7 +1095,7 @@ On macOS, Ctrl is ⌘, a right-click is a Control-click or a two-finger click, a
 | Where | Mouse |
 |---|---|
 | images and maps | wheel = zoom (when the grid scrolls: wheel = scroll, Ctrl + wheel = zoom), drag = pan (Pick tool), Shift + box/lasso/click = keep that region, right-click > Annotate = text or marker, double-click = everything |
-| spectra | drag = zoom, wheel = zoom energy, wheel over the y axis or Shift + wheel = zoom y, Shift + drag = energy window, Ctrl + drag = pan, click = identify, Ctrl + click = background point, double-click = everything |
+| spectra | drag = zoom, drag on an axis = scroll along it, wheel = zoom energy, wheel over the y axis or Shift + wheel = zoom y, Shift + drag = energy window, Ctrl + drag = pan, click = identify, Ctrl + click = background point, double-click = everything |
 | profiles | click = the spectrum of that point, wheel = zoom along the line |
 | everywhere | right-click = the menu of what is under the mouse |
 
@@ -938,7 +1124,17 @@ Display ▾ > Calculated BSE computes the composition contrast of one from the s
 pixel. Unmark the elements that are not in the sample. Then bin the pixels (Display ▾ > Calculated BSE > Pixels
 binned 2 × 2 or 4 × 4). The note under the maps says which elements were scaled by their map and which were kept in
 proportion. Up to version 0.3.0 an element with a few counts per pixel (boron in a glass) could turn the whole image
-into noise; later versions keep such an element in proportion to the others.
+into noise; later versions keep such an element in proportion to the others. Up to version 0.3.1 the element maps
+were counted between background windows, which have no free place between close peaks, and a hole or the mount
+showed speckles from black to white; later versions take the net counts from the peak fit and give no value where
+the elements are not detected.
+
+**The calculated BSE says "bin the pixels" and shows nothing.** The map holds too few counts per pixel for a
+composition at each pixel. Display ▾ > Calculated BSE > Pixels binned 2 × 2, then 4 × 4.
+
+**A bright phase is missing in the calculated BSE.** Read the note under the maps: *not in the image: X* names an
+element that is detected and not quantified by the method of the Composition tab (section 7, *Calculated BSE*).
+Run Auto ID to check that the peak belongs to the marked element, then quantify it.
 
 **Is the sample homogeneous?** On a map: Display ▾ > Homogeneity… (section 7, *Homogeneity*). With several spectra
 of one sample: the Mean and SD (n) columns of the Composition tab (section 5) and the Largest difference row of the

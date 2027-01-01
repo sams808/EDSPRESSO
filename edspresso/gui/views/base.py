@@ -11,6 +11,8 @@ from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QAction, QActionGroup
 from PySide6.QtWidgets import QLabel, QSizePolicy, QToolBar, QToolButton, QVBoxLayout, QWidget
 
+from ..widgets import NoteLine
+
 
 @dataclass
 class ExportOption:
@@ -75,12 +77,9 @@ class DocumentView(QWidget):
         self.body.setContentsMargins(0, 0, 0, 0)
         self.body.setSpacing(0)
         lay.addLayout(self.body, 1)
-        self.note = QLabel("")
-        self.note.setObjectName("viewer_note")
-        self.note.setWordWrap(True)
-        self.note.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        self.note.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        self.note.setContentsMargins(8, 2, 8, 4)
+        # one line under the data, whatever its length: the plots and tables keep the height (the whole text is in
+        # its tooltip and behind Details)
+        self.note = NoteLine()
         lay.addWidget(self.note)
 
     # ------------------------------------------------------------------ toolbar helpers

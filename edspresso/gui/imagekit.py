@@ -27,9 +27,11 @@ from .plotkit import pen
 
 AUTO_PCT = (0.5, 99.5)  # automatic display levels: percentiles of the finite values (display only)
 MIN_TILE_PX = 150  # smallest tile width on screen; below it the grid scrolls
-TITLE_PX = 22  # tile title row
-GAP_PX = 6
+TITLE_PX = 24  # tile title row (the height of a 9 pt bold title)
+GAP_PX = 8  # between tiles
+TITLE_GAP_PX = 1  # between a title and its own image: a title reads with the image under it, not the one above
 MARGIN_PX = 4
+_NO_LIMIT = float(np.finfo(np.float32).max)  # Qt's "no maximum" of a layout column (FLT_MAX)
 
 
 def choose_columns(n: int, aspect: float, width_px: float, height_px: float) -> tuple[int, int]:
@@ -40,7 +42,7 @@ def choose_columns(n: int, aspect: float, width_px: float, height_px: float) -> 
     for c in range(1, n + 1):
         rows = -(-n // c)
         w = (width_px - 2 * MARGIN_PX - GAP_PX * (c - 1)) / c
-        h = (height_px - 2 * MARGIN_PX - rows * (TITLE_PX + GAP_PX)) / rows
+        h = (height_px - 2 * MARGIN_PX - rows * (TITLE_PX + TITLE_GAP_PX) - (rows - 1) * GAP_PX) / rows
         size = min(w, h / max(aspect, 1e-6))
         if size > best:
             best_c, best = c, size
@@ -49,7 +51,7 @@ def choose_columns(n: int, aspect: float, width_px: float, height_px: float) -> 
     c = max(1, int((width_px - 2 * MARGIN_PX + GAP_PX) // (MIN_TILE_PX + GAP_PX)))
     rows = -(-n // c)
     w = (width_px - 2 * MARGIN_PX - GAP_PX * (c - 1)) / c
-    return c, int(rows * (w * aspect + TITLE_PX + GAP_PX) + 2 * MARGIN_PX)
+    return c, int(rows * (w * aspect + TITLE_PX + TITLE_GAP_PX) + (rows - 1) * GAP_PX + 2 * MARGIN_PX)
 
 
 def auto_levels(values: np.ndarray, pct=AUTO_PCT) -> tuple[float, float]:
@@ -63,6 +65,25 @@ def auto_levels(values: np.ndarray, pct=AUTO_PCT) -> tuple[float, float]:
     if hi <= lo:
         hi = lo + 1.0
     return lo, hi
+
+
+NET_WHITE_SIGMA = 5.0  # white level of a net map, in counting sigma of a pixel, at the least (display only)
+
+
+def net_levels(values: np.ndarray, noise: float | None = None) -> tuple[float, float]:
+    """Automatic display levels of a map of net counts (background or overlapping lines taken out, so it scatters
+    around zero where the element is not). Black at zero: a net count under zero is noise. White at the 99.5th
+    percentile and not under NET_WHITE_SIGMA counting sigma of a pixel when that noise is known: the 99.5th
+    percentile of pure noise is 2.6 sigma, so a map within its noise stays in the dark half of the scale
+    instead of filling its tile with noise stretched from black to white (seen on a real map: the maps of six
+    marked elements that are not in the sample looked as full as those of the sample). Display only: the
+    values are not changed, and the levels in use are written with every exported figure."""
+    lo, hi = auto_levels(values)
+    if noise is not None and noise > 0:
+        hi = max(hi, NET_WHITE_SIGMA * float(noise))
+    if hi > 0:  # after the white level: a map all under zero with a known noise is black at zero too
+        lo = max(lo, 0.0)
+    return (lo, hi) if hi > lo else (lo, lo + 1.0)
 
 
 def minmax_levels(values: np.ndarray) -> tuple[float, float]:
@@ -110,6 +131,7 @@ class _Tile:
     overlays: list = field(default_factory=list)
     cursor: pg.ScatterPlotItem | None = None
     pending: pg.TextItem | None = None
+    backing: QGraphicsRectItem | None = None  # the black under the image (pixels without a value)
 
 
 class ImageBox(pg.ViewBox):
@@ -215,6 +237,7 @@ class TileCanvas(QWidget):
         self._columns_req = 0
         self._colorbar_req = False
         self._grid = (1, 0)
+        self._sized = (0, 0)  # columns and rows of the layout that hold a size of ours
         self._relayout = QTimer(self)
         self._relayout.setSingleShot(True)
         self._relayout.setInterval(120)
@@ -253,8 +276,32 @@ class TileCanvas(QWidget):
             w, h = 900, 600
         return choose_columns(n, aspect, w, h)
 
+    def _size_cells(self):
+        """Every tile the same size: one fixed width for the columns of the grid, a title one pixel above its own
+        image. Left to the layout, a column takes its width from the titles in it (their minimum and preferred
+        widths differ), and the tiles of one column came out a tenth narrower than those of the others."""
+        lay = self.gw.ci.layout
+        n = len(self._specs)
+        cols = self._grid[0] if n > 1 else 0
+        rows = -(-n // cols) if cols else 0
+        w_px = self.scroll.viewport().width()
+        if w_px < 50:  # not laid out yet: sized at the first resize
+            cols = rows = 0
+        width = (w_px - 2 * MARGIN_PX - GAP_PX * (cols - 1)) / cols if cols else 0.0
+        for c in range(max(cols, self._sized[0])):
+            if c < cols:
+                lay.setColumnFixedWidth(c, width)
+            else:  # a column of a former grid: back to what its items ask for
+                lay.setColumnMinimumWidth(c, 0)
+                lay.setColumnPreferredWidth(c, 0)
+                lay.setColumnMaximumWidth(c, _NO_LIMIT)
+        for r in range(max(rows, self._sized[1])):
+            lay.setRowSpacing(2 * r, TITLE_GAP_PX if r < rows else GAP_PX)
+        self._sized = (cols, rows)
+
     def resizeEvent(self, ev):
         super().resizeEvent(ev)
+        self._size_cells()
         self._relayout.start()
 
     def showEvent(self, ev):
@@ -268,6 +315,7 @@ class TileCanvas(QWidget):
             if grid[0] != self._grid[0] or abs(grid[1] - self._grid[1]) > 4:
                 self.set_tiles(self._specs, 0, self._colorbar_req, keep_view=True)
                 return
+        self._size_cells()
         if self._target_range() is None:  # not zoomed in: fit the image to the tile's new size
             self.view_all()
 
@@ -282,6 +330,7 @@ class TileCanvas(QWidget):
         if n == 0:
             self.gw.setMinimumHeight(0)
             self.scrolling = False
+            self._size_cells()
             return
         aspect = specs[0].height_um / max(specs[0].width_um, 1e-12)
         self._grid = self._layout_for(n, aspect, columns)
@@ -295,6 +344,7 @@ class TileCanvas(QWidget):
             r, c = divmod(i, cols)
             label = self.gw.addLabel(s.title, row=2 * r, col=c, size="9pt", bold=True,
                                      color=QColor(s.title_color or theme.tokens().ink))
+            label.setMinimumWidth(0)  # a long title does not widen its column: every tile has the same width
             box = ImageBox(self, s.key)
             self.gw.addItem(box, row=2 * r + 1, col=c)
             img = pg.ImageItem(axisOrder="row-major")
@@ -328,6 +378,7 @@ class TileCanvas(QWidget):
                 self.gw.addItem(self.colorbar, row=1, col=1)
                 self.colorbar.sigLevelsChangeFinished.connect(self._bar_moved)
                 self._style_colorbar()
+        self._size_cells()
         s0 = self.tiles[self._order[0]].spec
         if target is not None and target[0] == (s0.width_um, s0.height_um):
             self._set_all(target[1], target[2])
@@ -343,6 +394,16 @@ class TileCanvas(QWidget):
         if tile.pending is not None:
             tile.box.removeItem(tile.pending)
             tile.pending = None
+        # under an image, over its extent only: the black of the colour tables, so a pixel without a value (NaN,
+        # drawn transparent) is dark in both schemes. On the light paper it read as the brightest grey of a
+        # calculated BSE image. Not the background of the box: a cell wider than the image showed black bands
+        if tile.backing is None:
+            tile.backing = QGraphicsRectItem(QRectF(0, 0, s.width_um, s.height_um))
+            tile.backing.setPen(pen(theme.IMAGE_BG, 0.0))
+            tile.backing.setBrush(QColor(theme.IMAGE_BG))
+            tile.backing.setZValue(-20)
+            tile.box.addItem(tile.backing, ignoreBounds=True)
+        tile.backing.setVisible(s.values is not None)
         if s.values is None:
             tile.image.clear()
             tile.pending = pg.TextItem(s.pending_text or "computing…", color=QColor(theme.tokens().muted),

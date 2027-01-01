@@ -27,6 +27,8 @@ from .widgets import enable_copy_menu, table_tsv, wrapping_label
 ROW_PX = 70  # height of one stacked profile; with many profiles the stack scrolls
 LABEL_PX = 64  # width of the profile names column
 PICK_PX = 14  # a right-click this near a curve of the overlaid layout is a click on that profile
+LEGEND_ROW_PX = 19  # height of one legend entry (8 pt label and its sample)
+LEGEND_MARGIN_PX = 18  # frame of the legend and the margins of the layout
 SYMBOLS = ("o", "s", "t", "d", "+", "x", "star", "p", "h", "t1", "t2", "t3")  # pyqtgraph symbol codes
 MPL_SYMBOLS = ("o", "s", "^", "D", "P", "X", "*", "p", "h", "v", "<", ">")  # the same order in matplotlib
 
@@ -157,6 +159,17 @@ class ProfilePanel(QWidget):
     def scrolling(self) -> bool:
         return self.gw.minimumHeight() > self.scroll.viewport().height()
 
+    def legend_columns(self, n: int) -> int:
+        """Columns of the legend of the overlaid layout: as many as it takes for the legend to be no taller than
+        the pane. One tall column made the row of the layout taller than the pane: the plot was cut at the bottom."""
+        rows = max(2, (self.scroll.viewport().height() - LEGEND_MARGIN_PX) // LEGEND_ROW_PX)
+        return max(1, -(-n // rows))
+
+    def resizeEvent(self, ev):
+        super().resizeEvent(ev)
+        if self.legend is not None and self.legend_columns(len(self.shown())) != self.legend.columnCount:
+            self.redraw()
+
     # ------------------------------------------------------------------ drawing
     def redraw(self):
         gw = self.gw
@@ -207,7 +220,7 @@ class ProfilePanel(QWidget):
         if not self.stacked:
             # the legend in its own column right of the plot: it never hides a data point
             self.legend = pg.LegendItem(labelTextSize="8pt", labelTextColor=QColor(t.ink), brush=QColor(t.card),
-                                        pen=pen(t.line))
+                                        pen=pen(t.line), colCount=self.legend_columns(len(lines)))
             gw.addItem(self.legend, row=0, col=1)
         for i, p in enumerate(lines):
             pi = self.plots[i if self.stacked else 0]

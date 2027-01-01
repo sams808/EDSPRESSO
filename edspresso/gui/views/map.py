@@ -12,6 +12,7 @@ stored map (opening a map adds them to the marked elements).
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import logging
 
 import numpy as np
@@ -34,7 +35,7 @@ from ...io.elements import atomic_number, symbol
 from ...io.mapline import UNALLOCATED_ARGB
 from ...plot.mapline import phase_rgb
 from .. import theme
-from ..imagekit import TileCanvas, TileSpec, auto_levels, colormap, minmax_levels
+from ..imagekit import TileCanvas, TileSpec, auto_levels, colormap, minmax_levels, net_levels
 from ..plotkit import Curve, SpectrumPlot, edges_of, element_markers
 from .base import DocumentView, ExportOption, FigureRequest
 
@@ -50,6 +51,26 @@ DEPTH_BY = [("blocks", "By blocks of pixels", "The map cut into about 300 blocks
             ("fine", "By blocks, finer", "About 1 200 blocks: four times the detail, four times the time"),
             ("regions", "By kept region", "One depth per kept region (Keep regions, or Shift while selecting), from "
                                           "the region's summed spectrum; no value outside the regions")]
+RGB_SUGGEST_TIP = ("Several red-green-blue images side by side, made from the maps that show structure above their "
+                   "own noise and are bright in different places (maps that show the same picture count once). "
+                   "Right-click one to show it alone")
+# Computed maps that are not shown are kept up to this many (the oldest go first): going from one kind of element
+# maps to another and back does not read the cube again, and a session of many changes of marks does not keep
+# every map it ever computed. A choice.
+CACHE_SPARE = 24
+# Element maps the suggested RGB combinations are made from when the maps shown are counts in a window ("": as
+# shown). Window maps carry the continuum: on a mount, every one of them shows the outline of the sample.
+SUGGEST_FROM = "fit"
+ELEMENT_MAPS = [
+    ("counts", "Counts in the line window", "As APEX stores them: counts per pixel in a window around the line, "
+                                            "continuum and neighbouring lines included"),
+    ("net", "Background-subtracted (side windows)",
+     "Net counts: window minus a background from line-free side windows, per pixel (the integrate_roi model); "
+     "recomputed from the cube. Values can be negative and are not clipped"),
+    ("fit", "From the peak fit (overlapping lines separated)",
+     "Net counts of each element by the peak fit of the whole-map spectrum applied to every pixel: no continuum, "
+     "and lines that overlap are separated. Lines the fit cannot tell apart share one map. Values can be negative"),
+]
 TOOLS = [("pick", "Pick", "Click a pixel for its spectrum; drag to pan"),
          ("box", "Box", "Drag a rectangle: the summed spectrum of its pixels"),
          ("lasso", "Lasso", "Draw around a region: the summed spectrum of the pixels inside"),
@@ -176,9 +197,16 @@ class MapView(DocumentView):
         self.cmap_name = "element"
         self.contrast = "auto"
         self.net = False
+        self.fit = False  # element maps from the peak fit of the whole-map spectrum (`maptools.fit_layers`)
+        self._fit_shared: list[list[str]] = []
+        self._fit_refused = ""  # why the maps of the peak fit could not be made, when they were asked for
         self.overlay = False
         self.single_key: str | None = None
         self.rgb_keys: list[str | None] = [None, None, None]
+        self.rgb_gallery = False  # RGB mode: the suggested combinations side by side, not the one composite
+        self._rgb_chosen = False  # the user set a channel or took a suggestion: the composite is theirs
+        self._rgb_sug: maptools.RgbSuggestions | None = None
+        self._rgb_sug_sig: tuple | None = None
         self.user_levels: dict[str, tuple[float, float]] = {}
         self.hidden: set[str] = set()
         self.bands: list[Layer] = []
@@ -238,6 +266,7 @@ class MapView(DocumentView):
 
         # bottom: spectrum of the selection | profile
         self.spec = SpectrumPlot()
+        self.spec.named_beside = True  # `sel_label` above the plot names a single spectrum
         self.spec.hovered.connect(self._spec_hover)
         self.spec.clicked.connect(self.peak_clicked.emit)
         self.spec.window_selected.connect(self._band_from_window)
@@ -260,6 +289,12 @@ class MapView(DocumentView):
                                  "tab: rename, remove")
         self.keep_box.toggled.connect(self._set_keep)
         head.addWidget(self.keep_box)
+        self.view_all_button = QToolButton()
+        self.view_all_button.setText("View all")
+        self.view_all_button.setToolTip("The whole spectrum again: every energy, counts fitted to the data (also a "
+                                        "double-click in the plot)")
+        self.view_all_button.clicked.connect(lambda: self.spec.view_all())
+        head.addWidget(self.view_all_button)
         self.whole_button = QToolButton()
         self.whole_button.setText("Whole map")
         self.whole_button.setToolTip("Back to the stored sum spectrum of the whole map (Esc)")
@@ -341,7 +376,9 @@ class MapView(DocumentView):
         self.layer_button = self.tb_menu_button("Layer ▾", "Which map the Single view shows", self.layer_menu)
         self.layer_action = self.toolbar.actions()[-1]
         self.rgb_menu = QMenu(self)
-        self.rgb_button = self.tb_menu_button("Channels ▾", "Which maps are red, green and blue", self.rgb_menu)
+        self.rgb_menu.setToolTipsVisible(True)
+        self.rgb_button = self.tb_menu_button("Channels ▾", "Which maps are red, green and blue; combinations worth "
+                                              "looking at, suggested from the maps", self.rgb_menu)
         self.rgb_action = self.toolbar.actions()[-1]
         self.toolbar.addSeparator()
         self.display_menu = QMenu(self)
@@ -382,11 +419,15 @@ class MapView(DocumentView):
         if self.user_levels:
             menu.addAction("Reset dragged levels", self._reset_levels)
         menu.addSeparator()
-        a = menu.addAction("Background-subtracted", self._setter("net", not self.net))
-        a.setCheckable(True)
-        a.setChecked(self.net)
-        a.setToolTip("Element maps as net counts: window minus a background from line-free side windows, per pixel "
-                     "(the integrate_roi model); recomputed from the cube. Values can be negative and are not clipped")
+        sub = menu.addMenu("Element maps")
+        sub.setToolTipsVisible(True)
+        g3 = QActionGroup(sub)
+        for key, text, tip in ELEMENT_MAPS:
+            a = sub.addAction(text, lambda checked=False, k=key: self.set_element_maps(k))
+            a.setCheckable(True)
+            a.setChecked(self.element_maps() == key)
+            a.setToolTip(tip)
+            g3.addAction(a)
         a = menu.addAction("Over the electron image", self._setter("overlay", not self.overlay))
         a.setCheckable(True)
         a.setChecked(self.overlay)
@@ -434,6 +475,15 @@ class MapView(DocumentView):
             g4.addAction(a)
         menu.addSeparator()
         menu.addAction("Homogeneity…", self.run_homogeneity).setToolTip(HOMOGENEITY_TIP)
+
+    def element_maps(self) -> str:
+        """What the element maps hold: a key of ELEMENT_MAPS."""
+        return "fit" if self.fit else "net" if self.net else "counts"
+
+    def set_element_maps(self, key: str):
+        self.fit, self.net = key == "fit", key == "net"
+        self.rebuild()
+        self.touched.emit()
 
     def _setter(self, name, value):
         def slot(*_):
@@ -621,13 +671,15 @@ class MapView(DocumentView):
                 return why or "no composition of the whole map"
             try:
                 return maptools.bse_map(an, comp, avoid, bin_px, progress, cancelled)
-            except ValueError as exc:
+            except maptools.NoImage as exc:  # a reason to show in the tile; anything else is logged by the jobs
                 return str(exc)
 
         def done(result, sig=sig):
             if sig != self._bse_sig:
                 return
             if isinstance(result, str):
+                if result.endswith("bin the pixels"):
+                    result += " (Display ▾ > Calculated BSE)"
                 self._bse_error = f"no calculated BSE: {result}"
                 self.message.emit(f"Could not compute the BSE image: {result}")
             else:
@@ -727,7 +779,11 @@ class MapView(DocumentView):
         for a in self.mode_group.actions():
             a.setChecked(a.data() == mode)
         self._mode_controls()
+        if mode == "rgb":
+            self._rgb_default()
         self.redraw(keep_view=True)
+        if self.rgb_gallery:
+            self._note()
         self.touched.emit()
 
     def _set_tool(self, tool: str):
@@ -744,6 +800,19 @@ class MapView(DocumentView):
         zs = set(self.ws.elements.zs) | set(self.an.spectrum.z_identified)
         zs |= {z for z in (_z_of(e.element) for e in self.m.element_maps) if z}
         return sorted(zs)
+
+    @staticmethod
+    def _cache_key(ly: Layer) -> str:
+        """Name of a computed map in the cache: the layer key AND what its values are computed from. A layer
+        keeps its key while the marked elements change, but not its values: the weights of a map of the peak
+        fit come from the fit of every marked family, and the side windows of a net map avoid their lines.
+        Under the layer key alone the pixels of the former marks stayed, under the new note, in the view and
+        in its exports."""
+        if ly.weights is not None:
+            return f"{ly.key}@{hashlib.sha1(np.ascontiguousarray(ly.weights).tobytes()).hexdigest()}"
+        if ly.windows:
+            return f"{ly.key}@{[(int(a), int(b)) for a, b in ly.windows]}"
+        return ly.key
 
     def _build_layers(self) -> list[Layer]:
         m, an = self.m, self.an
@@ -774,7 +843,8 @@ class MapView(DocumentView):
                 continue
             line = xlines.main_line(z, beam) if beam else None
             if line is None:
-                self._skipped.append(f"{symbol(z)}: no line excited at {beam:g} kV")
+                self._skipped.append(f"{symbol(z)}: no line excited at {beam:g} kV" if beam else
+                                     f"{symbol(z)}: no map (the beam energy is not recorded in this file)")
                 continue
             try:
                 elems.append(maptools.window_layer(an, line, self._avoid()))
@@ -782,7 +852,25 @@ class MapView(DocumentView):
                 self._skipped.append(str(exc))
         order = {z: i for i, z in enumerate(marked)}  # the order of the Elements panel
         elems.sort(key=lambda ly: order.get(ly.z, len(order)))
-        if self.net:
+        self._fit_shared = []
+        self._fit_refused = ""
+        fitted = None
+        if self.fit and beam:
+            try:
+                fitted = maptools.fit_layers(an, marked, beam)
+            except ValueError as exc:  # said, and the side windows instead
+                self._fit_refused = str(exc)
+                self._skipped.append(f"maps from the peak fit not possible ({exc}): background-subtracted with side "
+                                     f"windows instead")
+        elif self.fit:  # no line can be chosen without it: the maps stay the counts of the file, and it is said
+            self._fit_refused = "the beam energy is not recorded in this file"
+            self._skipped.append(f"maps from the peak fit not possible ({self._fit_refused}): the maps are the "
+                                 f"counts stored in the file")
+        if fitted is not None:
+            elems = fitted.layers
+            self._skipped = [s for s in self._skipped if "no line excited" not in s] + fitted.skipped
+            self._fit_shared = fitted.shared
+        elif self.net or self.fit:
             nets = []
             for ly in elems:
                 fam = stored_z.get(ly.z) if ly.kind == "stored" else None
@@ -804,9 +892,13 @@ class MapView(DocumentView):
             out.append(Layer("phases", "Phases (APEX)", "phases", "phase",
                              "PHASEOVERLAYDAT: the phase image as stored by APEX (colours not remapped)",
                              values=phase_rgb(m)))
+        current = {self._cache_key(ly) for ly in out}
         for ly in out:
-            if ly.values is None and ly.key in self._cache:
-                ly.values = self._cache[ly.key]
+            if ly.values is None and self._cache_key(ly) in self._cache:
+                ly.values = self._cache[self._cache_key(ly)]
+        spare = [k for k in self._cache if k not in current]
+        for k in spare[:max(0, len(spare) - CACHE_SPARE)]:
+            del self._cache[k]
         if self.depth_of:
             out.append(self._depth_layer())
         if self.bse_bin:  # next to the electron image it is compared with
@@ -834,21 +926,23 @@ class MapView(DocumentView):
         self.rgb_keys = [k if k in keys else None for k in self.rgb_keys]
         if not any(self.rgb_keys):
             self.rgb_keys = (el + [None, None, None])[:3]
+            self._rgb_chosen = False  # the maps of the user's choice are gone: the first suggestion again
         self._fill_layer_menus()
         self._compute_pending()
         self.redraw(keep_view=True)
         self._note()
 
     def _compute_pending(self):
-        pending = [ly for ly in self.layers if ly.values is None and ly.windows]
+        pending = [ly for ly in self.layers if ly.values is None and (ly.windows or ly.weights is not None)]
         if not pending:
             return
         m = self.m
         copies = [dataclasses.replace(ly, values=None) for ly in pending]
+        names = [self._cache_key(c) for c in copies]
 
         def work(progress, cancelled):
             maptools.compute_layers(m, copies, progress, cancelled)
-            return {c.key: c.values for c in copies}
+            return {name: c.values for name, c in zip(names, copies)}
 
         self._progress = 0.0
         self.ws.jobs.submit(f"layers:{self.key()}", f"Computing {len(copies)} map(s) from the spectrum cube", work,
@@ -865,8 +959,8 @@ class MapView(DocumentView):
     def _layers_done(self, values: dict):
         self._cache.update(values)
         for ly in self.layers:
-            if ly.values is None and ly.key in values:
-                ly.values = values[ly.key]
+            if ly.values is None and self._cache_key(ly) in values:
+                ly.values = values[self._cache_key(ly)]
         self.redraw(keep_view=True)
         self._note()
 
@@ -902,6 +996,8 @@ class MapView(DocumentView):
             return self.user_levels[ly.key]
         if ly.kind == "electron":
             return minmax_levels(ly.values)
+        if ly.kind == "net" and self.contrast == "auto":
+            return net_levels(ly.values, ly.noise)
         return auto_levels(ly.values) if self.contrast == "auto" else minmax_levels(ly.values)
 
     def _spec(self, ly: Layer, single: bool = False) -> TileSpec:
@@ -918,20 +1014,97 @@ class MapView(DocumentView):
             s.underlay_levels = minmax_levels(self.m.electron_image)
         return s
 
-    def _rgb_spec(self) -> TileSpec:
+    def _rgb_spec(self, keys=None, key: str = "rgb", tooltip: str = "") -> TileSpec:
+        keys = self.rgb_keys if keys is None else keys
         chans, levels, names = [], [], []
-        for k, col in zip(self.rgb_keys, "RGB"):
+        for k, col in zip(keys, "RGB"):
             ly = self.layer(k)
             chans.append(ly.values if ly is not None else None)
             levels.append(self.levels_of(ly) if ly is not None else None)
             names.append(f"{col}: {ly.title}" if ly is not None else f"{col}: —")
         ready = any(c is not None for c in chans) and all(
-            (self.layer(k) is None) or (self.layer(k).values is not None) for k in self.rgb_keys)
+            (self.layer(k) is None) or (self.layer(k).values is not None) for k in keys)
         from ...plot.layers import rgb_composite
         rgb = rgb_composite(chans, levels) if ready else None
-        return TileSpec("rgb", "   ".join(names), self.width_um, self.height_um, values=rgb,
-                        tooltip="Each channel scaled between its display levels (display only)",
+        return TileSpec(key, "  ·  ".join(names), self.width_um, self.height_um, values=rgb,
+                        tooltip=(tooltip + " " if tooltip else "") + "Each channel scaled between its display "
+                                                                     "levels (display only)",
                         pending_text=f"computing {100 * self._progress:.0f} %")
+
+    # ------------------------------------------------------------------ suggested combinations
+    def rgb_suggestions(self) -> maptools.RgbSuggestions:
+        """Red-green-blue combinations of the element maps as shown that are worth looking at
+        (`maptools.rgb_suggestions`); worked out again when a map changes."""
+        lys = self.element_layers()
+        sig = tuple((ly.key, id(ly.values)) for ly in lys)
+        if self._rgb_sug is None or sig != self._rgb_sug_sig:
+            self._rgb_sug, self._rgb_sug_sig = maptools.rgb_suggestions(lys, (self.px, self.py)), sig
+        return self._rgb_sug
+
+    def _rgb_default(self):
+        """Until the user chooses the channels, the composite is the first suggested combination when there is
+        one: the first three element maps are often three maps of noise."""
+        if self._rgb_chosen:
+            return
+        sug = self.rgb_suggestions().suggestions
+        if sug and list(sug[0].keys) != self.rgb_keys:
+            self.rgb_keys = list(sug[0].keys)
+            self._fill_layer_menus()
+
+    def set_rgb_gallery(self, on: bool):
+        """The suggested combinations side by side (on), or the one composite of the Channels menu. Maps of
+        counts in a window carry the continuum (on a mount, every one of them shows the outline of the sample): the
+        suggestions are made from the maps of the peak fit, which the view switches to, and says so."""
+        switched = on and SUGGEST_FROM == "fit" and self.element_maps() == "counts" and bool(self.beam_kev())
+        said = ""  # in front of the one message of this call: the status bar keeps the last message only
+        if switched:
+            # `rebuild`, as for a choice in the menu: the keys of the single map and of the channels are those
+            # of the count maps, which are gone (the composite read "R: — · G: — · B: —" otherwise)
+            self.set_element_maps("fit")
+            if self._fit_refused:  # the maps shown are the side-window ones: the menu says what is shown
+                self.fit, self.net = False, True
+                said = (f"Element maps switched to background-subtracted maps for the suggestions (the peak fit "
+                        f"is not possible: {self._fit_refused}; Display ▾ > Element maps to go back). ")
+            else:
+                said = ("Element maps switched to the peak fit for the suggestions (Display ▾ > Element maps to "
+                        "go back). ")
+        sug = self.rgb_suggestions() if on else None
+        if on and not sug.suggestions and sug.pending:  # stays on: `redraw` shows them when the maps are there
+            self.message.emit(f"{said}The combinations are shown once the maps are computed "
+                              f"({len(sug.pending)} to go).")
+        elif on and not sug.suggestions:
+            on = False
+            self.message.emit(said + sug.summary())
+        elif on:
+            self.message.emit(said + sug.summary() + " Right-click one to show it alone.")
+        self.rgb_gallery = bool(on)
+        self._fill_layer_menus()
+        if self.mode != "rgb":
+            self.set_mode("rgb")
+        else:
+            self.redraw(keep_view=True)
+        self._note()
+
+    def use_suggestion(self, i: int):
+        """Make the i-th suggested combination the composite, shown alone."""
+        sug = self.rgb_suggestions().suggestions
+        if not 0 <= i < len(sug):
+            return
+        self.rgb_keys = list(sug[i].keys)
+        self._rgb_chosen = True
+        self.set_rgb_gallery(False)
+
+    def _rgb_keys_of(self, tile_key: str) -> list[str | None]:
+        """The layers of the three channels of an RGB tile: a suggested combination, or the composite."""
+        if self.rgb_gallery and tile_key.startswith("rgbs:"):
+            sug = self.rgb_suggestions().suggestions
+            i = int(tile_key[5:])
+            if i < len(sug):
+                return list(sug[i].keys)
+        return list(self.rgb_keys)
+
+    def _gallery_specs(self) -> list[TileSpec]:
+        return [self._rgb_spec(s.keys, f"rgbs:{i}", s.why) for i, s in enumerate(self.rgb_suggestions().suggestions)]
 
     def redraw(self, keep_view: bool = True):
         if self.mode == "grid":
@@ -942,7 +1115,20 @@ class MapView(DocumentView):
             self.canvas.set_tiles([self._spec(ly, single=True)] if ly else [], columns=1, colorbar=True,
                                   keep_view=keep_view)
         else:
-            self.canvas.set_tiles([self._rgb_spec()], columns=1, keep_view=keep_view)
+            self._rgb_default()  # maps computed since RGB was entered count too
+            specs = self._gallery_specs() if self.rgb_gallery else []
+            # nothing to show while maps are being computed: the one composite meanwhile, and the combinations
+            # come back with the maps. Switched off only when the maps are there and nothing is left to suggest,
+            # and then said
+            if self.rgb_gallery and not specs and not self.rgb_suggestions().pending:
+                self.rgb_gallery = False
+                self.message.emit(self.rgb_suggestions().summary())
+                self._fill_layer_menus()
+                self._note()
+            if specs:
+                self.canvas.set_tiles(specs, keep_view=keep_view)
+            else:
+                self.canvas.set_tiles([self._rgb_spec()], columns=1, keep_view=keep_view)
         self._show_profile()
 
     def _levels_dragged(self, key: str, lo: float, hi: float):
@@ -958,6 +1144,16 @@ class MapView(DocumentView):
             a.setChecked(ly.key == self.single_key)
             g.addAction(a)
         self.rgb_menu.clear()
+        a = self.rgb_menu.addAction("Suggest combinations")
+        a.setCheckable(True)
+        a.setChecked(self.rgb_gallery)
+        a.setToolTip(RGB_SUGGEST_TIP)
+        a.triggered.connect(lambda checked=False: self.set_rgb_gallery(bool(checked)))
+        if self.rgb_gallery:
+            for i, s in enumerate(self.rgb_suggestions().suggestions):
+                self.rgb_menu.addAction("Show alone: " + " · ".join(s.titles), self._suggestion_setter(i)
+                                        ).setToolTip(s.why)
+        self.rgb_menu.addSeparator()
         el = self.element_layers()
         for i, col in enumerate(("Red", "Green", "Blue")):
             sub = self.rgb_menu.addMenu(col)
@@ -985,8 +1181,17 @@ class MapView(DocumentView):
     def _rgb_setter(self, i, key):
         def slot(*_):
             self.rgb_keys[i] = key
+            self._rgb_chosen = True
+            if self.rgb_gallery:  # the choice is shown: the composite alone
+                self.set_rgb_gallery(False)
+                return
             self._fill_layer_menus()
             self.redraw(keep_view=True)
+        return slot
+
+    def _suggestion_setter(self, i):
+        def slot(*_):
+            self.use_suggestion(i)
         return slot
 
     def on_elements_changed(self):
@@ -996,7 +1201,7 @@ class MapView(DocumentView):
     def on_preview_changed(self):
         beam = self.beam_kev()
         if beam:
-            self.spec.set_markers(element_markers(self.ws.elements, beam, 0.0, beam))
+            self.spec.set_markers(element_markers(self.ws.elements, beam, 0.0, beam, self.spectra_drawn()))
 
     def restyle(self):
         self.canvas.restyle()
@@ -1045,7 +1250,7 @@ class MapView(DocumentView):
         elif self.mode == "single":
             shown = [self.layer(self.single_key)]
         else:
-            shown = [self.layer(k) for k in self.rgb_keys if k]
+            shown = [self.layer(k) for k in dict.fromkeys(self._rgb_keys_of(key)) if k]
         vals = "  ·  ".join(self._value_text(ly, r, c) for ly in shown if ly is not None)
         self.readout.emit(f"x {x:.2f} µm, y {y:.2f} µm  |  pixel row {r}, col {c}  |  {vals}")
 
@@ -1364,7 +1569,7 @@ class MapView(DocumentView):
         beam = self.beam_kev() or float(sp.energy_kev[-1])
         self.spec.set_curves(curves, x_max=min(beam, float(sp.energy_kev[-1])), keep_view=keep_view)
         self.spec.set_y_label(REGION_Y_LABEL[self.spec_norm])
-        self.spec.set_markers(element_markers(self.ws.elements, beam, 0.0, beam))
+        self.spec.set_markers(element_markers(self.ws.elements, beam, 0.0, beam, self.spectra_drawn()))
         self._fit_areas({key: one for key, _, one, _ in shown}, {key: col for key, _, _, col in shown})
         lt = f"live time {sp.live_time_s:.4g} s{' (nominal)' if sp is not whole else ' (nominal, whole map)'}"
         more = f"  ·  {len(self.kept)} kept region{'s' if len(self.kept) != 1 else ''}" if self.kept else ""
@@ -1440,15 +1645,23 @@ class MapView(DocumentView):
     # ================================================================== profile
     def profile_layers(self) -> list[Layer]:
         """The layers whose profiles are shown: the count maps shown in the current mode (not the electron image,
-        nor the computed layers: a depth or a backscatter coefficient is not summed across the line)."""
+        nor the computed layers: a depth or a backscatter coefficient is not summed across the line; in the grid,
+        not the total counts when element maps are shown)."""
         if self.mode == "single":
             shown = [self.layer(self.single_key)]
         elif self.mode == "rgb":
-            shown = [self.layer(k) for k in self.rgb_keys]
+            keys = ([k for s in self.rgb_suggestions().suggestions for k in s.keys] if self.rgb_gallery
+                    else self.rgb_keys)
+            shown = [self.layer(k) for k in dict.fromkeys(keys)]  # a map in two channels or combinations: once
         else:
             shown = [ly for ly in self.layers if ly.key not in self.hidden]
-        return [ly for ly in shown if ly is not None and ly.values is not None and ly.values.ndim == 2
-                and ly.kind not in ("electron", "phases", "depth", "bse")]
+        out = [ly for ly in shown if ly is not None and ly.values is not None and ly.values.ndim == 2
+               and ly.kind not in ("electron", "phases", "depth", "bse")]
+        if self.mode == "grid" and any(ly.kind != "total" for ly in out):
+            # next to element maps the total counts (all channels) would set the scale of the shared axis and
+            # flatten every element profile: its profile is that of the Single view of Total counts
+            out = [ly for ly in out if ly.kind != "total"]
+        return out
 
     def profile_series(self, scheme: str | None = None) -> tuple[np.ndarray, list[ProfileLine]]:
         """(distance µm, profiles) along the drawn line, summed over profile_width pixels across."""
@@ -1620,9 +1833,18 @@ class MapView(DocumentView):
 
     # ================================================================== menus
     def _tile_menu(self, key: str, gpos, x: float, y: float):
+        self.tile_menu(key, x, y).exec(gpos)
+
+    def tile_menu(self, key: str, x: float, y: float) -> QMenu:
+        """The context menu of a map tile, for a right-click at (x, y) micrometres."""
         menu = QMenu(self)
         menu.setToolTipsVisible(True)
         ly = self.layer(key)
+        if self.mode == "rgb" and self.rgb_gallery and key.startswith("rgbs:"):
+            menu.addAction("Show this combination alone", self._suggestion_setter(int(key[5:])))
+            menu.addAction("Back to the one composite", lambda: self.set_rgb_gallery(False))
+        elif self.mode == "rgb":
+            menu.addAction("Suggest combinations", lambda: self.set_rgb_gallery(True)).setToolTip(RGB_SUGGEST_TIP)
         if ly is not None:
             if self.mode != "single":
                 menu.addAction(f"Show {ly.title} large", self._single_setter(ly.key))
@@ -1630,10 +1852,6 @@ class MapView(DocumentView):
                 menu.addAction(f"Hide {ly.title} here", lambda: (self.hidden.add(key), self.redraw()))
             if ly.z and ly.z in self.ws.elements:
                 menu.addAction(f"Unmark {symbol(ly.z)} (every view)", lambda: self.ws.elements.remove(ly.z))
-            if ly.values is not None and ly.values.ndim == 2 and ly.kind != "electron":
-                sub = menu.addMenu(f"Spectrum of the brightest pixels of {ly.title}")
-                for f in (0.05, 0.1, 0.25):
-                    sub.addAction(f"{100 * f:g} %", self._brightest(key, f))
             if ly.kind == "phases":
                 pix = self.pixel_at(x, y)
                 if pix is not None:
@@ -1644,24 +1862,30 @@ class MapView(DocumentView):
         if self.hidden and self.mode == "grid":
             menu.addAction("Show all maps", lambda: (self.hidden.clear(), self.redraw()))
         menu.addSeparator()
+        regions = menu.addMenu("Regions")  # one submenu: the menu stays within a dozen rows
         reg = self.region_at(x, y)
         if reg is not None:
-            menu.addAction(f"Remove region {reg.label}", lambda: self.remove_regions([reg]))
-        menu.addAction("Keep the current selection", self.keep_selection).setEnabled(self._can_keep())
+            regions.addAction(f"Remove region {reg.label}", lambda: self.remove_regions([reg]))
+        regions.addAction("Keep the current selection", self.keep_selection).setEnabled(self._can_keep())
         if self.kept:
-            menu.addAction(f"Remove all kept regions ({len(self.kept)})", lambda: self.remove_regions(list(self.kept)))
-        menu.addSeparator()
+            regions.addAction(f"Remove all kept regions ({len(self.kept)})",
+                              lambda: self.remove_regions(list(self.kept)))
         self.annotations.fill_menu(menu, key, x, y)
         menu.addSeparator()
-        menu.addAction("Whole-map spectrum", self.whole_map).setEnabled(self.sel_spec is not self.an.spectrum)
-        menu.addAction("Spectrum → Compare", self.send_to_compare)
+        spec = menu.addMenu("Spectrum")  # one submenu: the menu stays within a dozen rows
+        if ly is not None and ly.values is not None and ly.values.ndim == 2 and ly.kind != "electron":
+            for f in (0.05, 0.1, 0.25):
+                spec.addAction(f"Of the brightest {100 * f:g} % of the pixels of {ly.title}", self._brightest(key, f))
+            spec.addSeparator()
+        spec.addAction("Of the whole map", self.whole_map).setEnabled(self.sel_spec is not self.an.spectrum)
+        spec.addAction("Send to Compare", self.send_to_compare)
         menu.addAction("Homogeneity…", self.run_homogeneity).setToolTip(HOMOGENEITY_TIP)
         menu.addAction("View all", self.canvas.view_all)
         menu.addSeparator()
         menu.addAction("Export figure…", self._export)
         menu.addAction("Export map data (TIFF + CSV)…", self.export_data_dialog)
         menu.addAction("Copy view as image", lambda: self.ws.copy_image(self.canvas.grab_image()))
-        menu.exec(gpos)
+        return menu
 
     def _brightest(self, key, f):
         def slot(*_):
@@ -1669,31 +1893,41 @@ class MapView(DocumentView):
         return slot
 
     def _spec_menu(self, gpos, e: float):
+        self.spec_menu(gpos, e).exec(gpos)
+
+    def spec_menu(self, gpos, e: float) -> QMenu:
+        """The context menu of the spectrum, for a right-click at the screen position `gpos`, energy e (keV)."""
         from ..plotkit import add_curve_actions
         menu = QMenu(self)
         add_curve_actions(menu, self.spec, gpos, self)
         menu.addAction("Identify peak here", lambda: self.peak_clicked.emit(e))
+        from ..plotkit import add_label_menu
+        add_label_menu(menu, self.ws.elements, self.an.spectrum, e)
+        menu.addSeparator()
         menu.addAction("View all", self.spec.view_all)
+        show = menu.addMenu("Display")  # one submenu: the menu stays within a dozen rows
+        show.setToolTipsVisible(True)
         from ..plotkit import add_areas_toggle, add_legend_toggle
-        add_legend_toggle(menu, self.spec)
-        add_areas_toggle(menu, self.spec)
-        from ..plotkit import add_background_menu
-        add_background_menu(menu, self.spec, e)
-        menu.addAction("Whole-map spectrum", self.whole_map).setEnabled(self.sel_spec is not self.an.spectrum)
-        menu.addAction("Spectrum → Compare", self.send_to_compare)
-        a = menu.addAction("Log scale", lambda: self.spec.set_log(not self.spec.log_y))
+        add_legend_toggle(show, self.spec)
+        add_areas_toggle(show, self.spec)
+        a = show.addAction("Log scale", lambda: self.spec.set_log(not self.spec.log_y))
         a.setCheckable(True)
         a.setChecked(self.spec.log_y)
         from ..plotkit import add_scale_menus
-        add_scale_menus(menu, self.spec_norm, self.spec_offset, len(self.spec.curves()), self.set_spec_norm,
+        add_scale_menus(show, self.spec_norm, self.spec_offset, len(self.spec.curves()), self.set_spec_norm,
                         self.set_spec_offset)
+        from ..plotkit import add_background_menu
+        add_background_menu(menu, self.spec, e)
+        menu.addSeparator()
+        menu.addAction("Whole-map spectrum", self.whole_map).setEnabled(self.sel_spec is not self.an.spectrum)
+        menu.addAction("Spectrum → Compare", self.send_to_compare)
         band = menu.addAction("Map an energy band: Shift + drag here")
         band.setEnabled(False)
         menu.addSeparator()
         menu.addAction("Export spectrum figure…", self._export_spectrum_figure)
         menu.addAction("Export spectrum (CSV + MSA)…", self._export_spectrum)
         menu.addAction("Copy spectrum as image", lambda: self.ws.copy_image(self.spec.grab_image()))
-        menu.exec(gpos)
+        return menu
 
     def set_spec_norm(self, norm: str):
         """How the spectra of the Spectrum tab are scaled (plotkit.REGION_NORMS); remembered."""
@@ -1719,8 +1953,19 @@ class MapView(DocumentView):
                  f"dwell {m.dwell_us:g} µs × {m.n_frames} frame(s)"]
         if n_comp:
             parts.append(f"{n_comp} map(s) recomputed from the cube")
-        if self.net:
+        if self.fit and any(ly.weights is not None for ly in self.layers):
+            parts.append("element maps from the peak fit of the whole-map spectrum: net counts, overlapping lines "
+                         "separated (can be negative)")
+            for names in self._fit_shared:
+                parts.append(f"{', '.join(names[:-1])} and {names[-1]} stand in one peak that the fit cannot split: "
+                             f"one map for them (unmark the elements that are not in the sample to split it)")
+        elif (self.net or self.fit) and any(ly.kind == "net" for ly in self.layers):
             parts.append("element maps background-subtracted (can be negative)")
+        if self.mode == "rgb" and self.rgb_gallery:
+            sug = self.rgb_suggestions()
+            parts.append("suggested combinations, from the maps as shown: " + sug.summary().rstrip(".")
+                         + " (right-click one to show it alone)")
+            parts += sug.details()
         if self.depth_of:
             dm = self._depth
             if dm is None:
@@ -1744,15 +1989,72 @@ class MapView(DocumentView):
                         f"{self._bse.eta_whole:.3f})")
                 if self._bse.held:
                     text += f"; without a map of their own, spread evenly: {', '.join(self._bse.held)}"
+                if self._bse.left_out:
+                    text += (f"; not in the image: {', '.join(self._bse.left_out)} (not quantified with this "
+                             f"method: Composition tab)")
                 if self._bse.n_empty:
-                    text += f"; {self._bse.n_empty} {'pixel' if self.bse_bin == 1 else 'bin'}(s) without a value"
+                    unit = "pixel" if self.bse_bin == 1 else "bin"
+                    text += f"; {self._bse.n_empty} {unit}(s) without a value"
+                    if self._bse.n_faint:
+                        text += (f" ({self._bse.n_faint} where the elements are not detected: hole, shadow, "
+                                 f"mount or too few counts)")
                 parts.append(text + "; composition contrast only, method in the tile's tooltip")
         if getattr(self, "_skipped", None):
             parts.append("not mapped: " + "; ".join(self._skipped))
         if self._hidden_stored:
             parts.append(f"{len(self._hidden_stored)} stored map(s) of unmarked elements hidden "
                          f"({', '.join(self._hidden_stored)}): mark them, or EDAX set")
-        self.note.setText(". ".join(parts) + ". Display levels and colours are display-only.")
+        self.note.setText(". ".join(parts) + ". Display levels and colours are display-only.",
+                          short="  ·  ".join(self._note_short()),
+                          parts=[p[0].upper() + p[1:] + "." for p in parts]
+                          + ["Display levels and colours are display-only."])
+
+    def _note_short(self) -> list[str]:
+        """The line under the maps: what the map is, then what the user has to know now about the calculated layers
+        and the maps left out (each in a few words; the sentences are behind Details)."""
+        m = self.m
+        square = abs(self.px - self.py) <= 0.01 * self.px
+        size = f"{self.px:.3g} µm/px" if square else f"{self.px:.3g} × {self.py:.3g} µm/px"
+        out = [f"{m.n_points} × {m.n_lines} px", size if self.px_known else "pixel size not recorded",
+               f"dwell {m.dwell_us:g} µs × {m.n_frames} frame{'s' if m.n_frames != 1 else ''}"]
+        if self.fit and any(ly.weights is not None for ly in self.layers):
+            out.append("maps from the peak fit")
+            if self._fit_shared:
+                out.append("! " + "; ".join(" + ".join(n.split(" ")[0] for n in names) for names in self._fit_shared)
+                           + " not separable")
+        elif (self.net or self.fit) and any(ly.kind == "net" for ly in self.layers):
+            out.append("background-subtracted")
+        if self.mode == "rgb" and self.rgb_gallery:
+            out.append(f"{len(self.rgb_suggestions().suggestions)} suggested combinations: right-click one to show "
+                       f"it alone")
+        if self.depth_of:
+            dm = self._depth
+            if dm is None:
+                out.append(self._depth_error or ("depth map stopped" if self._depth_stopped() else
+                                                 "depth map being computed"))
+            elif self.depth_by == "regions" and not dm.n_parts:
+                out.append("depth map: no kept region yet")
+            elif dm.failed:
+                out.append(f"depth map: {len(dm.failed)} of {dm.n_parts} without a depth")
+        if self.bse_bin:
+            if self._bse is None:
+                out.append(self._bse_error or ("calculated BSE stopped" if self._bse_stopped() else
+                                               "calculated BSE being computed"))
+            else:
+                facts = []
+                if self._bse.left_out:
+                    facts.append(f"{', '.join(self._bse.left_out)} not in the image")
+                if self._bse.n_empty:
+                    unit = "pixel" if self.bse_bin == 1 else "bin"
+                    facts.append(f"{self._bse.n_empty} {unit}{'s' if self._bse.n_empty != 1 else ''} without a value")
+                if facts:
+                    out.append("calculated BSE: " + ", ".join(facts))
+        if getattr(self, "_skipped", None):
+            out.append(f"{len(self._skipped)} element{'s' if len(self._skipped) != 1 else ''} not mapped")
+        if self._hidden_stored:
+            out.append(f"{len(self._hidden_stored)} stored map{'s' if len(self._hidden_stored) != 1 else ''} hidden "
+                       f"(unmarked)")
+        return out
 
     # ================================================================== contract
     def key(self) -> str:
@@ -1792,6 +2094,17 @@ class MapView(DocumentView):
     def spectra_held(self):
         return [sp for sp in (self.sel_spec, *(k.spec for k in self.kept)) if sp is not None]
 
+    def spectra_drawn(self) -> list:
+        """The spectra of the curves of the spectrum panel (`_show_spectrum`): the whole map when it is drawn
+        beside a selection, the kept regions, the selection. What the markers of the plot are chosen from: with
+        the selection alone, a pixel of thirty counts took the sum-peak markers off the whole-map curve drawn
+        beside it."""
+        sp, whole = self.sel_spec, self.an.spectrum
+        if sp is None:
+            return []
+        with_whole = sp is not whole and whole is not None and whole.live_time_s > 0
+        return ([whole] if with_whole else []) + [one for _, _, one, _ in self.shown_spectra()]
+
     def names_changed(self, old_labels):
         if old_labels:  # the notes of the Composition tab name the spectrum they are about
             self._update_composition()
@@ -1814,15 +2127,18 @@ class MapView(DocumentView):
         from ...plot.layers import Panel, element_cmap, rgb_composite
         out = []
         if self.mode == "rgb":
-            chans = [self.layer(k) for k in self.rgb_keys]
-            vals = [ly.values if ly is not None else None for ly in chans]
-            if not any(v is not None for v in vals):
-                return []
-            rgb = rgb_composite(vals, [self.levels_of(ly) if ly is not None else None for ly in chans])
-            title = "   ".join(f"{c}: {ly.title}" for c, ly in zip("RGB", chans) if ly is not None)
-            note = "; ".join(f"{c} = {ly.title} ({ly.note}), levels {self.levels_of(ly)}" for c, ly in zip("RGB", chans)
-                             if ly is not None)
-            return [Panel(title, rgb, None, None, "", note)]
+            combos = [s.keys for s in self.rgb_suggestions().suggestions] if self.rgb_gallery else [self.rgb_keys]
+            for keys in combos:
+                chans = [self.layer(k) for k in keys]
+                vals = [ly.values if ly is not None else None for ly in chans]
+                if not any(v is not None for v in vals):
+                    continue
+                rgb = rgb_composite(vals, [self.levels_of(ly) if ly is not None else None for ly in chans])
+                title = "   ".join(f"{c}: {ly.title}" for c, ly in zip("RGB", chans) if ly is not None)
+                note = "; ".join(f"{c} = {ly.title} ({ly.note}), levels {self.levels_of(ly)}"
+                                 for c, ly in zip("RGB", chans) if ly is not None)
+                out.append(Panel(title, rgb, None, None, "", note))
+            return out
         lys = ([self.layer(self.single_key)] if self.mode == "single"
                else [ly for ly in self.layers if ly.key not in self.hidden])
         for ly in lys:
@@ -1846,7 +2162,8 @@ class MapView(DocumentView):
         from ...plot.layers import draw_panels, grid_height_mm
         n = len(panels)
         aspect = self.height_um / self.width_um
-        single = self.mode != "grid"
+        gallery = self.mode == "rgb" and self.rgb_gallery  # several composites side by side, like the grid
+        single = self.mode != "grid" and not gallery
 
         def height_for(w, s):
             cols = 1 if single else int(s.get("columns", "auto") if str(s.get("columns", "auto")).isdigit() else 0) or \
@@ -1876,11 +2193,12 @@ class MapView(DocumentView):
             opts.append(ExportOption("colorbar", "Colour bar", True, "Values of the colours (the display levels)"))
         elif not single:
             opts.append(ExportOption("columns", "Columns", ["auto", "1", "2", "3", "4", "5", "6"], "Maps per row"))
-        stem = f"{self.an.label.replace(' / ', '__')}_{self.mode}"
-        return FigureRequest(what=f"Map: {self.an.label} ({self.mode})", suggested_name=stem,
+        mode = self.mode + ("_suggestions" if gallery else "")
+        stem = f"{self.an.label.replace(' / ', '__')}_{mode}"
+        return FigureRequest(what=f"Map: {self.an.label} ({mode.replace('_', ' ')})", suggested_name=stem,
                              folder=self.ws.default_dir(self.project), draw=draw, width_mm=175 if not single else 120,
                              height_for=height_for, options=opts, data_export=self.export_data,
-                             kind=f"map_{self.mode}")
+                             kind=f"map_{mode}")
 
     def export_data(self, folder):
         from ...export.mapline import export_map, write_array_tiff

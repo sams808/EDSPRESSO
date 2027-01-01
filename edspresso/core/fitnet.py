@@ -127,6 +127,7 @@ class FitResult:
     problems: list = field(default_factory=list)  # fit problems in words (refinement not converged, at a limit, singular)
     held_at_zero: list = field(default_factory=list)  # secondary families (L/M next to a main family) held at 0
     no_peak: list = field(default_factory=list)  # (Z, family) of the light-element K lines with no peak: not fitted
+    solved: list = field(default_factory=list)  # (Z, family) of the final linear solve: fitted and not held at 0
 
     def net_of(self, z: int) -> FamilyNet | None:
         return next((f for f in self.families if f.z == z), None)
@@ -588,6 +589,7 @@ def _fit(spec: Spectrum, families: list[tuple[int, str]], emin_kev: float = EMIN
                             f"uncertain")
     if used:
         r.held_at_zero = [f"{symbol(used_keys[i][0])} {used_keys[i][1]}" for i in held]
+        r.solved = [] if singular else [k for i, k in enumerate(used_keys) if i not in held]
     for i, f in enumerate(r.families):
         if (f.z, f.family) in not_fitted:
             r.families[i] = FamilyNet(f.z, f.family, 0.0, float("nan"), not_fitted[(f.z, f.family)])
@@ -601,6 +603,63 @@ def _fit(spec: Spectrum, families: list[tuple[int, str]], emin_kev: float = EMIN
     r.families += seen_companions
     r.problems = problems
     return r
+
+
+# `net_weights`: a family is in the least squares of shortened spectra when its filtered reference reaches into
+# their channels with more than this part of its top (a numerical cut, not a physical one: a Gaussian is a
+# millionth of its top 5.3 sigma from its centre, and a family wholly above the spectra is exactly out)
+_REACH = 1e-6
+
+
+def net_weights(spec: Spectrum, fit: FitResult, n_channels: int | None = None) -> tuple[list[FamilyNet], np.ndarray]:
+    """The linear part of a fit as weights on the counts: (families, w) with w[k] @ counts = net counts of
+    families[k], for a spectrum of the same detector and settings as `spec` (a pixel of the map whose sum spectrum
+    `spec` was fitted, `fit`).
+
+    The references are those of `fit` at its refined positions and widths, and the weights of the least squares
+    are its own (1 / variance of the filtered counts of `spec`): the estimate is linear in the counts, so the nets
+    of the pixels of a map add up to the net of their summed spectrum, and the Poisson variance of a net is
+    (w[k] ** 2) @ counts. Overlapping lines are separated as in the fit, and the top-hat filter removes the
+    background under each line (no side window).
+    Families: those of the final linear solve (`FitResult.solved`; a family held at 0 or with no peak at its line
+    has no weights). n_channels: the spectra hold only the first n_channels channels of the axis of `spec` (the
+    pixel spectra of a map are shorter than its sum spectrum): the least squares is then solved on the channels
+    they can filter. A family whose strongest line lies above them has no weights; it stays in the least squares
+    when a part of it reaches into those channels (the foot of its peak, a weaker line of the family: left out,
+    those counts went to its neighbours, +26 % on Al K next to a cut Si K on a simulated map). With every channel,
+    w @ spec.counts is the net of `fit`. ValueError when no family is left or two of them cannot be told apart."""
+    n_all = len(spec.counts)
+    n = n_all if n_channels is None else min(int(n_channels), n_all)
+    h = top_hat(spec)
+    fitted = fit.fitted & (np.arange(n_all) < n - len(h) // 2)
+    if not fitted.any():
+        raise ValueError("no fitted channel in the spectra")
+    e_last = float(spec.energy_kev[np.flatnonzero(fitted)[-1]])
+    solved = set(fit.solved)
+    cand = [f for f in fit.families if (f.z, f.family) in solved and f.lines]
+    sh = (fit.refined.get("offset_ev", 0.0) / 1000, fit.refined.get("gain_rel", 0.0))
+    cols = [np.convolve(reference(spec, f.lines, sh, fit.refined.get("fwhm2_add_ev2", 0.0), anchors_of(fit.refined),
+                                  fit.refined.get("low_fwhm2_add_ev2")), h, mode="same") for f in cand]
+    # in the least squares: every family whose filtered reference reaches into the fitted channels
+    reach = [k for k, c in enumerate(cols) if np.abs(c[fitted]).max() > _REACH * np.abs(c).max()]
+    # with weights of its own: its strongest line is in them
+    own = [k for k in reach if max(cand[k].lines, key=lambda l: l[2])[1] <= e_last]
+    if not own:
+        raise ValueError("no fitted line family in the spectra")
+    a = np.stack([cols[k] for k in reach], axis=1)[fitted]
+    aw = a / fit.filtered_var[fitted][:, None]
+    normal = a.T @ aw
+    # solved on columns of unit size: the foot of a cut peak is a column many orders of magnitude below the others
+    size = np.sqrt(np.diag(normal))
+    try:
+        cov = np.linalg.inv(normal / np.outer(size, size)) / np.outer(size, size)
+    except np.linalg.LinAlgError:
+        raise ValueError("line families not separable in the channels of the spectra") from None
+    m = np.zeros((len(own), n_all))
+    m[:, fitted] = (cov @ aw.T)[[reach.index(k) for k in own]]
+    # coefficient = m @ (h * counts) = (m correlated with h) @ counts, as in `_solve`
+    w = np.stack([np.convolve(row, h[::-1], mode="same") for row in m])
+    return [cand[k] for k in own], w[:, :n]
 
 
 # ------------------------------------------------------------------------------------------------ drawing a fit

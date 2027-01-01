@@ -27,6 +27,8 @@ from __future__ import annotations
 
 import logging
 import re
+import threading
+from collections import OrderedDict
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -69,10 +71,124 @@ class UnexplainedPeak:
     net: float
     sigma: float
     candidates: list[str]  # "Ca Kα", ...
+    message: str = ""  # the sentence of `left_out` (an element found, or a peak nothing explains)
+    covered: str = ""  # `left_out`: the line of a marked element the peak is fitted as ("" = in no fit)
 
     def text(self) -> str:
+        if self.message:
+            return self.message
         c = ", ".join(self.candidates[:3]) if self.candidates else "no line within FWHM/2"
         return f"peak at {self.energy_kev:.2f} keV not explained by the listed elements ({c})"
+
+
+_SEEN: "OrderedDict[tuple, object]" = OrderedDict()
+_SEEN_LOCK = threading.Lock()
+_SEEN_SIZE = 64
+
+
+def auto_id_of(spec: Spectrum):
+    """Auto ID of one spectrum searched from nothing (`core.autoid.identify(spec)`: what the Auto ID button gives
+    for that spectrum), remembering the last results: about 2 s for a spectrum of a dozen elements. Thread-safe;
+    treat the result as read-only."""
+    from . import autoid
+    # with the live time: the search sizes sum peaks with it, which `fitnet._fit_key` has no use for
+    key = (fitnet._fit_key(spec, (), 0.0, None, True), float(spec.live_time_s or 0.0))
+    with _SEEN_LOCK:
+        hit = _SEEN.get(key)
+        if hit is not None:
+            _SEEN.move_to_end(key)
+            return hit
+    seen = autoid.identify(spec)
+    with _SEEN_LOCK:
+        _SEEN[key] = seen
+        while len(_SEEN) > _SEEN_SIZE:
+            _SEEN.popitem(last=False)
+    return seen
+
+
+def _main_line_at(spec: Spectrum, energy_kev: float, zs, beam: float) -> str:
+    """Name of the alpha or beta line of one of the elements zs within half a detector width of the energy (the
+    nearest), or "": the lines that hold most of a family's counts, so the peak there is in the fit under that
+    name."""
+    half = fwhm_ev(spec, max(energy_kev, 0.1)) / 2000
+    near = [(abs(ln.energy_kev - energy_kev), ln.name) for z in zs for ln in xlines.excited_lines(int(z), beam)
+            if ln.rank <= 2 and abs(ln.energy_kev - energy_kev) <= half]
+    return min(near, default=(0.0, ""))[1]
+
+
+def left_out(spec: Spectrum, zs, not_checked=()) -> list[UnexplainedPeak]:
+    """What Auto ID finds in a spectrum beyond the elements zs: one entry per element of its list that is not among
+    them, and one per peak that it leaves unexplained. The one check of the app: the Elements panel (Auto ID) and
+    the Composition tab read the same search (`auto_id_of`: searched from nothing, as the Auto ID button does), so
+    one cannot list what the other passes over, and marking everything Auto ID finds leaves nothing here. The
+    tab's former search, `unexplained_peaks`, started at four times the share of the counts; the search with zs
+    taken as known is not used either: it explains each peak once, so with the marks given it searched again the
+    residual between two marked overlapping lines and named a third element that Auto ID itself does not list
+    (run on a real map; numbers in the ignored notes).
+    The search from nothing does not know what the user knows, so an element of its list that is not marked is
+    judged against the fit of zs and not_checked: does that fit leave, where the element's line is, a peak for
+    the search to explain (`autoid._peaks`: its own list, thresholds and rules; the place is matched as the
+    search matches a candidate line)? The elements are taken in the order of the search, each with those
+    reported before it added to the fit, as the search found them: next to a stronger unmarked peak a line is
+    a shoulder, not a maximum of the residual (S Kα and Cl Kα beside an unmarked Bi Mα on a real map). The
+    fit leaves the peak: reported, the element is not in the composition (said with the marked line when one
+    stands there and does not account for the peak: on a synthetic glass a S K family of 20 000 counts fitted
+    as Mo L leaves peaks of 9 to 15 sigma, one of 5 000 counts leaves none). It does not, the marked elements
+    explain the peak: `covered` when it
+    stands at an alpha or beta line of one of them (S Kα against a marked Mo Lα: the peak is in the fit under
+    the other name, which of the two is the user's call), and not reported otherwise (a weaker line of a
+    marked family in its proportion: with gold as the coat, the search from nothing read Au Mγ as Bi Mα and
+    named bismuth, then chlorine in the residual that bismuth's own family left, on a synthetic gold-coated
+    glass). Not judged by a second search with the marks taken as known: on a real map that search read the
+    peak of an unmarked sulfur as Mo, also unmarked, and sulfur would have gone without a word.
+    A peak Auto ID leaves unexplained is not reported when an element of zs has a line there (a mark the search
+    did not make) and the fit of the marks takes the peak. A line there is not enough: a marked element that
+    is not in the sample has weak lines all over the axis, and a peak of 1.5 % of the counts at 5.00 keV went
+    unreported once Sm (Sm Ll at 4.99 keV, fitted at nothing) was marked on a synthetic glass.
+    not_checked: elements known to be there and left out on purpose (the coat, the compounds entered as not
+    measured): not reported. Not for the hundreds of blocks of a map."""
+    from . import autoid
+    seen = auto_id_of(spec)
+    beam = autoid._beam(spec)
+    zs = sorted({int(z) for z in zs})
+    have = set(zs) | {int(z) for z in not_checked}
+    known = sorted(z for z in have if fitnet.default_family(z, beam) is not None)  # what the user states
+    out = []
+    for f in seen.found:
+        if f.z in have:
+            continue
+        said = f"{symbol(f.z)} is seen in the spectrum ({f.line}, {f.significance:.0f} sigma) and is not marked"
+        r = fitnet.fit(spec, fitnet.display_families(known, beam), companions=True)
+        half = fwhm_ev(spec, max(f.energy_kev, 0.1)) / 2000  # the window of `autoid._candidates`
+        reach = half + (autoid.LOW_SEARCH_KEV if f.energy_kev < fitnet.LOW_LINE_KEV else 0.0)
+        still = any(-half <= f.energy_kev - ek <= reach
+                    for _significance, ek, _share in autoid._peaks(spec, r, known, beam))
+        main = _main_line_at(spec, f.energy_kev, zs, beam)
+        if still:
+            known = sorted({*known, f.z})
+            said += (f": the fit of {main}, which is marked, leaves a peak there" if main
+                     else ": it is not in the composition")
+        elif main:
+            said += f": its peak is fitted as {main}, which is marked (one of the two, or both)"
+        else:
+            continue
+        out.append(UnexplainedPeak(f.energy_kev, f.net, f.sigma, [f.line], said, covered="" if still else main))
+    open_at: list[float] | None = None  # peaks the fit of the marks and of the elements reported leaves
+    for e, _where in seen.left:
+        marked_line = autoid._shared_with(spec, e, zs, beam)
+        if marked_line is not None:
+            if open_at is None:
+                r = fitnet.fit(spec, fitnet.display_families(known, beam), companions=True)
+                open_at = [ek for _significance, ek, _share in autoid._peaks(spec, r, known, beam)]
+            if not any(abs(ek - e) <= fwhm_ev(spec, max(e, 0.1)) / 2000 for ek in open_at):
+                continue
+        at = seen.left_at.get(round(e, 3), "")
+        out.append(UnexplainedPeak(e, float("nan"), float("nan"), [],
+                                   f"peak at {e:.2f} keV that no element explains"
+                                   + (f" (where {at} falls)" if at else "")
+                                   + (f": {marked_line[0]}, which is marked, is there and the fit leaves "
+                                      f"the peak" if marked_line is not None else "")))
+    return out
 
 
 def _explained_energies(spec: Spectrum, zs, beam: float, fit: fitnet.FitResult) -> list[tuple[float, float, float]]:
@@ -561,6 +677,7 @@ class Composition:
     flags: list[Flag] = field(default_factory=list)
     record: dict = field(default_factory=dict)
     depth: object | None = None  # core.depth.Depths in the composition found (None: nothing quantified, no beam energy)
+    fit: object | None = None  # core.fitnet.FitResult the net counts come from (read-only: shared with the fit cache)
 
 
 def _matrix_corrected(use: list[ElementResult], cal: Calibration, flags: list[Flag], where: str,
@@ -589,8 +706,12 @@ def _matrix_corrected(use: list[ElementResult], cal: Calibration, flags: list[Fl
 
 
 def compose(spec: Spectrum, zs, cal: Calibration, not_measured: list[NotMeasured] | None = None,
-            coating=()) -> Composition:
+            coating=(), check: bool = True, not_checked=()) -> Composition:
     """Composition of a spectrum over the elements zs, with the sensitivities of `cal` (same beam energy).
+    check: look for what the spectrum holds beyond zs and the coat (`left_out`: an element Auto ID finds that is
+    not marked, a peak nothing explains; one amber flag each, a plain note when the peak is fitted under the
+    name of a marked element). False for the many spectra of a map, whose flags nobody reads.
+    not_checked: elements not to report there (a carbon coat left out of the fit).
     not_measured: compounds known to be in the sample that the spectrum cannot give (`parse_not_measured`); used
     with a calibration that has a matrix correction (standards), where they enter the matrix and the total.
     coating: elements of the conductive coat (Au, Pd, Pt ...). Their lines stay in the peak fit, because they
@@ -747,9 +868,9 @@ def compose(spec: Spectrum, zs, cal: Calibration, not_measured: list[NotMeasured
     if unc:
         why = "one standard only" if cal.matrix is not None else "calibrated on a single EDAX analysis"
         flags.append(Flag("info", where, f"± unknown for {', '.join(unc)}: {why}"))
-    up = unexplained_peaks(spec, zs, fit)
+    up = left_out(spec, zs, {*(not_checked or ()), *coat, *(e.z for e in not_measured)}) if check else []
     for p in up:
-        flags.append(Flag("warning", where, f"{p.text()}"))
+        flags.append(Flag("info" if p.covered else "warning", where, f"{p.text()}"))
     rec = {"method": cal.method, "fit": fit.record(), "calibration": cal.record(),
            "elements": [symbol(z) for z in zs], "detection": f"net >= {DETECT_SIGMA:g} sigma"}
     shown = [e for e in not_measured if e.z in results and results[e.z].entered]
@@ -761,7 +882,8 @@ def compose(spec: Spectrum, zs, cal: Calibration, not_measured: list[NotMeasured
                           "treatment": "every excited family in the peak fit, left out of the composition; "
                                        "absorption in the coat not corrected"}
     out = Composition(spec.label, spec.source, total,
-                      [results[z] for z in zs if z in results] + [results[e.z] for e in shown], q, up, flags, rec)
+                      [results[z] for z in zs if z in results] + [results[e.z] for e in shown], q, up, flags, rec,
+                      fit=fit)
     # analysed depth, in the matrix just found (measured and entered elements; O by stoichiometry when not measured)
     wt_found = {e.z: e.wt_frac for e in out.elements if e.wt_frac}
     if wt_found:

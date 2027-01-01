@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import QEvent, QObject, QSettings
-from PySide6.QtGui import QAction
-from PySide6.QtWidgets import (QAbstractScrollArea, QAbstractSlider, QAbstractSpinBox, QApplication, QComboBox, QLabel,
-                               QListWidget, QMenu, QScrollBar, QSizePolicy, QTableWidget, QTreeWidget, QWidget)
+from html import escape
+
+from PySide6.QtCore import QEvent, QObject, QSettings, Qt, Signal
+from PySide6.QtGui import QAction, QTextDocumentFragment
+from PySide6.QtWidgets import (QAbstractScrollArea, QAbstractSlider, QAbstractSpinBox, QApplication, QComboBox,
+                               QDialog, QDialogButtonBox, QFrame, QHBoxLayout, QLabel, QListWidget, QMenu, QScrollArea,
+                               QScrollBar, QSizePolicy, QTableWidget, QToolButton, QTreeWidget, QVBoxLayout, QWidget)
 
 from ..config import user_dir
 
@@ -168,3 +171,135 @@ def wrapping_label(text: str = "", name: str | None = None) -> QLabel:
     if name:
         lab.setObjectName(name)
     return lab
+
+
+# ------------------------------------------------------------------ notes
+def plain_text(html: str) -> str:
+    """The text of a rich-text note, without its markup."""
+    return QTextDocumentFragment.fromHtml(html).toPlainText()
+
+
+class NotesWindow(QDialog):
+    """Read-only notes in a window that never blocks the app: the whole note of a view, the messages behind the
+    warning button of the Composition tab. Rich text in `body`; a link is passed on by `link`. Its owner keeps one
+    window and replaces the text of `body` (also while the window is open)."""
+
+    link = Signal(str)
+
+    def __init__(self, parent: QWidget | None, title: str):
+        super().__init__(parent)
+        self.setModal(False)
+        self.setWindowTitle(title)
+        lay = QVBoxLayout(self)
+        self.body = wrapping_label("", "notes_text")
+        self.body.setTextFormat(Qt.TextFormat.RichText)
+        self.body.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
+        self.body.setTextInteractionFlags(Qt.TextInteractionFlag.TextBrowserInteraction)
+        self.body.setOpenExternalLinks(False)
+        self.body.linkActivated.connect(self.link)
+        self.body.setContentsMargins(4, 4, 4, 4)
+        area = QScrollArea()
+        area.setWidgetResizable(True)
+        area.setFrameShape(QFrame.Shape.NoFrame)
+        area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        area.setWidget(self.body)
+        lay.addWidget(area, 1)
+        bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        copy = bb.addButton("Copy", QDialogButtonBox.ButtonRole.ActionRole)
+        copy.setToolTip("Copy the text")
+        copy.clicked.connect(lambda: QApplication.clipboard().setText(plain_text(self.body.text())))
+        bb.rejected.connect(self.reject)
+        lay.addWidget(bb)
+        self.resize(680, 360)
+
+    def show_notes(self):
+        self.show()
+        self.raise_()
+        self.activateWindow()
+
+
+class NoteLine(QWidget):
+    """The facts under a view, on one line: cut with an ellipsis when longer than the view. The whole text is in the
+    tooltip and in a window that does not block the app (Details, or a click on the line).
+
+    `setText(text, short, parts)`: `short` is the line shown when the view has a summary of its own; `parts` are the
+    paragraphs of the window (default: the text). `text()` is always the whole text. `setToolTip` adds lines that are
+    shown under it (tooltip and window)."""
+
+    def __init__(self, title: str = "Notes of this view", parent: QWidget | None = None):
+        super().__init__(parent)
+        self._title = title
+        self._full, self._short, self._tip = "", "", ""
+        self._parts: list[str] = []
+        self._window: NotesWindow | None = None
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(8, 2, 4, 4)
+        lay.setSpacing(6)
+        self.line = QLabel("")
+        self.line.setObjectName("viewer_note")
+        self.line.setTextFormat(Qt.TextFormat.PlainText)
+        self.line.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        lay.addWidget(self.line, 1)
+        self.more = QToolButton()
+        self.more.setObjectName("note_more")
+        self.more.setText("Details")
+        self.more.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.more.setToolTip("The whole note of this view, in a window of its own")
+        self.more.clicked.connect(self.show_details)
+        lay.addWidget(self.more)
+        self.more.hide()
+        self.hide()
+
+    def setText(self, text: str, short: str = "", parts: list[str] | None = None):
+        self._full, self._short = text or "", short or ""
+        self._parts = list(parts) if parts else ([self._full] if self._full else [])
+        self.setVisible(bool(self._full))
+        self._refresh()
+
+    def text(self) -> str:
+        return self._full
+
+    def shown_text(self) -> str:
+        """What the line shows now (cut or not)."""
+        return self.line.text()
+
+    def setToolTip(self, tip: str):
+        self._tip = tip or ""
+        self._refresh()
+
+    def details_html(self) -> str:
+        paragraphs = [p for p in self._parts if p] + [p for p in self._tip.splitlines() if p.strip()]
+        return "".join(f"<p>{escape(p)}</p>" for p in paragraphs)
+
+    def _refresh(self):
+        shown = " ".join((self._short or self._full).split())
+        m = self.layout().contentsMargins()
+        room = self.width() - m.left() - m.right()
+        fm = self.line.fontMetrics()
+        more = bool(self._full) and (bool(self._tip) or " ".join(self._full.split()) != shown
+                                     or fm.horizontalAdvance(shown) > room)
+        self.more.setVisible(more)
+        if more:
+            room -= self.more.sizeHint().width() + self.layout().spacing()
+        self.line.setText(fm.elidedText(shown, Qt.TextElideMode.ElideRight, max(room, 0)) if room > 0 else shown)
+        tip = f"<qt>{self.details_html()}</qt>" if self._full else ""
+        self.line.setToolTip(tip)
+        QWidget.setToolTip(self, tip)
+        if self._window is not None:
+            self._window.body.setText(self.details_html())
+
+    def resizeEvent(self, ev):
+        super().resizeEvent(ev)
+        self._refresh()
+
+    def mouseReleaseEvent(self, ev):
+        if ev.button() == Qt.MouseButton.LeftButton and self.more.isVisible():
+            self.show_details()
+        super().mouseReleaseEvent(ev)
+
+    def show_details(self) -> NotesWindow:
+        if self._window is None:
+            self._window = NotesWindow(self.window(), self._title)
+        self._window.body.setText(self.details_html())
+        self._window.show_notes()
+        return self._window

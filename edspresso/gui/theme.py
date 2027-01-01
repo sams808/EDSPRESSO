@@ -181,6 +181,10 @@ QToolButton#pt_cell:hover {{ border-color: {t.action}; }}
 QFrame#chip {{ border: 1px solid {t.line}; border-radius: 9px; background: {t.card}; }}
 QLabel#section {{ color: {t.muted}; font-weight: 600; padding-top: 6px; }}
 QLabel#empty_hint {{ color: {t.muted}; }}
+QToolButton#note_more {{ border: none; color: {t.action}; padding: 0px 4px; }}
+QToolButton#note_more:hover {{ text-decoration: underline; }}
+QToolButton#notes_button[tone="warning"] {{ color: {t.warn}; font-weight: 600; }}
+QToolButton#notes_button[tone="error"] {{ color: {t.bad}; font-weight: 600; }}
 """
 
 

@@ -47,6 +47,8 @@ class SpectrumPlotOptions:
     background_points_kev: tuple = ()  # the user's points (mode "manual")
     background_curve: bool = False  # draw the continuum as a dashed curve
     marker_lines: str = "alpha"  # "alpha": Kα/Lα/Mα only; "main": alpha + beta lines; "all": every tabulated line
+    # escape and sum peaks labelled by the user: (energy keV, text, Z of the first parent line), drawn with the lines
+    peak_labels: list[tuple] = field(default_factory=list)
     legend_loc: str = "auto"  # "auto": outside right when > 3 series; or a LEGEND_LOCS value / matplotlib loc
     show_legend: bool = True
     rois: list[ROI] = field(default_factory=list)
@@ -132,7 +134,7 @@ def draw_spectra(fig: Figure, spectra: list[Spectrum], opts: SpectrumPlotOptions
         legend_loc = _legend(ax, opts, len(spectra)) if (opts.show_legend and spectra) else None
         if opts.title:
             ax.set_title(opts.title)
-        if opts.show_markers and opts.elements and spectra:
+        if opts.show_markers and (opts.elements or opts.peak_labels) and spectra:
             beam = max(sp.hv_kv for sp in spectra)
             record["labels"] = _draw_markers(fig, ax, opts, beam, emax, drawn, style, record, legend_loc)
             record["line_source"] = xlines.SOURCE
@@ -252,6 +254,7 @@ def _marker_list(opts: SpectrumPlotOptions, beam_kev: float, emin: float, emax: 
             out += [(ln.energy_kev, ln.rank, symbol(z) if ln is best else "", z) for ln in ls]
         else:
             out += [(ln.energy_kev, ln.rank, ln.name, z) for ln in ls]
+    out += [(float(e), 3, str(text), int(z)) for e, text, z in opts.peak_labels if emin <= e <= emax]
     return out
 
 

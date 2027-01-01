@@ -345,9 +345,17 @@ def test_a_metal_coat_stays_in_the_peak_fit_and_out_of_the_composition(template)
     assert len(said) == 1 and said[0].level == "info" and said[0].message.startswith("Au left out")
     assert "absorption of the sample's X-rays in the coat is not corrected" in said[0].message
     assert not any("not quantified" in f.message or "not detected" in f.message for f in coated.flags)
+    # the spectrum holds the glass and gold and nothing else: with gold stated, the check of what the marks leave
+    # out has nothing to say (the search from nothing does not know of the coat and reads Au Mγ as another
+    # element); with gold not stated, something that is not marked is in the spectrum, and it says so
+    assert C.left_out(sp, zs, [AU]) == [] and C.left_out(sp, zs + [AU]) == []
+    assert not any("not marked" in f.message or "no element explains" in f.message for f in coated.flags)
+    unstated = C.left_out(sp, zs)
+    assert unstated and all(abs(p.energy_kev - 2.3) < 0.4 and not p.covered for p in unstated)  # among the Au M lines
     # why it stays in the fit: with Au out of the fit, its counts move the neighbours (P by several %)
     bare = {e.z: e for e in C.compose(sp, zs, cal).elements}
     assert abs(bare[P].wt_frac / PHOSPHATE[P] - 1) > 0.05 and AU not in bare
+    assert any("not marked" in f.message and f.level == "warning" for f in C.compose(sp, zs, cal).flags)
     # the same glass with no gold on it: the coat is looked for, not found, and the composition is that without it
     clean = _phosphate(template, 8)
     none = {e.z: e for e in C.compose(clean, zs, cal, coating=[AU]).elements}

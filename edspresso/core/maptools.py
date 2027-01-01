@@ -55,6 +55,30 @@ def window_maps(m: MapData, windows: list[tuple[int, int]], progress: Progress =
     return outs
 
 
+_WEIGHT_CHUNK = 2_000_000  # counts turned into float64 at a time in `weighted_maps` (16 MB)
+
+
+def weighted_maps(m: MapData, weights: np.ndarray, progress: Progress = None,
+                  cancelled: Cancel = None) -> tuple[np.ndarray, np.ndarray]:
+    """Per pixel, the counts times each row of `weights` (rows x n_channels) summed over the channels: float64
+    (rows, n_lines, n_points); and the spectrum summed over the pixels (int64, n_channels). One pass over the cube.
+    With the weights of `fitnet.net_weights` a row is the net counts of a line family in every pixel."""
+    w = np.asarray(weights, dtype=np.float64)
+    if w.ndim != 2 or w.shape[1] != m.n_channels:
+        raise ValueError(f"weights of shape {w.shape} do not match the {m.n_channels} channels of the pixel spectra")
+    out = np.empty((w.shape[0], m.n_lines, m.n_points))
+    total = np.zeros(m.n_channels, dtype=np.int64)
+    step = max(1, _WEIGHT_CHUNK // m.n_channels)
+    for a, b in _blocks(m, progress=progress, cancelled=cancelled):
+        flat = np.asarray(m.read_block(a, b)).reshape(-1, m.n_channels)
+        total += flat.sum(axis=0, dtype=np.int64)
+        part = np.empty((flat.shape[0], w.shape[0]))
+        for i in range(0, flat.shape[0], step):
+            part[i:i + step] = flat[i:i + step].astype(np.float64) @ w.T
+        out[:, a:b] = part.T.reshape(w.shape[0], b - a, m.n_points)
+    return out, total
+
+
 def mask_sum(m: MapData, mask: np.ndarray, progress: Progress = None, cancelled: Cancel = None) -> np.ndarray:
     """Summed pixel spectra of the pixels where mask is True (int64, n_channels); reads only the rows it needs."""
     if mask.shape != (m.n_lines, m.n_points):
@@ -99,6 +123,8 @@ class Layer:
     z: int | None = None
     windows: list[tuple[int, int]] = field(default_factory=list)  # channel windows read from the cube
     values: np.ndarray | None = None
+    weights: np.ndarray | None = None  # per-channel weights on the counts of a pixel (`fit_layers`), not windows
+    noise: float | None = None  # counting sigma of the value of a pixel of average counts, when it is known
 
 
 def channels_of(spec_energy_kev: np.ndarray, lo_kev: float, hi_kev: float, n_cube: int) -> tuple[int, int] | None:
@@ -194,7 +220,15 @@ def net_variance_from_windows(energy_kev: np.ndarray, windows: list[tuple[int, i
 
 
 def compute_layers(m: MapData, layers: list[Layer], progress: Progress = None, cancelled: Cancel = None) -> None:
-    """Fill `values` of window, band and net layers in ONE pass over the cube."""
+    """Fill `values` of window, band and net layers in ONE pass over the cube, and those of the layers with
+    weights (`fit_layers`) in one more."""
+    fitted = [ly for ly in layers if ly.values is None and ly.weights is not None]
+    if fitted:
+        maps, _ = weighted_maps(m, np.stack([ly.weights for ly in fitted]), progress, cancelled)
+        for ly, v in zip(fitted, maps):
+            ly.values = v
+        log.info("computed %d map(s) from the peak fit in one pass over the cube: %s", len(fitted),
+                 ", ".join(ly.title for ly in fitted))
     todo = [ly for ly in layers if ly.values is None and ly.windows]
     if not todo:
         return
@@ -206,6 +240,109 @@ def compute_layers(m: MapData, layers: list[Layer], progress: Progress = None, c
         else:
             ly.values = sums[ly.windows[0]]
     log.info("computed %d map layer(s) from the cube in one pass: %s", len(todo), ", ".join(ly.title for ly in todo))
+
+
+# ------------------------------------------------------------------------------------------------ maps from the fit
+# Two fitted nets whose counting errors go together at this correlation or more (in absolute value) are lines the
+# spectrum of the map cannot tell apart: nearly two thirds of the variance of each (0.8 ** 2) is not knowing the
+# other, and each sigma is 1 / sqrt(1 - 0.8 ** 2) = 5 / 3 of what it would be alone. A choice. On a real map, lines
+# one detector width apart read up to 0.6, and two elements with lines on the same peak 0.94 to 0.96.
+FIT_SHARED = 0.8
+
+
+@dataclass
+class FitMaps:
+    """The element maps the peak fit of a map's spectrum can give (`fit_layers`)."""
+
+    layers: list[Layer]  # one per marked element, or per group of lines the fit cannot tell apart; weights set
+    skipped: list[str]  # marked elements with no map, each with the reason
+    shared: list[list[str]]  # the groups: names of the line families of each
+
+
+def fit_layers(an: Analysis, zs, beam_kev: float | None = None) -> FitMaps:
+    """Maps of the marked elements from the peak fit of the whole-map spectrum: per pixel, the net counts of the
+    main line family of each element, by the fit applied to the pixel's spectrum (`fitnet.net_weights`: same line
+    positions and widths, overlapping lines separated as in the fit, the top-hat filter in place of a background
+    window). The pixels of a map add up to the fitted net of the whole map.
+
+    Lines the fit cannot tell apart (counting errors of their nets correlated at `FIT_SHARED` or more: the
+    correlation matrix is that of the weights on the Poisson counts of the sum spectrum) get ONE map, of their
+    summed net: the sum is well determined, each part is not (two elements on one peak gave two maps of noise
+    four times the noise of either alone). A marked element whose main family the fit does not solve (no peak at
+    its line, lines above the pixel spectra) has no map and is named in `skipped`.
+    ValueError (from `fitnet.net_weights`) when no family can be solved in the channels of the pixel spectra."""
+    from . import fitnet
+    m, sp = an.map_data, an.spectrum
+    zs = list(zs)
+    beam = float(beam_kev or sp.hv_kv)
+    fit = fitnet.fit(sp, fitnet.display_families(zs, beam), companions=True)
+    fams, w = fitnet.net_weights(sp, fit, m.n_channels)
+    counts = np.maximum(np.asarray(sp.counts[:w.shape[1]], dtype=np.float64), 0.0)
+    cov = (w * counts) @ w.T
+    sd = np.sqrt(np.maximum(np.diag(cov), 0.0))
+    rho = cov / np.where(np.outer(sd, sd) > 0, np.outer(sd, sd), np.inf)
+    index = {(f.z, f.family): k for k, f in enumerate(fams)}
+    no_peak = {tuple(k) for k in fit.no_peak}
+    main: dict[int, int] = {}  # row of the weights -> position of its element in the marked list
+    skipped = []
+    for pos, z in enumerate(zs):
+        f = fit.net_of(z)
+        if f is None:
+            skipped.append(f"{symbol(z)}: no line excited at {beam:g} kV")
+        elif (f.z, f.family) in index:
+            main[index[(f.z, f.family)]] = pos
+        elif (f.z, f.family) in no_peak:
+            skipped.append(f"{f.name}: no peak at its line in the spectrum of the whole map")
+        elif f.lines and max(f.lines, key=lambda ln: ln[2])[1] > m.energy_kev[-1]:
+            skipped.append(f"{f.name}: its lines lie above the per-pixel spectra (they stop at "
+                           f"{m.energy_kev[-1]:.2f} keV)")
+        else:
+            skipped.append(f"{f.name}: not fitted (its main line is not detected in the spectrum of the whole map)")
+    # groups: connected lines of the graph "cannot be told apart", over every solved family (a companion family of
+    # another element can be the one a main family shares its peak with)
+    group = list(range(len(fams)))
+    for i in range(len(fams)):
+        for j in range(i):
+            if abs(rho[i, j]) >= FIT_SHARED:
+                a, b = group[i], group[j]
+                group = [a if g == b else g for g in group]
+    layers, shared, done = [], [], set()
+    for k in sorted(main, key=main.get):
+        if group[k] in done:
+            continue
+        done.add(group[k])
+        members = [i for i in range(len(fams)) if group[i] == group[k]]
+        members.sort(key=lambda i: (main.get(i, len(zs)), i))
+        names = [fams[i].name for i in members]
+        f = fams[k]
+        if len(members) == 1 and f.sigma > 0 and f.net < -fitnet.SECONDARY_MIN_SIGMA * f.sigma:
+            # impossible: flagged, not drawn (seen on a real map for a line next to a peak given to two marked
+            # elements of which one is not in the sample)
+            skipped.append(f"{f.name}: its fitted net over the whole map is negative ({f.net:.0f} ± {f.sigma:.0f} "
+                           f"counts): no map. A marked element that is not in the sample, with a line next to it, "
+                           f"can cause this")
+            continue
+        net = float(sum(fams[i].net for i in members))
+        how = ("per pixel from the peak fit of the whole-map spectrum applied to the spectrum of each pixel (same "
+               "line positions and widths; overlapping lines separated as in the fit, no background window). The "
+               f"pixels add up to the fitted net of the map, {net:.0f} counts. Single pixels hold few counts: "
+               "values scatter around zero off the phase and can be negative; nothing is clipped")
+        if len(members) == 1:
+            note = f"{names[0]}: net counts {how}"
+        else:
+            worst = max(abs(rho[i, j]) for i in members for j in members if i != j)
+            shared.append(names)
+            note = (f"{' + '.join(names)}: these lines stand in one peak of this map and the fit cannot tell them "
+                    f"apart (the counting errors of their nets go together at {worst:.2f}). One map of their summed "
+                    f"net counts, {how}. To split the peak, unmark the elements that are not in the sample")
+        lead = max((i for i in members if i in main), key=lambda i: abs(fams[i].net))
+        ws = w[members].sum(axis=0)
+        # Poisson variance of a weighted sum of counts = (w ** 2) @ counts; a pixel of average counts holds the
+        # spectrum of the map over the number of pixels
+        noise = float(np.sqrt(max(float((ws ** 2) @ counts), 0.0) / (m.n_lines * m.n_points)))
+        layers.append(Layer("fit:" + "+".join(names), " + ".join(names), "net", "net counts", note, z=fams[lead].z,
+                            weights=ws, noise=noise))
+    return FitMaps(layers, skipped, shared)
 
 
 # ------------------------------------------------------------------------------------------------ line profiles
@@ -346,31 +483,54 @@ def depth_map_regions(an: Analysis, composer, regions, progress: Progress = None
 
 # ------------------------------------------------------------------------------------------------ calculated BSE
 BSE_BINS = {1: "Per pixel", 2: "Pixels binned 2 × 2", 4: "Pixels binned 4 × 4"}
+# A pixel (or bin) has a value when the elements of the composition are detected in it: their summed share is at
+# least BSE_SEEN_SIGMA x its counting noise (the detection threshold of a peak, composition.DETECT_SIGMA). Below,
+# the pixel holds no composition to compute a coefficient from (a hole, a shadow, the mount, or too few counts at
+# this bin size): noise divided by noise gave speckles anywhere between the lightest and the heaviest element,
+# which also set the grey scale.
+BSE_SEEN_SIGMA = 3.0
 # An element's share is scaled by its own net map, n / mean(n), only when that map stands above its counting noise
 # at the size of a bin; otherwise the element is kept in proportion to the others. Two ways to stand above it:
 # - the mean net counts of a bin reach BSE_MIN_MEAN x the counting noise of a bin. Below, the scatter of n / mean
-#   is more than 3 times the share it scales: an element found in the sum spectrum at a few sigma (B K of a glass)
-#   can then leave a large part of the pixels without a possible composition and the rest as noise (40 % on the
-#   simulated map of tests/test_calculated_bse.py);
+#   is more than 3 times the share it scales;
 # - or the map varies from bin to bin by at least its counting noise (observed variance >= BSE_STRUCTURE x the
 #   counting variance): an element of a rare phase has a low mean over the map and a map worth following.
-# Choices of the method, placed on a survey of the developer's real maps: the maps that carry their element and the
-# maps of noise lie on either side of BSE_MIN_MEAN, with few between (numbers in the ignored docs/dumps).
+# Choices of the method. On simulated maps of known phases (the design of tests/test_calculated_bse.py at 1, 0.3 and
+# 0.1 times its counts, bins of 1, 2 and 4) a threshold on the mean of 1/3 or 1 gives the phases their true mean
+# within a twentieth of their contrast; 3, or the variance rule alone, holds elements that do differ between the
+# phases and puts the means off by a tenth to a sixth of the contrast, for the same error per pixel.
+# And in every case the counting noise of the element's map, as a part of the summed share of an average bin, must
+# stay under 1 / BSE_SEEN_SIGMA: beyond, that element alone takes the average bin under the pixel rule. (Boron of
+# real glass maps binned 4 x 4: a third to a half of its noise per bin, so followed by the first rule, for 12 to
+# 32 wt %: its noise was half to two thirds of the summed share and most bins had no value.)
+# "Counting noise" is Poisson here. The cubes of real maps are not exactly Poisson: they hold many more counts of 2
+# in a channel of a pixel than pairs of photons give (measured on maps of two files: about a quarter of the events
+# above 2.6 keV, almost none below 0.25 keV; why is not known), so the variance of a net map with nothing in it
+# reads 1.0 to 1.4 times its Poisson variance at every bin size. BSE_STRUCTURE stays above that, and a threshold
+# of 3 sigma is 2.5 to 3 true sigma. TODO: need reference for the statistics of the counts APEX stores in a map.
 BSE_MIN_MEAN = 1.0 / 3.0
 BSE_STRUCTURE = 2.0
+
+
+class NoImage(ValueError):
+    """`bse_map` has no image to give for this map and composition: the message says why, and what to do when
+    something can be done. Any other exception of `bse_map` is an error of the program."""
 
 
 @dataclass
 class BseMap:
     """Backscatter coefficient computed over a map (composition contrast of a backscattered-electron image).
-    NaN where there is no value (no net counts in the pixel)."""
+    NaN where there is no value (the elements of the composition are not detected in the pixel, or counting noise
+    gives no possible composition)."""
 
     eta: np.ndarray  # (n_lines, n_points)
     what: str  # how it was computed, in words: the record
     eta_whole: float  # of the composition of the whole map
-    scaled: list[str]  # lines whose net map carries their element
+    scaled: list[str]  # line families whose net map carries their element
     held: list[str]  # elements without a map of their own: kept in proportion to the others
-    n_empty: int  # pixels (or bins) without a value: no net counts, or counting noise gives no possible composition
+    n_empty: int  # pixels (or bins) without a value
+    n_faint: int = 0  # of n_empty: the elements of the composition are not detected there (BSE_SEEN_SIGMA)
+    left_out: list[str] = field(default_factory=list)  # detected in the whole map, not quantified: not in the image
 
 
 def _bin_sum(values: np.ndarray, edge_px: int) -> np.ndarray:
@@ -382,102 +542,391 @@ def _bin_sum(values: np.ndarray, edge_px: int) -> np.ndarray:
     return np.add.reduceat(by_row, np.arange(0, v.shape[1], edge_px), axis=1)
 
 
-def bse_map(an: Analysis, comp, avoid_z, bin_px: int = 1, progress: Progress = None,
+def bse_map(an: Analysis, comp, avoid_z=None, bin_px: int = 1, progress: Progress = None,
             cancelled: Cancel = None) -> BseMap:
     """Backscatter coefficient at every pixel of a map, from its spectra.
 
     comp: the composition of the whole-map spectrum (`core.composition.Composition` with its `depth.matrix`: mass
-    fractions of the measured and entered elements, O by stoichiometry when O is not quantified).
-    Per pixel (or bin of pixels), each measured element's mass fraction is the whole-map one times its net map
-    (window minus side-window background, `net_layer`) over that map's mean: intensity taken as proportional to
-    concentration, the whole map being the standard (matrix effects between the phases of the map are neglected).
+    fractions of the measured and entered elements, O by stoichiometry when O is not quantified; and its `fit`).
+    Net counts of a pixel: the peak fit of the whole-map spectrum applied to the pixel's spectrum
+    (`fitnet.net_weights`: same line positions and widths, overlapping lines separated, the top-hat filter in place
+    of a background window). The nets of the pixels add up to the net the composition was computed from. Side
+    windows (`net_layer`) are not used: between O K and Si K no window is free of a line, and the one found on
+    the flank of O K gave Na, Mg and Al negative nets on a real map whose fit holds them at tens of sigma.
+    Per pixel (or bin of pixels), each measured element's mass fraction is the whole-map one times its net map over
+    that map's mean: intensity taken as proportional to concentration, the whole map being the standard (matrix
+    effects between the phases of the map are neglected).
     Elements without a map (entered as not measured, line above the pixel spectra) keep their proportion to the
     measured ones, and so does an element whose map is within its counting noise at this bin size (`BSE_MIN_MEAN`,
-    `BSE_STRUCTURE`: dividing such a map by its mean gives noise many times the share); `held` names them.
+    `BSE_STRUCTURE`: dividing such a map by its mean gives noise many times the share) or whose counting noise
+    alone would hide the summed share of an average bin; `held` names them.
+    An element detected in the whole-map spectrum and not quantified (no standard, no calibration) has no mass
+    fraction to scale: it is not in the image, and `left_out` names it.
     O by stoichiometry is recomputed per pixel. The fractions are normalised to 1 and the coefficient
     is that of their PAP mean atomic number (`matrix.backscatter_coefficient`).
-    Net counts of a pixel scatter around zero for an element that is not there: the negative shares are kept (clipping
-    them would bias the mean), but a pixel whose mean atomic number then leaves the range of the elements of the
-    matrix is an impossible composition and has no value (NaN, counted in `n_empty`).
+    No value (NaN, counted in `n_empty`): where the summed share of the elements is below `BSE_SEEN_SIGMA` times
+    its counting noise (Poisson, propagated through the weights: `n_faint`), and where the noise gives a mean
+    atomic number outside the range of the elements of the matrix (an impossible composition; negative shares are
+    kept up to there, clipping them would bias the mean).
+    `NoImage` (a ValueError), with the reason and what to do, when there is no image to give: nothing to scale,
+    no element map above its noise, or a summed share under `BSE_SEEN_SIGMA` times its noise on average where the
+    map holds the sample (too few counts per pixel: most pixels would have no value).
+    avoid_z is not used (it placed the side windows); kept for the callers.
     It holds the composition contrast only: no topography, no channelling, no detector response."""
     from . import depth as xdepth
-    from . import matrix
+    from . import fitnet, matrix
     from .quant import Z_O
     if bin_px not in BSE_BINS:
         raise ValueError(f"bins of {bin_px} px")
     m = an.map_data
     ref = dict(getattr(getattr(comp, "depth", None), "matrix", None) or {})
     if not ref:
-        raise ValueError("no composition of the whole map to scale the element maps on")
-    beam_kev = float(an.spectrum.hv_kv)
+        raise NoImage("no composition of the whole map to scale the element maps on")
     found = {e.z: e for e in comp.elements if e.wt_frac and e.z in ref}
-    layers: dict[int, Layer] = {}
-    held: list[str] = []
-    for z, e in found.items():
-        line = xlines.main_line(z, beam_kev, family=e.family) if (e.family and not e.entered) else None
-        if line is None:
-            held.append(f"{symbol(z)} (entered, not measured)" if e.entered else f"{symbol(z)} (no line)")
-            continue
-        try:
-            layers[z] = net_layer(an, line, avoid_z)
-        except ValueError:
+    measured = {z: e for z, e in found.items() if e.family and not e.entered}
+    held = [f"{symbol(z)} (entered, not measured)" if e.entered else f"{symbol(z)} (no line)"
+            for z, e in found.items() if z not in measured]
+    fit = getattr(comp, "fit", None)
+    if not measured or fit is None:
+        raise NoImage("no element of the composition has a line in the pixel spectra")
+    spec = an.spectrum
+    if len(spec.energy_kev) < m.n_channels or not np.allclose(m.energy_kev, spec.energy_kev[:m.n_channels],
+                                                               rtol=0.0, atol=1e-9):
+        raise NoImage("the pixel spectra and the whole-map spectrum are not on the same energy axis")
+    try:
+        fams, w = fitnet.net_weights(spec, fit, m.n_channels)
+    except ValueError as exc:  # no fitted channel or family in the pixel spectra, families not separable there
+        log.warning("calculated BSE %s: no weights from the peak fit: %s", an.h5path, exc)
+        raise NoImage(str(exc)) from exc
+    row_of = {(f.z, f.family): k for k, f in enumerate(fams)}
+    rows: dict[int, int] = {}
+    for z, e in measured.items():
+        if (z, e.family) in row_of:
+            rows[z] = row_of[(z, e.family)]
+        else:
             held.append(f"{symbol(z)} (line above the pixel spectra)")
-    if not layers:
-        raise ValueError("no element of the composition has a line in the pixel spectra")
-    wins = sorted({w for ly in layers.values() for w in ly.windows})
-    sums = dict(zip(wins, window_maps(m, wins, progress, cancelled)))  # one pass over the cube
-    c: dict[int, np.ndarray] = {}
-    scaled: list[str] = []
+    if not rows:
+        raise NoImage("no element of the composition has a line in the pixel spectra")
+    zs = list(rows)
+    w_el = w[[rows[z] for z in zs]]
+    # first pass over the cube: the net map of each measured element
+    maps, cube_sum = weighted_maps(m, w_el, (lambda f: progress(0.5 * f)) if progress else None, cancelled)
+    stats: dict[int, tuple[np.ndarray, float, float]] = {}  # Z -> net map per bin, its mean, its counting variance
     in_noise = False
-    for z, ly in layers.items():
-        of_layer = [sums[w] for w in ly.windows]
-        ly.values = net_from_windows(m.energy_kev, ly.windows, of_layer)
-        n = _bin_sum(ly.values, bin_px)
+    for i, z in enumerate(zs):
+        n = _bin_sum(maps[i], bin_px)
         mean = float(n.mean())
         if not mean > 0:
-            held.append(f"{symbol(z)} (no net counts in its window)")
+            held.append(f"{symbol(z)} (no net counts in the pixel spectra)")
             continue
-        counting_var = float(_bin_sum(net_variance_from_windows(m.energy_kev, ly.windows, of_layer), bin_px).mean())
+        counting_var = float((w_el[i] ** 2) @ cube_sum) / n.size  # mean Poisson variance of the net of a bin
         if mean < BSE_MIN_MEAN * np.sqrt(counting_var) and float(n.var()) < BSE_STRUCTURE * counting_var:
             held.append(f"{symbol(z)} (its map is within its counting noise)")
             in_noise = True
             continue
-        c[z] = ref[z] * n / mean
-        scaled.append(ly.title.removesuffix(" net"))
-    if not c:
-        raise ValueError("no element map stands above its counting noise" + (": bin the pixels" if bin_px < 4 else "")
-                         if in_noise else "no element map holds net counts")
-    share = sum(c.values()) / sum(ref[z] for z in c)  # the measured elements, relative to the whole map
+        stats[z] = (n, mean, counting_var)
+    # Everything below is linear in the nets. With c[z] = ref[z] * net[z] / mean[z] for the followed elements, the
+    # others at ref[z] * (sum of the followed c) / (sum of their ref), and O by stoichiometry at sum(c[z] * oxygen
+    # per mass): total = sum(c) and root = sum(c * sqrt(Z)) are sums of the nets times one factor per followed element.
     o_by_stoichiometry = Z_O in ref and Z_O not in found
-    for z in ref:
-        if z not in c and not (z == Z_O and o_by_stoichiometry):
-            c[z] = ref[z] * share
-    if o_by_stoichiometry:
-        c[Z_O] = sum(c[z] * xdepth.oxygen_per_mass(z) for z in list(c))
-    total = sum(c.values())
-    root = sum(c[z] * np.sqrt(z) for z in c)
-    ok = total > 0
+    ox = xdepth.oxygen_per_mass if o_by_stoichiometry else (lambda z: 0.0)
+
+    def factors(follow: list[int]) -> tuple[dict, dict, list[int]]:
+        others = [z for z in ref if z not in follow and not (z == Z_O and o_by_stoichiometry)]
+        s_ref = sum(ref[z] for z in follow)
+        more_mass = sum(ref[z] * (1.0 + ox(z)) for z in others) / s_ref
+        more_root = sum(ref[z] * (np.sqrt(z) + np.sqrt(Z_O) * ox(z)) for z in others) / s_ref
+        per_mean = {z: ref[z] / stats[z][1] for z in follow}  # mass fraction per net count of a bin
+        return ({z: per_mean[z] * (1.0 + ox(z) + more_mass) for z in follow},
+                {z: per_mean[z] * (np.sqrt(z) + np.sqrt(Z_O) * ox(z) + more_root) for z in follow}, others)
+
+    # an element whose counting noise alone would hide the summed share of an average bin is not followed (the worst
+    # first: the elements still followed then carry the share of the held ones, and their noise with it)
+    follow = list(stats)
+    while follow:
+        f_mass, f_root, others = factors(follow)
+        whole = sum(f_mass[z] * stats[z][1] for z in follow)  # the summed share of an average bin
+        noise = {z: f_mass[z] * np.sqrt(stats[z][2]) / whole for z in follow}
+        worst = max(follow, key=lambda z: noise[z])
+        if BSE_SEEN_SIGMA * noise[worst] <= 1.0:
+            break
+        follow.remove(worst)
+        held.append(f"{symbol(worst)} (the counting noise of its map would hide the others)")
+        in_noise = True
+    unit = "pixel" if bin_px == 1 else "bin"
+    finer = bin_px < max(BSE_BINS)
+    if not follow:
+        raise NoImage("no element map stands above its counting noise"
+                      + (": bin the pixels" if finer else ": too few counts in the map")
+                      if in_noise else "no element map holds net counts")
+    nets = {z: stats[z][0] for z in follow}
+    scaled = [f"{symbol(z)} {measured[z].family}" for z in follow]
+    total = sum(f_mass[z] * nets[z] for z in nets)
+    root = sum(f_root[z] * nets[z] for z in nets)
+    # second pass: the Poisson variance of `total`, itself a weighted sum of the counts of the pixel
+    w_total = sum(f_mass[z] * w_el[zs.index(z)] for z in nets)
+    var_total = _bin_sum(weighted_maps(m, (w_total ** 2)[None, :], (lambda f: progress(0.5 + 0.5 * f))
+                                       if progress else None, cancelled)[0][0], bin_px)
+    sigma = np.sqrt(var_total)
+    # How far above its noise the summed share stands where the map holds the sample: the mean of total / sigma
+    # weighted by the true share. E[total^2] = true^2 + sigma^2, so sum(total^2 / sigma - sigma) / sum(total) is that
+    # mean; the bins that hold nothing (hole, mount) weigh nothing. Under BSE_SEEN_SIGMA most bins of the sample
+    # would have no value: no image, and what to do.
+    counted = sigma > 0
+    share_sum = float(total[counted].sum())
+    typical = (float((total[counted] ** 2 / sigma[counted] - sigma[counted]).sum()) / share_sum) if share_sum > 0 else 0.0
+    seen = (total > 0) & (total >= BSE_SEEN_SIGMA * sigma)
+    if typical < BSE_SEEN_SIGMA or not seen.any():
+        raise NoImage(f"too few counts per {unit}: where the map holds the sample its elements stand at "
+                      f"{max(typical, 0.0):.1f} sigma of their counting noise, {BSE_SEEN_SIGMA:g} needed for a value"
+                      + (": bin the pixels" if finer else ""))
     root_z = np.full(total.shape, np.nan)  # square root of the PAP mean atomic number
-    root_z[ok] = root[ok] / total[ok]
+    root_z[seen] = root[seen] / total[seen]
+    z_all = set(nets) | set(others) | ({Z_O} if o_by_stoichiometry else set())
     with np.errstate(invalid="ignore"):
         # between the lightest and the heaviest element (1e-9: rounding, one element alone sits on both bounds)
-        ok &= (root_z >= np.sqrt(min(c)) * (1 - 1e-9)) & (root_z <= np.sqrt(max(c)) * (1 + 1e-9))
+        ok = seen & (root_z >= np.sqrt(min(z_all)) * (1 - 1e-9)) & (root_z <= np.sqrt(max(z_all)) * (1 + 1e-9))
     eta = np.full(total.shape, np.nan)
     eta[ok] = matrix.backscatter_coefficient(root_z[ok] ** 2)
-    n_empty = int((~ok).sum())
+    n_empty, n_faint = int((~ok).sum()), int((~seen).sum())
     if bin_px > 1:
         eta = np.repeat(np.repeat(eta, bin_px, axis=0), bin_px, axis=1)[:m.n_lines, :m.n_points]
-    eta_whole = float(matrix.backscatter_coefficient(sum(w * np.sqrt(z) for z, w in ref.items()) ** 2))
+    eta_whole = float(matrix.backscatter_coefficient(sum(x * np.sqrt(z) for z, x in ref.items()) ** 2))
+    left_out = [symbol(e.z) for e in comp.elements
+                if e.wt_frac is None and getattr(e, "detected", False) and not getattr(e, "coating", False)
+                and not getattr(e, "entered", False) and not (e.z == Z_O and o_by_stoichiometry)]
     what = (f"backscatter coefficient per {'pixel' if bin_px == 1 else f'bin of {bin_px} × {bin_px} px (net counts summed)'}"
-            f": mass fractions of the whole-map composition, each scaled by its net map over the map mean "
-            f"({', '.join(scaled)})"
+            f": mass fractions of the whole-map composition, each scaled by the net map of its line family over "
+            f"the map mean ({', '.join(scaled)}); net counts of a pixel from the peak fit of the whole-map spectrum "
+            f"applied to its spectrum (same line positions and widths, overlapping lines separated)"
             + (f"; kept in proportion: {', '.join(held)}" if held else "")
+            + (f"; not in the image: {', '.join(left_out)} (detected in the whole-map spectrum, not quantified)"
+               if left_out else "")
             + ("; O by stoichiometry at each pixel" if o_by_stoichiometry else "")
             + f"; normalised to 1; coefficient of the PAP mean atomic number ({matrix.ETA_SOURCE}); matrix effects "
               f"between phases neglected; composition contrast only (no topography, no detector response); whole "
               f"map: {eta_whole:.3f}"
-            + (f"; {n_empty} {'pixel' if bin_px == 1 else 'bin'}(s) have no value (no net counts, or counting noise "
-               f"gives a composition outside the elements of the map)" if n_empty else ""))
-    log.info("calculated BSE %s: bins of %d px, %d element map(s), %d held, %d without a value", an.h5path, bin_px,
-             len(scaled), len(held), n_empty)
-    return BseMap(eta, what, eta_whole, scaled, held, n_empty)
+            + (f"; {n_empty} {unit}(s) have no value ({n_faint}: the elements of the composition are below "
+               f"{BSE_SEEN_SIGMA:g} sigma of their counting noise there; {n_empty - n_faint}: counting noise gives a "
+               f"composition outside the elements of the map)" if n_empty else ""))
+    log.info("calculated BSE %s: bins of %d px, %d element map(s), %d held, %d not quantified, %d without a value "
+             "(%d not detected)", an.h5path, bin_px, len(scaled), len(held), len(left_out), n_empty, n_faint)
+    return BseMap(eta, what, eta_whole, scaled, held, n_empty, n_faint, left_out)
+
+
+# ------------------------------------------------------------------------------------------------ RGB suggestions
+# Which maps make an informative red-green-blue image. Everything is measured on the maps as they are shown, with
+# no model of their noise (the counts of a map cube are not exactly Poisson: see the calculated BSE above).
+#   1. Structure. A map is cut into blocks of pixels, and every block into its two interleaved halves (the pixels
+#      of even and of odd row + column). The two half maps hold the same sample and independent noise: their
+#      covariance over the blocks is the variance S the sample gives, their correlation r = S / (S + N) the share
+#      of it in a half, and 2 r / (1 + r) = S / (S + N / 2) the share in the whole map (`reliability`; the
+#      Spearman-Brown formula, here the algebra of two halves). A map "has structure" from RGB_MIN_RELIABILITY on,
+#      when sqrt(S) is also at least RGB_MIN_CONTRAST of the mean of the map.
+#   2. Same picture. Two maps with structure show the same picture when the correlation of their block means,
+#      divided by sqrt(reliability a x reliability b) (what the noise takes from a correlation), reaches RGB_SAME.
+#      The clearest map of such a group stands for it.
+#   3. Combinations. Three pictures at a time, ranked by the product of (1 - r) over the pairs with r > 0, times
+#      the lowest reliability of the three: channels that are bright in the same places rank low (not the
+#      determinant of the correlations: three phases that exclude each other, the best case for three colours,
+#      have none). A picture is in at most RGB_REPEAT combinations, and each time it is shown its weight in the
+#      next ones is halved (RGB_SHOWN): without these the map of the mount, bright where nothing else is, was in
+#      every combination of a real map (count windows hold the continuum, which is brighter on the whole sample:
+#      the maps of a sample all correlate a little). So 3 pictures give 1 combination, 4 give 2, 9 or more give
+#      RGB_MAX. With two pictures only, one is red and blue (magenta) and the other green: the two-colour merge
+#      that red-green colour-blind readers tell apart.
+#   4. Channels. The picture covering the largest area is blue and the smallest green: green carries most of the
+#      brightness of a screen and blue the least (luma weights 0.21 / 0.72 / 0.07, ITU-R BT.709), so small
+#      features stand out and the widest one makes a calm ground.
+# The thresholds are choices of this display, not physical values.
+RGB_BLOCKS = 32  # blocks along the longer side: each averages its pixels, the grid still shows phases
+RGB_MIN_BLOCKS = 64  # fewer blocks than this: no correlation worth the name
+RGB_MIN_RELIABILITY = 0.5  # the sample gives at least as much of the block-to-block variance as the noise
+RGB_MIN_CONTRAST = 0.05  # 1 SD between blocks over the mean. A sample that looks uniform reads near 0.01 on real
+# maps with millions of counts (shadowing, drift: the spread of `core/homogeneity.py`); five times that
+RGB_SAME = 0.9  # correlation from which two maps show the same picture (81 % of the variance in common)
+RGB_MAX = 6  # combinations shown side by side
+RGB_SHOWN = 0.5  # weight of a picture in the next combinations, each time it has been shown
+RGB_REPEAT = 2  # combinations a picture can be in
+
+
+@dataclass
+class RgbPicture:
+    """A map with structure, standing for the maps that show the same picture."""
+
+    key: str
+    title: str
+    reliability: float  # share of the block-to-block variance of the map that is not noise
+    contrast: float  # 1 SD between blocks, noise removed, over the mean of the map
+    area: float  # share of the blocks brighter than half-way between the darkest and the brightest block
+    same: list[str] = field(default_factory=list)  # titles of the other maps of its group
+
+
+@dataclass
+class RgbSuggestion:
+    keys: tuple[str | None, str | None, str | None]  # layer keys of red, green, blue
+    titles: tuple[str, ...]  # the pictures, in the order of the channels (two pictures: magenta, green)
+    score: float
+    why: str  # the facts behind it, in words
+
+
+@dataclass
+class RgbSuggestions:
+    suggestions: list[RgbSuggestion]
+    pictures: list[RgbPicture]  # clearest first
+    flat: list[str] = field(default_factory=list)  # maps without structure above their noise
+    pending: list[str] = field(default_factory=list)  # maps not computed yet: not looked at
+    n_blocks: tuple[int, int] = (0, 0)  # rows and columns of blocks; (0, 0): the map is too small
+
+    @property
+    def n_maps(self) -> int:
+        return sum(1 + len(p.same) for p in self.pictures) + len(self.flat)
+
+    def summary(self) -> str:
+        """One sentence: what is suggested, or why nothing is."""
+        wait = f" ({len(self.pending)} map(s) still being computed)" if self.pending else ""
+        if not self.n_maps:
+            return "No combination to suggest: no element map to look at" + wait + "."
+        if self.n_blocks == (0, 0):
+            return "No combination to suggest: the map has too few pixels to tell structure from noise."
+        if not self.pictures:
+            return ("No combination to suggest: no map shows structure above its noise (compared over blocks of "
+                    "pixels)" + wait + ".")
+        n_struct = self.n_maps - len(self.flat)
+        if len(self.pictures) == 1:
+            p = self.pictures[0]
+            same = f" ({p.title} and {', '.join(p.same)})" if p.same else f" ({p.title})"
+            return (f"No combination to suggest: the {n_struct} map(s) with structure show one picture{same}"
+                    + wait + ".")
+        return (f"{len(self.suggestions)} combination(s) of {len(self.pictures)} different pictures: {n_struct} of "
+                f"{self.n_maps} maps show structure above their noise" + wait + ".")
+
+    def details(self) -> list[str]:
+        """The pictures and the maps left out, one sentence each."""
+        out = []
+        for p in self.pictures:
+            same = f"; same picture: {', '.join(p.same)}" if p.same else ""
+            out.append(f"{p.title}: {100 * p.reliability:.0f} % of its block-to-block variance is not noise, "
+                       f"contrast {100 * p.contrast:.0f} % of its mean{same}")
+        if self.flat:
+            out.append(f"No structure above their noise: {', '.join(self.flat)}")
+        return out
+
+
+def _half_means(values: np.ndarray, rows: np.ndarray, cols: np.ndarray):
+    """Block means of the pixels of even row + column, of those of odd row + column, and of all the pixels."""
+    v = np.asarray(values, dtype=np.float64)
+    even = (np.add.outer(np.arange(v.shape[0]), np.arange(v.shape[1])) % 2) == 0
+
+    def sums(a):
+        return np.add.reduceat(np.add.reduceat(a, rows, axis=0), cols, axis=1)
+
+    n_all, n_even = sums(np.ones_like(v)), sums(even.astype(np.float64))
+    s_all, s_even = sums(v), sums(np.where(even, v, 0.0))
+    return (s_even / n_even).ravel(), ((s_all - s_even) / (n_all - n_even)).ravel(), (s_all / n_all).ravel()
+
+
+def map_structure(values: np.ndarray, rows: np.ndarray, cols: np.ndarray) -> tuple[float, float, np.ndarray]:
+    """(reliability, contrast, block means) of one map: rule 1 of the RGB suggestions."""
+    a, b, full = _half_means(values, rows, cols)
+    da, db = a - a.mean(), b - b.mean()
+    den = float(np.sqrt((da * da).sum() * (db * db).sum()))
+    r = float((da * db).sum()) / den if den > 0 else 0.0
+    if r <= 0:
+        return 0.0, 0.0, full
+    signal_sd = float(np.sqrt((da * db).mean()))
+    mean = abs(float(np.mean(values)))
+    return 2 * r / (1 + r), (signal_sd / mean if mean > 0 else np.inf), full
+
+
+def rgb_suggestions(layers: list[Layer], pixel_um: tuple[float, float] = (1.0, 1.0),
+                    max_n: int = RGB_MAX) -> RgbSuggestions:
+    """Red-green-blue combinations of the given map layers worth looking at (rules at the top of this section).
+    Layers without values yet are named in `pending`; a layer that is not a finite 2-D map is not looked at."""
+    from itertools import combinations
+
+    from .homogeneity import block_bounds, block_grid  # homogeneity imports this module
+    pending = [ly.title for ly in layers if ly.values is None]
+    maps = [ly for ly in layers if ly.values is not None and ly.values.ndim == 2 and np.isfinite(ly.values).all()]
+    if not maps:
+        return RgbSuggestions([], [], [], pending)
+    n_lines, n_points = maps[0].values.shape
+    n_by, n_bx = block_grid(n_lines, n_points, RGB_BLOCKS, pixel_um)
+    n_by, n_bx = max(1, min(n_by, n_lines // 2)), max(1, min(n_bx, n_points // 2))  # both halves in every block
+    if n_points < 2 or n_by * n_bx < RGB_MIN_BLOCKS:
+        return RgbSuggestions([], [], [ly.title for ly in maps], pending)
+    rows, cols = block_bounds(n_lines, n_by)[:-1], block_bounds(n_points, n_bx)[:-1]
+    found: list[tuple[RgbPicture, np.ndarray]] = []
+    flat = []
+    for ly in maps:
+        rel, contrast, full = map_structure(ly.values, rows, cols)
+        if rel >= RGB_MIN_RELIABILITY and contrast >= RGB_MIN_CONTRAST:
+            lo, hi = float(full.min()), float(full.max())
+            found.append((RgbPicture(ly.key, ly.title, rel, contrast, float(np.mean(full > (lo + hi) / 2))), full))
+        else:
+            flat.append(ly.title)
+    found.sort(key=lambda f: (-f[0].reliability, f[0].title))
+
+    def corr(f, g) -> float:
+        x, y = f[1] - f[1].mean(), g[1] - g[1].mean()
+        den = float(np.sqrt((x * x).sum() * (y * y).sum()) * np.sqrt(f[0].reliability * g[0].reliability))
+        return float(np.clip((x * y).sum() / den, -1.0, 1.0)) if den > 0 else 0.0
+
+    leaders: list[tuple[RgbPicture, np.ndarray]] = []
+    for f in found:
+        lead = next((g for g in leaders if corr(f, g) >= RGB_SAME), None)
+        if lead is None:
+            leaders.append(f)
+        else:
+            lead[0].same.append(f[0].title)
+    pics = [f[0] for f in leaders]
+    out = RgbSuggestions([], pics, flat, pending, (n_by, n_bx))
+    n = len(leaders)
+    if n < 2:
+        return out
+    c = {(i, j): corr(leaders[i], leaders[j]) for i, j in combinations(range(n), 2)}
+
+    def pairs_text(members) -> str:
+        return ", ".join(f"{pics[i].title} / {pics[j].title} {c[(i, j)]:+.2f}" for i, j in combinations(members, 2))
+
+    def stands_for(members) -> str:
+        return "".join(f" {pics[i].title} shows the same picture as {', '.join(pics[i].same)}."
+                       for i in members if pics[i].same)
+
+    if n == 2:
+        big, small = sorted((0, 1), key=lambda i: (-pics[i].area, i))
+        out.suggestions.append(RgbSuggestion(
+            (pics[big].key, pics[small].key, pics[big].key), (pics[big].title, pics[small].title),
+            (1 - max(c[(0, 1)], 0.0)) * min(pics[0].reliability, pics[1].reliability),
+            f"The two different pictures of this map: {pics[big].title} in magenta (red and blue), "
+            f"{pics[small].title} in green; white where both are bright. Correlation between the maps: "
+            f"{pairs_text((0, 1))}." + stands_for((0, 1))))
+        return out
+
+    def score(t) -> float:
+        s = min(pics[i].reliability for i in t)
+        for i, j in combinations(t, 2):
+            s *= 1 - max(c[(i, j)], 0.0)
+        return s
+
+    left = sorted(combinations(range(n), 3), key=lambda t: (-score(t), t))
+    chosen: list[tuple[int, int, int]] = []
+    shown = [0] * n  # times each picture has been shown
+    while len(chosen) < max_n:
+        left = [t for t in left if all(shown[i] < RGB_REPEAT for i in t)]
+        if not left:
+            break
+        t = max(left, key=lambda t: score(t) * RGB_SHOWN ** sum(shown[i] for i in t))  # the first of equals
+        left.remove(t)
+        chosen.append(t)
+        for i in t:
+            shown[i] += 1
+    for t in chosen:
+        green, red, blue = sorted(t, key=lambda i: (pics[i].area, i))  # smallest area green, largest blue
+        out.suggestions.append(RgbSuggestion(
+            (pics[red].key, pics[green].key, pics[blue].key), (pics[red].title, pics[green].title, pics[blue].title),
+            score(t), f"Three maps with structure above their noise. Correlation between the maps (+1: bright in "
+                      f"the same places, -1: in opposite places): {pairs_text(t)}." + stands_for(t)))
+    log.info("RGB suggestions: %d map(s), %d with structure, %d picture(s), %d combination(s), %d x %d blocks",
+             len(maps), len(found), n, len(out.suggestions), n_by, n_bx)
+    return out

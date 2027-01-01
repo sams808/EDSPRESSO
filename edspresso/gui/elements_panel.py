@@ -26,6 +26,7 @@ from .periodic_table import table_position
 
 ROLE_Z = Qt.ItemDataRole.UserRole
 ROLE_KIND = Qt.ItemDataRole.UserRole + 1
+ROLE_KEY = Qt.ItemDataRole.UserRole + 2  # identify.Artefact.key of an escape or sum peak row
 AUTO_TIP = ("Find the elements whose lines explain the peaks of the active view and mark them. A map or a line scan "
             "is searched as its sum, then in parts (a phase held by a few pixels). Nothing is unmarked; what one "
             "peak cannot decide is listed as possible, not marked")
@@ -95,6 +96,7 @@ class ElementSet(QObject):
         self.escape = False
         self.sums = False
         self.preview: int | None = None  # candidate element shown dashed while hovered
+        self._labels: list[str] = []  # escape and sum peaks labelled by the user (identify.Artefact.key), in order
         self._custom: dict[int, str] = {}  # z -> colour chosen by the user (both schemes, screen and figures)
         self._load_custom()
 
@@ -202,6 +204,36 @@ class ElementSet(QObject):
     def set_option(self, name: str, value: bool):
         setattr(self, name, bool(value))
         self.changed.emit()
+
+    # ---- labels on escape and sum peaks (kept for the session; they do not depend on the marks)
+    @property
+    def labels(self) -> list[str]:
+        return list(self._labels)
+
+    def has_label(self, key: str) -> bool:
+        return key in self._labels
+
+    def set_labels(self, keys):
+        keys = list(dict.fromkeys(str(k) for k in keys))
+        if keys != self._labels:
+            self._labels = keys
+            self.changed.emit()
+
+    def toggle_label(self, key: str):
+        self.set_labels([k for k in self._labels if k != key] if key in self._labels else self._labels + [key])
+
+    def clear_labels(self):
+        self.set_labels([])
+
+    def label_markers(self, beam_kev: float | None, emin_kev: float = 0.0,
+                      emax_kev: float = float("inf")) -> list[tuple[float, str, int]]:
+        """(energy keV, text, Z of the first parent line) of the labelled peaks that exist at this beam energy."""
+        out = []
+        for key in self._labels if beam_kev else ():
+            a = identify.artefact_of(key, beam_kev)
+            if a is not None and emin_kev <= a.energy_kev <= emax_kev:
+                out.append((a.energy_kev, a.label, a.parents[0].z))
+        return out
 
     def set_preview(self, z: int | None):
         if z != self.preview:
@@ -329,7 +361,9 @@ class ElementsPanel(QWidget):
         self.peaks.setWordWrap(True)
         self.peaks.setMouseTracking(True)
         self.peaks.setToolTip("Lines within one detector FWHM of the clicked energy (best first; an order, not a "
-                              "probability). Click a row to mark or unmark its element; hover to preview its lines")
+                              "probability). Click a row to mark or unmark its element; hover to preview its lines. "
+                              "◇ rows are escape and sum peaks of the marked lines: click one to label it in the "
+                              "spectra")
         self.peaks.itemClicked.connect(self._peak_clicked)
         self.peaks.itemEntered.connect(self._peak_hovered)
         self.peaks.viewport().installEventFilter(self)
@@ -370,6 +404,8 @@ class ElementsPanel(QWidget):
             return
         names = ", ".join(symbol(z) for z in r.zs)
         parts = [f"Auto ID found {names}." if names else "Auto ID found no element above its thresholds."]
+        if r.to_check:  # the reason in a word or two next to each; the sentences are in the report
+            parts.append("To check: " + ", ".join(f.tagged for f in r.to_check) + ".")
         if r.possible_zs:  # a click marks one: the user knows what the sample can hold
             parts.append("Possible, not marked: " + ", ".join(
                 symbol(z) if z in self.elements else f"<a href='mark:{z}'>{symbol(z)}</a>" for z in r.possible_zs) + ".")
@@ -379,9 +415,24 @@ class ElementsPanel(QWidget):
         if missing:
             parts.append("Marked, not found: " + ", ".join(symbol(z) for z in missing)
                          + f" (<a href='unmark'>unmark {'them' if len(missing) > 1 else 'it'}</a>).")
+        keys = self.auto_label_keys()
+        if keys:  # escape and sum peaks of the found lines: one click names them in the spectra
+            n = len(keys)
+            what = f"{n} escape or sum peak{'s' if n > 1 else ''}"
+            if all(self.elements.has_label(k) for k in keys):
+                parts.append(f"{what} labelled (<a href='unlabel'>remove</a>).")
+            else:
+                parts.append(f"{what} (<a href='label'>label {'them' if n > 1 else 'it'}</a>).")
         parts.append("<a href='report'>Report</a>")
-        self.auto_note.setText(" ".join(parts))
+        self.auto_note.setText("<br>".join(parts))  # one fact per line: found, to check, possible, not found
+        self.auto_note.setToolTip(
+            "Result of the last Auto ID on the active view, against the elements marked now"
+            + ("".join(f"\n{symbol(f.z)}: {'; '.join(f.checks)}" for f in r.to_check)))
         self.auto_note.show()
+
+    def auto_label_keys(self) -> list[str]:
+        """The escape and sum peaks the last Auto ID of the active view lists (identify.Artefact.key), each once."""
+        return list(dict.fromkeys(a.key for a in self._auto.artefacts)) if self._auto is not None else []
 
     def _auto_link(self, href: str):
         if href == "report":
@@ -391,6 +442,11 @@ class ElementsPanel(QWidget):
             self.elements.set([z for z in self.elements.zs if z not in gone])
         elif href.startswith("mark:"):
             self.elements.add(int(href.split(":", 1)[1]))
+        elif href == "label":
+            self.elements.set_labels(self.elements.labels + self.auto_label_keys())
+        elif href == "unlabel":
+            gone = set(self.auto_label_keys())
+            self.elements.set_labels([k for k in self.elements.labels if k not in gone])
 
     # ------------------------------------------------------------------ periodic table
     def _cell_clicked(self, z):
@@ -510,12 +566,14 @@ class ElementsPanel(QWidget):
             elif beam:
                 text += f"   no line excited at {beam:g} kV"
             mine = [o for o in ov if z in (o.a.z, o.b.z)]
-            for o in mine[:2]:
-                mine_l, other = (o.a, o.b) if o.a.z == z else (o.b, o.a)
-                text += f"\n      ! {mine_l.label} overlaps {other.name} ({o.separation_ev:.0f} eV < FWHM {o.fwhm_ev:.0f})"
+            if mine:  # a fact of the detector, not an alarm: one line, the element keeps its colour (the list is
+                # also the legend of the colours); distances and widths are in the tooltip
+                others = list(dict.fromkeys((o.b if o.a.z == z else o.a).name for o in mine))
+                text += ("\n      not resolved from " + ", ".join(others[:3])
+                         + (f" and {len(others) - 3} more" if len(others) > 3 else ""))
             it = QListWidgetItem(text)
             it.setData(ROLE_Z, z)
-            it.setForeground(QColor(self.elements.color(z)) if not mine else QColor(theme.tone_color("warning")))
+            it.setForeground(QColor(self.elements.color(z)))
             tip = "\n".join(f"{x.label} {x.energy_kev:.3f} keV" for x in (xlines.excited_lines(z, beam) if beam else
                                                                       xlines.element_lines(z)))
             if mine:
@@ -551,6 +609,14 @@ class ElementsPanel(QWidget):
         it.setFlags(Qt.ItemFlag.NoItemFlags)
         self.peaks.addItem(it)
         self.peak_title.setText("Identify a peak")
+        self._share_height(listing=False)
+
+    def _share_height(self, listing: bool):
+        """The height below the periodic table goes to the list in use: the marked elements while the peak list
+        only holds its hint, the candidates of a clicked peak once there are some."""
+        lay = self.layout()
+        lay.setStretchFactor(self.marked, 2 if listing else 6)
+        lay.setStretchFactor(self.peaks, 3 if listing else 1)
 
     def show_peak(self, energy_kev: float | None):
         """List what could explain a peak at this energy (candidates, escape and sum peaks of the marked elements)."""
@@ -558,6 +624,7 @@ class ElementsPanel(QWidget):
         self.peaks.clear()
         self._candidates_z = set()
         beam = self._beam_kev
+        self._share_height(listing=energy_kev is not None and bool(beam))
         if energy_kev is None or not beam:
             self._hint_peaks()
             self._style_cells()
@@ -585,10 +652,18 @@ class ElementsPanel(QWidget):
             arts = [a for a in identify.escape_peaks(self.elements.zs, beam) + identify.sum_peaks(self.elements.zs, beam)
                     if abs(a.energy_kev - energy_kev) <= fwhm_kev]
         for a in arts:
-            it = QListWidgetItem(f"◇ {a.label}  {a.energy_kev:.3f} keV  ({1000 * (a.energy_kev - energy_kev):+.0f} eV)"
-                                 f"\n      {'escape peak' if a.kind == 'escape' else 'sum peak'} of a marked line")
+            on = self.elements.has_label(a.key)
+            what = "sum peak of two marked lines"
+            if a.kind == "escape":  # its size is known: the calculated share of the parent line
+                k = identify.escape_fraction(a.parents[0].energy_kev)
+                what = f"escape peak, {100 * k / (1 - k):.2g} % of {a.parents[0].name} (calculated)"
+            it = QListWidgetItem(f"{'◆' if on else '◇'} {a.label}  {a.energy_kev:.3f} keV  "
+                                 f"({1000 * (a.energy_kev - energy_kev):+.0f} eV)\n      {what}"
+                                 + ("  ·  labelled" if on else ""))
             it.setData(ROLE_KIND, a.kind)
-            it.setToolTip(a.note)
+            it.setData(ROLE_KEY, a.key)
+            it.setToolTip(("Labelled in the spectra: click to remove the label. " if on
+                           else "Click to label this peak in the spectra. ") + a.note)
             it.setForeground(QColor(theme.tone_color("warning")))
             self.peaks.addItem(it)
         if not cands and not arts:
@@ -600,6 +675,8 @@ class ElementsPanel(QWidget):
     def _peak_clicked(self, it: QListWidgetItem):
         if it.data(ROLE_KIND) == "line":
             self.elements.toggle(int(it.data(ROLE_Z)))
+        elif it.data(ROLE_KEY):  # an escape or sum peak: its label on or off in every spectrum
+            self.elements.toggle_label(str(it.data(ROLE_KEY)))
 
     def _peak_hovered(self, it: QListWidgetItem):
         z = it.data(ROLE_Z) if it.data(ROLE_KIND) == "line" else None
@@ -619,13 +696,17 @@ class ElementsPanel(QWidget):
                 ("all_lines", "All lines", "Every tabulated line of the marked elements (default: the alpha line of "
                                            "each family, with the beta line shorter)"),
                 ("escape", "Escape peaks", identify.ESCAPE_NOTE),
-                ("sums", "Sum peaks", identify.SUM_NOTE)):
+                ("sums", "Sum peaks", identify.SUM_SHOWN_NOTE)):
             a = QAction(text, menu)
             a.setCheckable(True)
             a.setChecked(getattr(self.elements, name))
             a.setToolTip(tip)
             a.toggled.connect(self._option_toggler(name))
             menu.addAction(a)
+        self.act_clear_labels = menu.addAction("Remove the peak labels", self.elements.clear_labels)
+        self.act_clear_labels.setToolTip("Remove the labels put on escape and sum peaks (click a ◇ row of Identify a "
+                                         "peak, or right-click a spectrum > Label a peak here, to put one)")
+        menu.aboutToShow.connect(lambda: self.act_clear_labels.setEnabled(bool(self.elements.labels)))
         menu.addSeparator()
         menu.addAction("Type symbols…", self._type_symbols)
         return menu

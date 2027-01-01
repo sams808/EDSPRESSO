@@ -47,6 +47,9 @@ from . import theme  # noqa: E402
 pg.setConfigOptions(antialias=True, imageAxisOrder="row-major", useNumba=False, exitCleanup=False)
 
 LABEL_TIERS = 2  # staggered rows of line labels
+LABEL_REACH_PX = 30.0  # a line label is drawn only where it can sit this close to its line: further away it reads as
+# the label of another line (with 19 marked elements the labels fanned over the whole plot). The line itself stays,
+# is named in the cursor read-out, and gets its label when the view is zoomed in
 RANK_HEIGHT = {1: 0.90, 2: 0.66, 3: 0.48}  # marker height as a fraction of the visible range: display only
 DASH = {"solid": Qt.PenStyle.SolidLine, "dash": Qt.PenStyle.DashLine, "dot": Qt.PenStyle.DotLine,
         "dashdot": Qt.PenStyle.DashDotLine}
@@ -199,6 +202,17 @@ class _SpectrumBox(pg.ViewBox):
 
     def mouseDragEvent(self, ev, axis=None):
         mods = ev.modifiers()
+        if axis is not None and ev.button() == Qt.MouseButton.LeftButton:
+            # a drag that starts on an axis scrolls the plot along it: the energy axis sideways, the counts axis up
+            # and down (the y axis then stops following the data until View all or a double-click)
+            ev.accept()
+            now, last = self.mapSceneToView(ev.scenePos()), self.mapSceneToView(ev.lastScenePos())
+            if axis == 0:
+                self.translateBy(x=last.x() - now.x())
+            else:
+                self.enableAutoRange(axis="y", enable=False)
+                self.translateBy(y=last.y() - now.y())
+            return
         if ev.button() != Qt.MouseButton.LeftButton or (mods & Qt.KeyboardModifier.ControlModifier):
             super().mouseDragEvent(ev, axis)  # pan (left with Ctrl, middle) / scale (right): pyqtgraph defaults
             return
@@ -245,6 +259,9 @@ class SpectrumPlot(QWidget):
         self.plot.setLabel("left", "Counts")
         self.plot.hideButtons()
         self.plot.getAxis("left").enableAutoSIPrefix(False)
+        # the cursor says an axis can be dragged (scroll) as the wheel over it zooms
+        self.plot.getAxis("bottom").setCursor(Qt.CursorShape.SizeHorCursor)
+        self.plot.getAxis("left").setCursor(Qt.CursorShape.SizeVerCursor)
         self.box.enableAutoRange(axis="y", enable=True)
         self.box.setAutoVisible(y=True)
         lay = QVBoxLayout(self)
@@ -290,7 +307,11 @@ class SpectrumPlot(QWidget):
         # the last display choices of any spectrum plot (not the axis ranges)
         if _flag_setting("spectrum/log_y", False):
             self.set_log(True, remember=False)
-        self.legend.setVisible(_flag_setting("spectrum/legend", True))
+        self.legend_on = _flag_setting("spectrum/legend", True)  # the user's choice (Display > Legend)
+        # set by a view that names a single curve in a line of its own beside the plot ("Spectrum: whole map
+        # · counts · live time"): a legend of one entry would say it again, in the plot
+        self.named_beside = False
+        self._sync_legend()
 
     # ------------------------------------------------------------------ data
     def set_curves(self, curves: list[Curve], x_max: float | None = None, keep_view: bool = True):
@@ -320,6 +341,7 @@ class SpectrumPlot(QWidget):
             self.box.setXRange(*old_range, padding=0)
         else:
             self.view_all()
+        self._sync_legend()
         self._layout_markers()
 
     def curves(self) -> list[Curve]:
@@ -404,9 +426,16 @@ class SpectrumPlot(QWidget):
             self.legend.anchor(itemPos=(1, 0), parentPos=(1, 0), offset=want)
 
     def set_legend_visible(self, on: bool, remember: bool = True):
-        self.legend.setVisible(bool(on))
+        self.legend_on = bool(on)
+        self._sync_legend()
         if remember:
             _save_flag("spectrum/legend", bool(on))
+
+    def _sync_legend(self):
+        """The legend shows when the user wants it and it says something: not for a single curve that the view
+        names beside the plot (`named_beside`)."""
+        drawn = sum(1 for c in self._curves if c.visible)
+        self.legend.setVisible(self.legend_on and not (self.named_beside and drawn <= 1))
 
     def _update_headroom(self):
         """Room above the data for the line labels: an invisible copy of the highest curve, raised (counts in the
@@ -461,6 +490,7 @@ class SpectrumPlot(QWidget):
             self._curves = [replace(c, visible=on) if c.key == key else c for c in self._curves]
             self._update_headroom()
             self._draw_areas()
+            self._sync_legend()
 
     def show_empty(self, text: str):
         for it in self._items.values():
@@ -675,8 +705,9 @@ class SpectrumPlot(QWidget):
 
     def _layout_markers(self, *_):
         """Lines at every marker. Labels (main lines first, the hovered candidate before all) in a row along the
-        top, each centred on its line; crowded labels move sideways and an elbow joins them to their line. Labels
-        that do not fit are left out: their line is still named in the cursor readout."""
+        top, each centred on its line; crowded labels move sideways, by LABEL_REACH_PX at most, and an elbow joins
+        them to their line. Labels that do not fit near their line are left out: the line is still named in the
+        cursor readout, and labelled when the view is zoomed in."""
         from ..plot.spectrum import _spread
         for it in self._marker_items:
             self.box.removeItem(it)
@@ -693,13 +724,20 @@ class SpectrumPlot(QWidget):
         fm = QFontMetrics(font)
         lab_w = fm.height() + 2.0  # vertical text: its height is its width on the energy axis
         inview = [m for m in self._markers if x0 <= m[0] <= x1]
-        chosen = []
+        chosen, at_px = [], []  # the labels kept and the pixel of their lines
         if h_px >= 90:
-            used = 0.0
+            room = int((2 * LABEL_REACH_PX + lab_w) // (lab_w + 2))  # labels that fit within reach of one place
             for m in sorted(inview, key=lambda m: (m[4] != "dash", m[1], m[0])):
-                if used + lab_w + 2 <= w_px - 4:
+                if (len(chosen) + 1) * (lab_w + 2) > w_px - 4:
+                    break
+                x = (m[0] - x0) / kev_per_px
+                if sum(1 for q in at_px if abs(q - x) <= LABEL_REACH_PX) >= room:
+                    continue  # no place left near its line (the quick test; the exact one follows)
+                trial = at_px + [x]
+                lefts, _ = _spread(trial, [lab_w] * len(trial), 2.0, w_px - 2.0, 2.0)
+                if max(abs(left + lab_w / 2 - q) for left, q in zip(lefts, trial)) <= LABEL_REACH_PX:
                     chosen.append(m)
-                    used += lab_w + 2
+                    at_px.append(x)
         chosen.sort(key=lambda m: m[0])
         lengths = [fm.horizontalAdvance(m[2]) + 8.0 for m in chosen]
         lefts, _ = _spread([(m[0] - x0) / kev_per_px for m in chosen], [lab_w] * len(chosen), 2.0, w_px - 2.0, 2.0)
@@ -794,8 +832,10 @@ class SpectrumPlot(QWidget):
         return self.widget.grab()
 
 
-def element_markers(elements, beam_kev: float, emin: float, emax: float) -> list[tuple]:
-    """Marker tuples for the marked elements (and the hovered candidate) under the ElementSet's display options."""
+def element_markers(elements, beam_kev: float, emin: float, emax: float, spectra=()) -> list[tuple]:
+    """Marker tuples for the marked elements (and the hovered candidate) under the ElementSet's display options.
+    spectra: the spectra of the plot; the sum peaks drawn are those that can stand out of them
+    (`identify.sum_peaks_shown`)."""
     out = []
     zs = list(elements.zs)
     for z in zs:
@@ -812,9 +852,42 @@ def element_markers(elements, beam_kev: float, emin: float, emax: float) -> list
         for a in identify.escape_peaks(zs, beam_kev, emin, emax):
             out.append((a.energy_kev, 3, a.label, elements.color(a.parents[0].z), "dot"))
     if zs and elements.sums:
-        for a in identify.sum_peaks(zs, beam_kev, emin, emax):
+        for a in identify.sum_peaks_shown(spectra, zs, beam_kev, emin, emax):
             out.append((a.energy_kev, 3, a.label, elements.color(a.parents[0].z), "dot"))
+    drawn = {m[2] for m in out}
+    for e, text, z in elements.label_markers(beam_kev, emin, emax):  # labelled by the user: named before the lines
+        if text not in drawn:
+            out.append((e, 0, text, elements.color(z) if z in elements else theme.tokens().muted, "dot"))
     return out
+
+
+def add_label_menu(menu: QMenu, elements, spec, energy_kev: float) -> QMenu:
+    """'Label a peak here' submenu of a spectrum's right-click menu: the escape and sum peaks of the marked
+    elements within one detector width of the clicked energy (ticked: labelled; a click labels or removes), and
+    the removal of every label. spec: the spectrum under the click (its beam energy and resolution), or None."""
+    from ..core.spectrum import fwhm_ev
+    sub = menu.addMenu("Label a peak here")
+    sub.setToolTipsVisible(True)
+    beam = float(spec.hv_kv) if spec is not None and spec.hv_kv and spec.hv_kv > 0 else None
+    near = []
+    if beam and elements.zs and np.isfinite(energy_kev):
+        tol = fwhm_ev(spec, max(energy_kev, 0.1)) / 1000
+        near = sorted((a for a in identify.escape_peaks(elements.zs, beam) + identify.sum_peaks(elements.zs, beam)
+                       if abs(a.energy_kev - energy_kev) <= tol), key=lambda a: abs(a.energy_kev - energy_kev))
+    for a in near[:8]:
+        act = sub.addAction(f"{a.label}   {a.energy_kev:.3f} keV", lambda key=a.key: elements.toggle_label(key))
+        act.setCheckable(True)
+        act.setChecked(elements.has_label(a.key))
+        act.setToolTip(a.note)
+    if not near:
+        act = sub.addAction("No escape or sum peak of the marked elements here")
+        act.setEnabled(False)
+        act.setToolTip("Escape peaks: a marked line minus Si Kα. Sum peaks: two alpha lines of the marked elements "
+                       "added. Mark the elements of the strong peaks first")
+    sub.addSeparator()
+    act = sub.addAction(f"Remove every label ({len(elements.labels)})", elements.clear_labels)
+    act.setEnabled(bool(elements.labels))
+    return sub
 
 
 def edges_of(energy_kev: np.ndarray) -> np.ndarray:
@@ -1068,7 +1141,9 @@ def add_background_menu(menu: QMenu, plot: SpectrumPlot, energy_kev: float = flo
 
 
 def add_legend_toggle(menu: QMenu, plot: SpectrumPlot):
-    a = menu.addAction("Legend", lambda: plot.set_legend_visible(not plot.legend.isVisible()))
+    a = menu.addAction("Legend", lambda: plot.set_legend_visible(not plot.legend_on))
     a.setCheckable(True)
-    a.setChecked(plot.legend.isVisible())
-    a.setToolTip("Names of the spectra on the plot (the export has its own legend option)")
+    a.setChecked(plot.legend_on)
+    a.setToolTip("Names of the spectra on the plot (the export has its own legend option)"
+                 + (". Shown from two spectra on: a single one is named in the line above the plot"
+                    if plot.named_beside else ""))
